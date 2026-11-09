@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Read and fresh-write typed MATPOWER AC/DC equivalent grids and converter stations,
+  with IR protection and explicit refusal by unsupported calculations.
+
 - PowerSystems JSON writes the first in-service local regulator's setpoint on each
   PV or reference bus and reports conflicting setpoints. Reading the file
   restores the original bus voltage magnitude (#955).

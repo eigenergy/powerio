@@ -7,6 +7,7 @@
 - [Core concepts](concepts.md)
 - [Input collections](collections.md)
 - [Transmission networks](transmission.md)
+  - [MATPOWER AC/DC equivalents](matpower-acdc.md)
 - [Distribution networks](distribution.md)
   - [Electrical readiness](electrical-readiness.md)
 - [PSS SINCAL](sincal.md)
