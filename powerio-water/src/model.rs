@@ -1,0 +1,553 @@
+//! The water distribution network model.
+//!
+//! Values are kept in the units the source states (see [`FlowUnits`]), so a
+//! canonical EPANET write reproduces every stated number exactly. Solvers read
+//! the SI view built by [`crate::hydraulics`], never these tables directly.
+
+use serde::{Deserialize, Serialize};
+
+/// The EPANET flow unit. It also fixes the unit system of every other
+/// quantity: the US customary flow units imply feet, inches, and psi; the
+/// metric ones imply metres, millimetres, and metres of head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
+pub enum FlowUnits {
+    /// Cubic feet per second.
+    Cfs,
+    /// US gallons per minute (the EPANET default).
+    #[default]
+    Gpm,
+    /// Million US gallons per day.
+    Mgd,
+    /// Million imperial gallons per day.
+    Imgd,
+    /// Acre-feet per day.
+    Afd,
+    /// Litres per second.
+    Lps,
+    /// Litres per minute.
+    Lpm,
+    /// Megalitres per day.
+    Mld,
+    /// Cubic metres per hour.
+    Cmh,
+    /// Cubic metres per day.
+    Cmd,
+    /// Cubic metres per second (EPANET 2.3).
+    Cms,
+}
+
+impl FlowUnits {
+    /// The EPANET keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Cfs => "CFS",
+            Self::Gpm => "GPM",
+            Self::Mgd => "MGD",
+            Self::Imgd => "IMGD",
+            Self::Afd => "AFD",
+            Self::Lps => "LPS",
+            Self::Lpm => "LPM",
+            Self::Mld => "MLD",
+            Self::Cmh => "CMH",
+            Self::Cmd => "CMD",
+            Self::Cms => "CMS",
+        }
+    }
+
+    /// Parse an EPANET keyword, ignoring case.
+    #[must_use]
+    pub fn from_keyword(word: &str) -> Option<Self> {
+        const ALL: [FlowUnits; 11] = [
+            FlowUnits::Cfs,
+            FlowUnits::Gpm,
+            FlowUnits::Mgd,
+            FlowUnits::Imgd,
+            FlowUnits::Afd,
+            FlowUnits::Lps,
+            FlowUnits::Lpm,
+            FlowUnits::Mld,
+            FlowUnits::Cmh,
+            FlowUnits::Cmd,
+            FlowUnits::Cms,
+        ];
+        ALL.into_iter()
+            .find(|unit| unit.keyword().eq_ignore_ascii_case(word))
+    }
+
+    /// Whether the unit system is US customary.
+    #[must_use]
+    pub const fn is_us_customary(self) -> bool {
+        matches!(
+            self,
+            Self::Cfs | Self::Gpm | Self::Mgd | Self::Imgd | Self::Afd
+        )
+    }
+
+    /// Cubic metres per second in one unit of this flow.
+    #[must_use]
+    pub const fn to_m3_per_s(self) -> f64 {
+        // 1 US gal = 3.785411784 L, 1 imperial gal = 4.54609 L,
+        // 1 ft = 0.3048 m, 1 acre-foot = 1233.48183754752 m³.
+        match self {
+            Self::Cfs => 0.028_316_846_592,
+            Self::Gpm => 0.003_785_411_784 / 60.0,
+            Self::Mgd => 3_785.411_784 / 86_400.0,
+            Self::Imgd => 4_546.09 / 86_400.0,
+            Self::Afd => 1_233.481_837_547_52 / 86_400.0,
+            Self::Lps => 1.0e-3,
+            Self::Lpm => 1.0e-3 / 60.0,
+            Self::Mld => 1_000.0 / 86_400.0,
+            Self::Cmh => 1.0 / 3_600.0,
+            Self::Cmd => 1.0 / 86_400.0,
+            Self::Cms => 1.0,
+        }
+    }
+
+    /// Metres in one unit of length, elevation, or head.
+    #[must_use]
+    pub const fn length_to_m(self) -> f64 {
+        if self.is_us_customary() { 0.3048 } else { 1.0 }
+    }
+
+    /// Metres in one unit of pipe or valve diameter (inches or millimetres).
+    #[must_use]
+    pub const fn diameter_to_m(self) -> f64 {
+        if self.is_us_customary() {
+            0.0254
+        } else {
+            1.0e-3
+        }
+    }
+
+    /// Metres in one unit of Darcy-Weisbach roughness (millifeet or
+    /// millimetres).
+    #[must_use]
+    pub const fn roughness_to_m(self) -> f64 {
+        if self.is_us_customary() {
+            0.3048e-3
+        } else {
+            1.0e-3
+        }
+    }
+
+    /// Metres of water in one unit of pressure (psi or metres).
+    #[must_use]
+    pub const fn pressure_to_m(self) -> f64 {
+        // 1 psi = 6894.757 Pa; water at 4 °C: 9806.65 Pa per metre.
+        if self.is_us_customary() {
+            0.703_069_6
+        } else {
+            1.0
+        }
+    }
+}
+
+/// The pipe head loss formula.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
+pub enum HeadlossFormula {
+    /// Hazen-Williams, flow exponent 1.852 (the EPANET default).
+    #[default]
+    HazenWilliams,
+    /// Darcy-Weisbach, flow exponent 2 with a flow dependent friction factor.
+    DarcyWeisbach,
+    /// Chezy-Manning, flow exponent 2.
+    ChezyManning,
+}
+
+impl HeadlossFormula {
+    /// The EPANET keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::HazenWilliams => "H-W",
+            Self::DarcyWeisbach => "D-W",
+            Self::ChezyManning => "C-M",
+        }
+    }
+
+    /// Parse an EPANET keyword, ignoring case.
+    #[must_use]
+    pub fn from_keyword(word: &str) -> Option<Self> {
+        match word.to_ascii_uppercase().as_str() {
+            "H-W" => Some(Self::HazenWilliams),
+            "D-W" => Some(Self::DarcyWeisbach),
+            "C-M" => Some(Self::ChezyManning),
+            _ => None,
+        }
+    }
+
+    /// The pipe flow exponent α in `Δh = r q|q|^(α-1)`.
+    #[must_use]
+    pub const fn flow_exponent(self) -> f64 {
+        match self {
+            Self::HazenWilliams => 1.852,
+            Self::DarcyWeisbach | Self::ChezyManning => 2.0,
+        }
+    }
+}
+
+/// One demand on a junction: a base flow scaled by a pattern.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Demand {
+    /// Base demand in flow units.
+    pub base: f64,
+    /// The pattern scaling it; `None` uses the network's default pattern.
+    pub pattern: Option<String>,
+    /// The demand category label.
+    pub category: Option<String>,
+}
+
+/// A junction: a node with an elevation and demands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Junction {
+    pub id: String,
+    /// Elevation in length units.
+    pub elevation: f64,
+    /// The demands, in the order stated. A junction with entries in
+    /// `[DEMANDS]` carries those; otherwise the one demand on its
+    /// `[JUNCTIONS]` line (none when that line states no demand).
+    pub demands: Vec<Demand>,
+    /// Emitter coefficient in flow units per `pressure^exponent`.
+    pub emitter_coefficient: Option<f64>,
+}
+
+/// A reservoir: a node with a fixed head, optionally scaled by a pattern.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reservoir {
+    pub id: String,
+    /// Total head in length units.
+    pub head: f64,
+    pub head_pattern: Option<String>,
+}
+
+/// A cylindrical (or volume curve) storage tank.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tank {
+    pub id: String,
+    /// Bottom elevation in length units.
+    pub elevation: f64,
+    /// Initial water level above the bottom, in length units.
+    pub initial_level: f64,
+    pub min_level: f64,
+    pub max_level: f64,
+    /// Diameter in length units (feet or metres, not inches or millimetres).
+    pub diameter: f64,
+    /// Minimum volume in cubic length units.
+    pub min_volume: f64,
+    pub volume_curve: Option<String>,
+    /// The EPANET 2.2 overflow flag, as stated.
+    pub overflow: Option<bool>,
+}
+
+/// The initial or fixed status of a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum LinkStatus {
+    Open,
+    Closed,
+    /// A pipe that admits flow only from its start node to its end node.
+    CheckValve,
+}
+
+impl LinkStatus {
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Closed => "Closed",
+            Self::CheckValve => "CV",
+        }
+    }
+
+    #[must_use]
+    pub fn from_keyword(word: &str) -> Option<Self> {
+        match word.to_ascii_uppercase().as_str() {
+            "OPEN" => Some(Self::Open),
+            "CLOSED" => Some(Self::Closed),
+            "CV" => Some(Self::CheckValve),
+            _ => None,
+        }
+    }
+}
+
+/// A pipe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pipe {
+    pub id: String,
+    pub node1: String,
+    pub node2: String,
+    /// Length in length units.
+    pub length: f64,
+    /// Diameter in inches or millimetres.
+    pub diameter: f64,
+    /// Hazen-Williams C, Darcy-Weisbach ε (millifeet or mm), or Manning n.
+    pub roughness: f64,
+    /// Minor loss coefficient K.
+    pub minor_loss: f64,
+    pub status: LinkStatus,
+}
+
+/// How a pump sets its head.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PumpCharacteristic {
+    /// A head curve, by curve ID.
+    HeadCurve(String),
+    /// Constant power, in horsepower or kilowatts.
+    Power(f64),
+}
+
+/// A pump.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pump {
+    pub id: String,
+    pub node1: String,
+    pub node2: String,
+    pub characteristic: PumpCharacteristic,
+    /// Relative speed setting, when stated.
+    pub speed: Option<f64>,
+    pub speed_pattern: Option<String>,
+}
+
+/// The kind of a control valve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ValveKind {
+    /// Pressure reducing: holds downstream pressure at its setting.
+    Prv,
+    /// Pressure sustaining: holds upstream pressure at its setting.
+    Psv,
+    /// Pressure breaker: forces a pressure drop equal to its setting.
+    Pbv,
+    /// Flow control: limits flow to its setting.
+    Fcv,
+    /// Throttle control: its setting is a minor loss coefficient.
+    Tcv,
+    /// General purpose: its setting names a head loss curve.
+    Gpv,
+}
+
+impl ValveKind {
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Prv => "PRV",
+            Self::Psv => "PSV",
+            Self::Pbv => "PBV",
+            Self::Fcv => "FCV",
+            Self::Tcv => "TCV",
+            Self::Gpv => "GPV",
+        }
+    }
+
+    #[must_use]
+    pub fn from_keyword(word: &str) -> Option<Self> {
+        match word.to_ascii_uppercase().as_str() {
+            "PRV" => Some(Self::Prv),
+            "PSV" => Some(Self::Psv),
+            "PBV" => Some(Self::Pbv),
+            "FCV" => Some(Self::Fcv),
+            "TCV" => Some(Self::Tcv),
+            "GPV" => Some(Self::Gpv),
+            _ => None,
+        }
+    }
+}
+
+/// A valve setting: a number, or a curve ID for a general purpose valve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ValveSetting {
+    Value(f64),
+    Curve(String),
+}
+
+/// A control valve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Valve {
+    pub id: String,
+    pub node1: String,
+    pub node2: String,
+    /// Diameter in inches or millimetres.
+    pub diameter: f64,
+    pub kind: ValveKind,
+    pub setting: ValveSetting,
+    pub minor_loss: f64,
+}
+
+/// A time pattern of multipliers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pattern {
+    pub id: String,
+    pub multipliers: Vec<f64>,
+}
+
+/// A data curve of `(x, y)` points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Curve {
+    pub id: String,
+    /// The EPANET 2.2 curve type keyword (`PUMP`, `EFFICIENCY`, `VOLUME`,
+    /// `HEADLOSS`), when a `[CURVES]` line states one.
+    pub kind: Option<String>,
+    pub points: Vec<(f64, f64)>,
+}
+
+/// An initial status or setting override from `[STATUS]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum StatusOverride {
+    Status(LinkStatus),
+    /// A pump speed or valve setting.
+    Setting(f64),
+}
+
+/// The hydraulic options that change how the network is interpreted.
+/// Every `[OPTIONS]` line, including these, is also kept verbatim in
+/// [`WaterNetwork::options_raw`] for a lossless write.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicOptions {
+    pub flow_units: FlowUnits,
+    pub headloss: HeadlossFormula,
+    /// Specific gravity relative to water at 4 °C.
+    pub specific_gravity: f64,
+    /// Kinematic viscosity relative to water at 20 °C.
+    pub viscosity: f64,
+    /// The pattern applied to demands that name none.
+    pub default_pattern: Option<String>,
+    pub demand_multiplier: f64,
+    pub emitter_exponent: f64,
+}
+
+impl Default for HydraulicOptions {
+    fn default() -> Self {
+        Self {
+            flow_units: FlowUnits::default(),
+            headloss: HeadlossFormula::default(),
+            specific_gravity: 1.0,
+            viscosity: 1.0,
+            default_pattern: None,
+            demand_multiplier: 1.0,
+            emitter_exponent: 0.5,
+        }
+    }
+}
+
+/// The time settings, in seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimeOptions {
+    pub duration: u64,
+    pub hydraulic_timestep: u64,
+    pub pattern_timestep: u64,
+    pub pattern_start: u64,
+}
+
+impl Default for TimeOptions {
+    fn default() -> Self {
+        Self {
+            duration: 0,
+            hydraulic_timestep: 3_600,
+            pattern_timestep: 3_600,
+            pattern_start: 0,
+        }
+    }
+}
+
+/// A section the model does not type, kept line for line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RetainedSection {
+    /// The section name without brackets, upper case.
+    pub name: String,
+    /// The section's data lines, comments removed, in source order.
+    pub lines: Vec<String>,
+}
+
+/// A water distribution network as stated by its source.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct WaterNetwork {
+    pub title: Vec<String>,
+    pub junctions: Vec<Junction>,
+    pub reservoirs: Vec<Reservoir>,
+    pub tanks: Vec<Tank>,
+    pub pipes: Vec<Pipe>,
+    pub pumps: Vec<Pump>,
+    pub valves: Vec<Valve>,
+    pub patterns: Vec<Pattern>,
+    pub curves: Vec<Curve>,
+    /// `[STATUS]` entries by link ID, in source order.
+    pub status: Vec<(String, StatusOverride)>,
+    pub options: HydraulicOptions,
+    /// Every `[OPTIONS]` line as `(key, value)`, in source order.
+    pub options_raw: Vec<(String, String)>,
+    pub times: TimeOptions,
+    /// Every `[TIMES]` line as `(key, value)`, in source order.
+    pub times_raw: Vec<(String, String)>,
+    /// Node coordinates by node ID.
+    pub coordinates: Vec<(String, f64, f64)>,
+    /// Link interior vertices by link ID, in source order.
+    pub vertices: Vec<(String, f64, f64)>,
+    /// Sections kept verbatim: controls, rules, energy, quality, report, and
+    /// any others.
+    pub retained: Vec<RetainedSection>,
+}
+
+/// A node reference resolved against the network tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeRef {
+    Junction(usize),
+    Reservoir(usize),
+    Tank(usize),
+}
+
+impl WaterNetwork {
+    /// Find a node by ID.
+    #[must_use]
+    pub fn node(&self, id: &str) -> Option<NodeRef> {
+        if let Some(i) = self.junctions.iter().position(|j| j.id == id) {
+            return Some(NodeRef::Junction(i));
+        }
+        if let Some(i) = self.reservoirs.iter().position(|r| r.id == id) {
+            return Some(NodeRef::Reservoir(i));
+        }
+        self.tanks
+            .iter()
+            .position(|t| t.id == id)
+            .map(NodeRef::Tank)
+    }
+
+    /// Find a pattern by ID.
+    #[must_use]
+    pub fn pattern(&self, id: &str) -> Option<&Pattern> {
+        self.patterns.iter().find(|p| p.id == id)
+    }
+
+    /// Find a curve by ID.
+    #[must_use]
+    pub fn curve(&self, id: &str) -> Option<&Curve> {
+        self.curves.iter().find(|c| c.id == id)
+    }
+
+    /// The pattern a demand naming none uses: the `PATTERN` option, else a
+    /// pattern with ID `1` when one exists (the EPANET rule).
+    #[must_use]
+    pub fn default_pattern(&self) -> Option<&Pattern> {
+        match &self.options.default_pattern {
+            Some(id) => self.pattern(id),
+            None => self.pattern("1"),
+        }
+    }
+
+    /// The number of nodes.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.junctions.len() + self.reservoirs.len() + self.tanks.len()
+    }
+
+    /// The number of links.
+    #[must_use]
+    pub fn link_count(&self) -> usize {
+        self.pipes.len() + self.pumps.len() + self.valves.len()
+    }
+}

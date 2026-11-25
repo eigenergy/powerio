@@ -297,6 +297,8 @@ pub enum PioValue {
     /// A PSS/E monitored element file (`.mon`): the branch flows, interface
     /// flows, and bus voltages a contingency analysis reports on.
     MonitoredSet(MonitoredSet),
+    /// A water distribution network, as an EPANET `.inp` states it.
+    WaterNetwork(powerio_water::WaterNetwork),
     BalancedOperatingPoint(OperatingPoint<BalancedNetwork>),
     MulticonductorOperatingPoint(OperatingPoint<MulticonductorNetwork>),
     TimeSeries(PioTimeSeries),
@@ -335,6 +337,7 @@ impl PioValue {
             Self::ContingencySet(_) => "powerio.ContingencySet",
             Self::SubsystemSet(_) => "powerio.SubsystemSet",
             Self::MonitoredSet(_) => "powerio.MonitoredSet",
+            Self::WaterNetwork(_) => "powerio.WaterNetwork",
             Self::BalancedOperatingPoint(_) => "powerio.OperatingPoint<powerio.BalancedNetwork>",
             Self::MulticonductorOperatingPoint(_) => {
                 "powerio.OperatingPoint<powerio.MulticonductorNetwork>"
@@ -387,6 +390,7 @@ value_conversion!(GeoLayer, GeoLayer);
 value_conversion!(ContingencySet, ContingencySet);
 value_conversion!(SubsystemSet, SubsystemSet);
 value_conversion!(MonitoredSet, MonitoredSet);
+value_conversion!(powerio_water::WaterNetwork, WaterNetwork);
 value_conversion!(OperatingPoint<BalancedNetwork>, BalancedOperatingPoint);
 value_conversion!(
     OperatingPoint<MulticonductorNetwork>,

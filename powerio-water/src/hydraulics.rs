@@ -1,0 +1,475 @@
+//! The SI hydraulic view: the network at one instant, in the form solvers
+//! formulate over.
+//!
+//! Units are metres, cubic metres per second, and seconds. Every link carries
+//! the head loss law `h_from - h_to = r q|q|^(α-1) + m q|q|` (pipes and open
+//! valves) or the head gain law `h_to - h_from = s²a - b s^(2-c) q^c` with
+//! `q ≥ 0` (pumps on a power curve). The formulas follow the EPANET 2.2
+//! manual; [`ResistanceOptions`] states the one choice EPANET makes per
+//! iteration and a fixed coefficient model cannot: the Darcy-Weisbach
+//! friction factor.
+
+use powerio_core::{Diagnostic, Error};
+use serde::{Deserialize, Serialize};
+
+use crate::diagnostics::codes;
+use crate::model::{
+    FlowUnits, HeadlossFormula, LinkStatus, NodeRef, PumpCharacteristic, StatusOverride, ValveKind,
+    ValveSetting, WaterNetwork,
+};
+
+/// Standard gravity, m/s².
+pub const GRAVITY: f64 = 9.806_65;
+/// Kinematic viscosity of water at 20 °C, m²/s.
+pub const WATER_VISCOSITY: f64 = 1.004e-6;
+
+/// How a fixed resistance is derived where EPANET's own depends on flow.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum DarcyFriction {
+    /// The fully rough (von Kármán) limit, independent of flow.
+    FullyTurbulent,
+    /// Swamee-Jain at the Reynolds number of this velocity, in m/s.
+    ReferenceVelocity(f64),
+}
+
+/// Options for [`HydraulicSnapshot::build`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResistanceOptions {
+    pub darcy_friction: DarcyFriction,
+}
+
+impl Default for ResistanceOptions {
+    fn default() -> Self {
+        Self {
+            darcy_friction: DarcyFriction::ReferenceVelocity(1.0),
+        }
+    }
+}
+
+/// The role a node plays in a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeKind {
+    Junction,
+    Reservoir,
+    /// A tank, held at its initial level for the instant.
+    Tank,
+}
+
+/// A node in SI units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicNode {
+    pub id: String,
+    pub kind: NodeKind,
+    /// Elevation, m.
+    pub elevation: f64,
+    /// The head a reservoir or tank fixes, m.
+    pub fixed_head: Option<f64>,
+    /// Demand withdrawn, m³/s (negative for an injection).
+    pub demand: f64,
+    /// Emitter `q = k (h - z)^γ` as `(k, γ)`, k in m³/s per m^γ.
+    pub emitter: Option<(f64, f64)>,
+}
+
+/// Which way a resistive link admits flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowDirection {
+    Both,
+    /// From `from` to `to` only (a check valve).
+    Forward,
+}
+
+/// The law a link obeys in a snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum LinkLaw {
+    /// `h_from - h_to = r q|q|^(α-1) + m q|q|`.
+    Resistance {
+        r: f64,
+        alpha: f64,
+        m: f64,
+        direction: FlowDirection,
+    },
+    /// `h_to - h_from = a - b q^c`, `q ≥ 0`; speed already applied.
+    PumpCurve { a: f64, b: f64, c: f64 },
+    /// No flow.
+    Closed,
+    /// An active pressure or flow control valve. Its setting is a pressure
+    /// in m (PRV, PSV), a pressure drop in m (PBV), or a flow in m³/s (FCV);
+    /// `m` is the open-valve minor loss coefficient.
+    Control {
+        kind: ValveKind,
+        setting: f64,
+        m: f64,
+    },
+}
+
+/// The source table a link came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkKind {
+    Pipe,
+    Pump,
+    Valve,
+}
+
+/// A link in SI units, between dense node indices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicLink {
+    pub id: String,
+    pub kind: LinkKind,
+    pub from: usize,
+    pub to: usize,
+    pub law: LinkLaw,
+}
+
+/// The network at one instant.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicSnapshot {
+    /// Seconds since the start of the simulation.
+    pub time: u64,
+    /// Nodes: junctions, then reservoirs, then tanks, each in source order.
+    pub nodes: Vec<HydraulicNode>,
+    /// Links: pipes, then pumps, then valves, each in source order.
+    pub links: Vec<HydraulicLink>,
+    /// The assumptions made building the view.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// `8 / (g π²)`: converts `K` to a q² coefficient per d⁴.
+fn minor_coefficient(k: f64, d: f64) -> f64 {
+    8.0 * k / (GRAVITY * std::f64::consts::PI.powi(2) * d.powi(4))
+}
+
+fn pattern_factor(
+    net: &WaterNetwork,
+    pattern: Option<&str>,
+    time: u64,
+    default: bool,
+) -> Result<f64, Error> {
+    let p = match pattern {
+        Some(id) => Some(net.pattern(id).ok_or_else(|| {
+            Error::new(
+                &codes::BUILD_WATER_UNSUPPORTED,
+                format!("pattern `{id}` is not defined"),
+            )
+        })?),
+        None if default => net.default_pattern(),
+        None => None,
+    };
+    let Some(p) = p.filter(|p| !p.multipliers.is_empty()) else {
+        return Ok(1.0);
+    };
+    let step = net.times.pattern_timestep.max(1);
+    let period = ((time + net.times.pattern_start) / step) as usize % p.multipliers.len();
+    Ok(p.multipliers[period])
+}
+
+/// Fit EPANET's power function `h = a - b q^c` to a pump curve, in the
+/// curve's own units. One point `(q1, h1)` fixes shutoff head `4/3 h1` and
+/// maximum flow `2 q1`; three points need the first at zero flow.
+fn power_curve(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    let (h0, h1, h2, q1, q2) = match points {
+        [(q1, h1)] => (1.333_34 * h1, *h1, 0.0, *q1, 2.0 * q1),
+        [(q0, h0), (q1, h1), (q2, h2)] if *q0 == 0.0 => (*h0, *h1, *h2, *q1, *q2),
+        _ => return None,
+    };
+    if !(h0 > h1 && h1 > h2 && q2 > q1 && q1 > 0.0) {
+        return None;
+    }
+    let c = ((h0 - h2) / (h0 - h1)).ln() / (q2 / q1).ln();
+    let b = (h0 - h1) / q1.powf(c);
+    (c > 0.0 && b > 0.0).then_some((h0, b, c))
+}
+
+fn unsupported(message: String) -> Error {
+    Error::new(&codes::BUILD_WATER_UNSUPPORTED, message)
+}
+
+impl HydraulicSnapshot {
+    /// Build the view of `net` at `time` seconds.
+    #[allow(clippy::too_many_lines)] // one block per element table
+    pub fn build(net: &WaterNetwork, time: u64, options: ResistanceOptions) -> Result<Self, Error> {
+        let units = net.options.flow_units;
+        let qf = units.to_m3_per_s();
+        let lf = units.length_to_m();
+        let df = units.diameter_to_m();
+        let mut diagnostics = Vec::new();
+
+        let mut nodes = Vec::with_capacity(net.node_count());
+        for j in &net.junctions {
+            let mut demand = 0.0;
+            for d in &j.demands {
+                demand += d.base * pattern_factor(net, d.pattern.as_deref(), time, true)?;
+            }
+            nodes.push(HydraulicNode {
+                id: j.id.clone(),
+                kind: NodeKind::Junction,
+                elevation: j.elevation * lf,
+                fixed_head: None,
+                demand: demand * net.options.demand_multiplier * qf,
+                emitter: j.emitter_coefficient.map(|k| {
+                    let gamma = net.options.emitter_exponent;
+                    (k * qf / units.pressure_to_m().powf(gamma), gamma)
+                }),
+            });
+        }
+        for r in &net.reservoirs {
+            let head = r.head * pattern_factor(net, r.head_pattern.as_deref(), time, false)?;
+            nodes.push(HydraulicNode {
+                id: r.id.clone(),
+                kind: NodeKind::Reservoir,
+                elevation: head * lf,
+                fixed_head: Some(head * lf),
+                demand: 0.0,
+                emitter: None,
+            });
+        }
+        if !net.tanks.is_empty() {
+            diagnostics.push(Diagnostic::of(
+                &codes::BUILD_WATER_ASSUMPTION,
+                "tanks are fixed-head nodes at their initial level for this instant",
+            ));
+        }
+        for t in &net.tanks {
+            nodes.push(HydraulicNode {
+                id: t.id.clone(),
+                kind: NodeKind::Tank,
+                elevation: t.elevation * lf,
+                fixed_head: Some((t.elevation + t.initial_level) * lf),
+                demand: 0.0,
+                emitter: None,
+            });
+        }
+        let index = |id: &str| -> Result<usize, Error> {
+            let at = match net.node(id) {
+                Some(NodeRef::Junction(i)) => i,
+                Some(NodeRef::Reservoir(i)) => net.junctions.len() + i,
+                Some(NodeRef::Tank(i)) => net.junctions.len() + net.reservoirs.len() + i,
+                None => return Err(unsupported(format!("node `{id}` is not defined"))),
+            };
+            Ok(at)
+        };
+        let status_of = |link: &str| {
+            net.status
+                .iter()
+                .rev()
+                .find(|(id, _)| id == link)
+                .map(|(_, s)| s.clone())
+        };
+
+        let mut links = Vec::with_capacity(net.link_count());
+        let formula = net.options.headloss;
+        let alpha = formula.flow_exponent();
+        let nu = WATER_VISCOSITY * net.options.viscosity;
+        let mut darcy_noted = false;
+        for p in &net.pipes {
+            let d = p.diameter * df;
+            let length = p.length * lf;
+            if d <= 0.0 || length <= 0.0 || p.roughness <= 0.0 {
+                return Err(unsupported(format!(
+                    "pipe `{}` needs positive length, diameter, and roughness",
+                    p.id
+                )));
+            }
+            let r = match formula {
+                HeadlossFormula::HazenWilliams => {
+                    10.667 * length / (p.roughness.powf(1.852) * d.powf(4.871))
+                }
+                HeadlossFormula::ChezyManning => {
+                    10.294 * p.roughness.powi(2) * length / d.powf(5.33)
+                }
+                HeadlossFormula::DarcyWeisbach => {
+                    let eps = p.roughness * units.roughness_to_m();
+                    let f = match options.darcy_friction {
+                        DarcyFriction::FullyTurbulent => 0.25 / (eps / (3.7 * d)).log10().powi(2),
+                        DarcyFriction::ReferenceVelocity(v) => {
+                            let re = v * d / nu;
+                            0.25 / (eps / (3.7 * d) + 5.74 / re.powf(0.9)).log10().powi(2)
+                        }
+                    };
+                    if !darcy_noted {
+                        darcy_noted = true;
+                        diagnostics.push(Diagnostic::of(
+                            &codes::BUILD_WATER_ASSUMPTION,
+                            format!("Darcy-Weisbach friction factors are fixed ({:?}); EPANET updates them with flow", options.darcy_friction),
+                        ));
+                    }
+                    8.0 * f * length / (GRAVITY * std::f64::consts::PI.powi(2) * d.powi(5))
+                }
+            };
+            let mut status = p.status;
+            if let Some(StatusOverride::Status(s)) = status_of(&p.id) {
+                // A check valve stays one; Open or Closed applies to it too.
+                status = if p.status == LinkStatus::CheckValve && s == LinkStatus::Open {
+                    LinkStatus::CheckValve
+                } else {
+                    s
+                };
+            }
+            let law = match status {
+                LinkStatus::Closed => LinkLaw::Closed,
+                s => LinkLaw::Resistance {
+                    r,
+                    alpha,
+                    m: minor_coefficient(p.minor_loss, d),
+                    direction: if s == LinkStatus::CheckValve {
+                        FlowDirection::Forward
+                    } else {
+                        FlowDirection::Both
+                    },
+                },
+            };
+            links.push(HydraulicLink {
+                id: p.id.clone(),
+                kind: LinkKind::Pipe,
+                from: index(&p.node1)?,
+                to: index(&p.node2)?,
+                law,
+            });
+        }
+        for p in &net.pumps {
+            let mut speed = p.speed.unwrap_or(1.0)
+                * pattern_factor(net, p.speed_pattern.as_deref(), time, false)?;
+            let mut closed = false;
+            match status_of(&p.id) {
+                Some(StatusOverride::Status(LinkStatus::Closed)) => closed = true,
+                Some(StatusOverride::Setting(s)) => speed = s,
+                _ => {}
+            }
+            let law = if closed || speed <= 0.0 {
+                LinkLaw::Closed
+            } else {
+                match &p.characteristic {
+                    PumpCharacteristic::HeadCurve(id) => {
+                        let curve = net.curve(id).ok_or_else(|| {
+                            unsupported(format!("pump `{}` names undefined curve `{id}`", p.id))
+                        })?;
+                        let (a, b, c) = power_curve(&curve.points).ok_or_else(|| {
+                            unsupported(format!(
+                                "pump `{}`: curve `{id}` is not a one-point or a three-point (first at zero flow) power curve",
+                                p.id
+                            ))
+                        })?;
+                        // Curve units: flow units against length units.
+                        let (a, b) = (a * lf, b * lf / qf.powf(c));
+                        LinkLaw::PumpCurve {
+                            a: speed * speed * a,
+                            b: b * speed.powf(2.0 - c),
+                            c,
+                        }
+                    }
+                    PumpCharacteristic::Power(_) => {
+                        return Err(unsupported(format!(
+                            "pump `{}` is a constant power pump, which the hydraulic view does not yet represent",
+                            p.id
+                        )));
+                    }
+                }
+            };
+            links.push(HydraulicLink {
+                id: p.id.clone(),
+                kind: LinkKind::Pump,
+                from: index(&p.node1)?,
+                to: index(&p.node2)?,
+                law,
+            });
+        }
+        for v in &net.valves {
+            let d = v.diameter * df;
+            if d <= 0.0 {
+                return Err(unsupported(format!(
+                    "valve `{}` needs a positive diameter",
+                    v.id
+                )));
+            }
+            let m = minor_coefficient(v.minor_loss, d);
+            let mut setting = v.setting.clone();
+            let law = match status_of(&v.id) {
+                Some(StatusOverride::Status(LinkStatus::Closed)) => LinkLaw::Closed,
+                Some(StatusOverride::Status(_)) => LinkLaw::Resistance {
+                    r: 0.0,
+                    alpha: 2.0,
+                    m,
+                    direction: FlowDirection::Both,
+                },
+                other => {
+                    if let Some(StatusOverride::Setting(x)) = other {
+                        setting = ValveSetting::Value(x);
+                    }
+                    match (v.kind, setting) {
+                        (ValveKind::Tcv, ValveSetting::Value(k)) => LinkLaw::Resistance {
+                            r: 0.0,
+                            alpha: 2.0,
+                            m: minor_coefficient(k, d),
+                            direction: FlowDirection::Both,
+                        },
+                        (ValveKind::Gpv, _) => {
+                            return Err(unsupported(format!(
+                                "valve `{}` is a general purpose valve, which the hydraulic view does not yet represent",
+                                v.id
+                            )));
+                        }
+                        (kind, ValveSetting::Value(x)) => {
+                            let setting = if kind == ValveKind::Fcv {
+                                x * qf
+                            } else {
+                                x * units.pressure_to_m()
+                            };
+                            LinkLaw::Control { kind, setting, m }
+                        }
+                        (kind, ValveSetting::Curve(c)) => {
+                            return Err(unsupported(format!(
+                                "valve `{}` of type {} names curve `{c}` as its setting",
+                                v.id,
+                                kind.keyword()
+                            )));
+                        }
+                    }
+                }
+            };
+            links.push(HydraulicLink {
+                id: v.id.clone(),
+                kind: LinkKind::Valve,
+                from: index(&v.node1)?,
+                to: index(&v.node2)?,
+                law,
+            });
+        }
+        Ok(Self {
+            time,
+            nodes,
+            links,
+            diagnostics,
+        })
+    }
+
+    /// The flow units the snapshot converted from, for reporting.
+    #[must_use]
+    pub fn source_units(net: &WaterNetwork) -> FlowUnits {
+        net.options.flow_units
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_point_pump_curve_matches_epanet() {
+        let (a, b, c) = power_curve(&[(600.0, 150.0)]).unwrap();
+        assert!((a - 200.001).abs() < 1e-9);
+        assert!((c - 2.0).abs() < 1e-4);
+        // The fitted curve passes through the design point.
+        assert!((a - b * 600f64.powf(c) - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn three_point_pump_curve() {
+        let pts = [(0.0, 100.0), (50.0, 90.0), (100.0, 60.0)];
+        let (a, b, c) = power_curve(&pts).unwrap();
+        for (q, h) in pts {
+            assert!((a - b * f64::powf(q, c) - h).abs() < 1e-9);
+        }
+        assert!(power_curve(&[(1.0, 2.0), (2.0, 1.0)]).is_none());
+    }
+}

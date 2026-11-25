@@ -1,0 +1,212 @@
+//! EPANET `.inp` reading, echo, canonical round trip, and the SI view.
+#![allow(clippy::float_cmp)] // stated values must read back exactly
+
+use powerio_core::Source;
+use powerio_water::hydraulics::{
+    FlowDirection, HydraulicSnapshot, LinkLaw, NodeKind, ResistanceOptions,
+};
+use powerio_water::inp::{read_inp, write_inp};
+use powerio_water::model::{
+    FlowUnits, LinkStatus, PumpCharacteristic, StatusOverride, ValveKind, ValveSetting,
+};
+use powerio_water::{emit_inp, parse};
+
+const FIXTURES: &[&str] = &["two_loop.inp", "feature_tour.inp"];
+
+fn fixture(name: &str) -> String {
+    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn parse_fixture(name: &str) -> powerio_core::PioModule<powerio_water::WaterNetwork> {
+    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    parse(Source::open(path).unwrap()).unwrap()
+}
+
+#[test]
+fn same_format_emission_echoes_the_source_bytes() {
+    for name in FIXTURES {
+        assert_eq!(emit_inp(&parse_fixture(name)), fixture(name), "{name}");
+    }
+}
+
+#[test]
+fn canonical_write_reads_back_to_the_same_network() {
+    for name in FIXTURES {
+        let first = read_inp(&fixture(name)).unwrap().network;
+        let text = write_inp(&first);
+        let second = read_inp(&text).unwrap().network;
+        assert_eq!(first, second, "{name}\n{text}");
+        // The canonical text is a fixed point.
+        assert_eq!(write_inp(&second), text, "{name}");
+    }
+}
+
+#[test]
+fn feature_tour_is_typed_as_stated() {
+    let module = parse_fixture("feature_tour.inp");
+    let net = module.value();
+    assert_eq!(net.options.flow_units, FlowUnits::Gpm);
+    assert_eq!(net.options.demand_multiplier, 1.5);
+    assert_eq!(net.options.default_pattern.as_deref(), Some("1"));
+    assert_eq!(net.times.duration, 86_400);
+    assert_eq!(net.times.pattern_timestep, 7_200);
+
+    let hill = net.junctions.iter().find(|j| j.id == "Hill Top").unwrap();
+    assert_eq!(hill.demands[0].pattern.as_deref(), Some("day"));
+    // [DEMANDS] replaces J21's junction-line demand, keeping categories.
+    let j21 = net.junctions.iter().find(|j| j.id == "J21").unwrap();
+    assert_eq!(j21.demands.len(), 2);
+    assert_eq!(j21.demands[0].category.as_deref(), Some("residential"));
+    assert_eq!(j21.demands[1].pattern, None);
+    let j22 = net.junctions.iter().find(|j| j.id == "J22").unwrap();
+    assert_eq!(j22.emitter_coefficient, Some(0.5));
+
+    let pipe = |id: &str| net.pipes.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(pipe("P11").minor_loss, 0.5);
+    assert_eq!(pipe("P12").status, LinkStatus::CheckValve);
+    assert_eq!(pipe("P22").status, LinkStatus::Closed);
+    assert_eq!(pipe("P31").minor_loss, 0.0);
+
+    assert_eq!(
+        net.pumps[0].characteristic,
+        PumpCharacteristic::HeadCurve("C1".into())
+    );
+    assert_eq!(net.pumps[0].speed_pattern.as_deref(), Some("day"));
+    assert_eq!(net.valves[0].kind, ValveKind::Prv);
+    assert_eq!(net.valves[1].setting, ValveSetting::Value(12.0));
+    assert_eq!(net.patterns[0].multipliers.len(), 12);
+    assert_eq!(net.curves[0].kind.as_deref(), Some("PUMP"));
+    assert_eq!(
+        net.status[1],
+        ("V2".into(), StatusOverride::Status(LinkStatus::Open))
+    );
+    assert_eq!(net.tanks[0].overflow, Some(false));
+
+    let names: Vec<_> = net.retained.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["CONTROLS", "RULES", "ENERGY", "REPORT"]);
+    assert_eq!(net.retained[1].lines.len(), 3);
+    assert!(
+        module.diagnostics().is_empty(),
+        "{:?}",
+        module.diagnostics()
+    );
+}
+
+#[test]
+fn malformed_and_inconsistent_sources_are_refused() {
+    let base = fixture("two_loop.inp");
+    let cases = [
+        (
+            base.replace("1    1     2     1000", "1    1     99    1000"),
+            "VALIDATE.WATER.UNKNOWN_NODE",
+        ),
+        (
+            base.replace("7     160    200", "7     160    200\n6     1      1"),
+            "VALIDATE.WATER.DUPLICATE_ID",
+        ),
+        (base.replace("457.2", "4x7.2"), "PARSE.INP.MALFORMED"),
+        (base.replace("CMH", "FURLONGS"), "PARSE.INP.MALFORMED"),
+    ];
+    for (text, code) in cases {
+        let error = read_inp(&text).err().expect(code);
+        assert_eq!(error.info().map(|i| i.code), Some(code), "{error}");
+    }
+}
+
+#[test]
+fn unknown_references_and_sections_are_reported() {
+    let text = fixture("two_loop.inp")
+        .replace("2     150    100", "2     150    100   nopattern")
+        .replace("[END]", "[MYSTERY]\nkeep me\n[END]");
+    let read = read_inp(&text).unwrap();
+    let codes: Vec<_> = read
+        .diagnostics
+        .iter()
+        .map(|d| d.code().to_owned())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "READ.INP.SECTION_RETAINED",
+            "VALIDATE.WATER.UNKNOWN_REFERENCE"
+        ]
+    );
+    assert!(write_inp(&read.network).contains("[MYSTERY]\nkeep me\n"));
+}
+
+#[test]
+fn two_loop_snapshot_in_si() {
+    let net = parse_fixture("two_loop.inp").into_value();
+    let snap = HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).unwrap();
+    assert_eq!(snap.nodes.len(), 7);
+    let reservoir = snap
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Reservoir)
+        .unwrap();
+    assert_eq!(reservoir.fixed_head, Some(210.0));
+    // 100 m³/h at node 2.
+    assert!((snap.nodes[0].demand - 100.0 / 3600.0).abs() < 1e-15);
+    // Pipe 1: Hazen-Williams r = 10.667 L / (C^1.852 d^4.871).
+    let LinkLaw::Resistance {
+        r,
+        alpha,
+        m,
+        direction,
+    } = snap.links[0].law
+    else {
+        panic!("pipe 1 is resistive")
+    };
+    let expected = 10.667 * 1000.0 / (130f64.powf(1.852) * 0.4572f64.powf(4.871));
+    assert!((r - expected).abs() < 1e-12 * expected);
+    assert_eq!((alpha, m, direction), (1.852, 0.0, FlowDirection::Both));
+}
+
+#[test]
+fn feature_tour_snapshot_applies_patterns_status_and_units() {
+    let net = parse_fixture("feature_tour.inp").into_value();
+    let gpm = FlowUnits::Gpm.to_m3_per_s();
+    // t = 2 h: the "day" pattern is in its second period (1.2), and the
+    // default pattern "1" applies to J12, which names none.
+    let snap = HydraulicSnapshot::build(&net, 7_200, ResistanceOptions::default()).unwrap();
+    let node = |id: &str| snap.nodes.iter().find(|n| n.id == id).unwrap();
+    assert!((node("J11").demand - 150.0 * 1.2 * 1.5 * gpm).abs() < 1e-15);
+    assert!((node("J12").demand - 150.0 * 1.5 * gpm).abs() < 1e-15);
+    assert!((node("J21").demand - (100.0 * 1.2 + 50.0) * 1.5 * gpm).abs() < 1e-15);
+    assert!((node("T1").fixed_head.unwrap() - 970.0 * 0.3048).abs() < 1e-12);
+    let (k, gamma) = node("J22").emitter.unwrap();
+    assert!((k - 0.5 * gpm / 0.703_069_6f64.powf(0.5)).abs() < 1e-15 && gamma == 0.5);
+
+    let link = |id: &str| &snap.links.iter().find(|l| l.id == id).unwrap().law;
+    assert!(matches!(
+        link("P12"),
+        LinkLaw::Resistance {
+            direction: FlowDirection::Forward,
+            ..
+        }
+    ));
+    assert!(matches!(link("P22"), LinkLaw::Closed));
+    assert!(matches!(
+        link("V1"),
+        LinkLaw::Control {
+            kind: ValveKind::Prv,
+            ..
+        }
+    ));
+    // V2 is fixed Open by [STATUS]: only its own minor loss (zero) remains.
+    assert!(matches!(
+        link("V2"),
+        LinkLaw::Resistance { r: 0.0, m: 0.0, .. }
+    ));
+    // The pump runs at speed 1.2 from its pattern: a scales with s².
+    let LinkLaw::PumpCurve { a, .. } = *link("PU9") else {
+        panic!("pump")
+    };
+    assert!((a - 1.2f64.powi(2) * 1.333_34 * 250.0 * 0.3048).abs() < 1e-9);
+    assert!(
+        snap.diagnostics
+            .iter()
+            .any(|d| d.code() == "BUILD.WATER.ASSUMPTION")
+    );
+}

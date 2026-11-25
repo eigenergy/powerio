@@ -1,0 +1,23 @@
+[package]
+name = "powerio-water"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Water distribution network model with a lossless EPANET .inp reader and writer and an SI hydraulic view for solvers."
+readme = "README.md"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/powerio-water"
+keywords = ["epanet", "water", "hydraulics", "parser"]
+categories = ["science", "parsing"]
+
+[dependencies]
+powerio-core = { workspace = true }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
