@@ -131,8 +131,26 @@ pub struct HydraulicSnapshot {
     pub nodes: Vec<HydraulicNode>,
     /// Links: pipes, then pumps, then valves, each in source order.
     pub links: Vec<HydraulicLink>,
+    /// Storage geometry of each tank, in source order, for programs that
+    /// carry tank levels between instants. Within one snapshot a tank is a
+    /// fixed head at its initial level.
+    pub tanks: Vec<HydraulicTank>,
     /// The assumptions made building the view.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A tank's storage in SI units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicTank {
+    /// Dense index of the tank's node.
+    pub node: usize,
+    /// Head at the initial, minimum, and maximum levels, m.
+    pub initial_head: f64,
+    pub min_head: f64,
+    pub max_head: f64,
+    /// Cross-section area, m², for a cylindrical tank; `None` when a volume
+    /// curve sets the volume-level relation instead.
+    pub area: Option<f64>,
 }
 
 /// `8 / (g π²)`: converts `K` to a q² coefficient per d⁴.
@@ -230,7 +248,17 @@ impl HydraulicSnapshot {
                 "tanks are fixed-head nodes at their initial level for this instant",
             ));
         }
+        let mut tanks = Vec::with_capacity(net.tanks.len());
         for t in &net.tanks {
+            let d = t.diameter * lf;
+            tanks.push(HydraulicTank {
+                node: nodes.len(),
+                initial_head: (t.elevation + t.initial_level) * lf,
+                min_head: (t.elevation + t.min_level) * lf,
+                max_head: (t.elevation + t.max_level) * lf,
+                area: (t.volume_curve.is_none() && d > 0.0)
+                    .then_some(std::f64::consts::FRAC_PI_4 * d * d),
+            });
             nodes.push(HydraulicNode {
                 id: t.id.clone(),
                 kind: NodeKind::Tank,
@@ -439,6 +467,7 @@ impl HydraulicSnapshot {
             time,
             nodes,
             links,
+            tanks,
             diagnostics,
         })
     }

@@ -210,3 +210,30 @@ fn feature_tour_snapshot_applies_patterns_status_and_units() {
             .any(|d| d.code() == "BUILD.WATER.ASSUMPTION")
     );
 }
+
+/// Tank storage reaches the snapshot in SI units.
+#[test]
+fn tank_geometry_in_si() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/feature_tour.inp"
+    ))
+    .unwrap();
+    let net = powerio_water::inp::read_inp(&text).unwrap().network;
+    let snap = powerio_water::hydraulics::HydraulicSnapshot::build(
+        &net,
+        0,
+        powerio_water::hydraulics::ResistanceOptions::default(),
+    )
+    .unwrap();
+    let [tank] = snap.tanks.as_slice() else {
+        panic!("one tank expected")
+    };
+    assert_eq!(snap.nodes[tank.node].id, "T1");
+    let ft = 0.3048;
+    assert!((tank.initial_head - 970.0 * ft).abs() < 1e-9);
+    assert!((tank.min_head - 950.0 * ft).abs() < 1e-9);
+    assert!((tank.max_head - 1000.0 * ft).abs() < 1e-9);
+    let d = 50.5 * ft;
+    assert!((tank.area.unwrap() - std::f64::consts::FRAC_PI_4 * d * d).abs() < 1e-9);
+}
