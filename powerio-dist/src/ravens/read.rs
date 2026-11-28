@@ -1628,17 +1628,45 @@ impl Mapper<'_> {
             } else {
                 hot
             };
-            let phases = hot.len();
-            let n = phases as f64;
-            let per_phase = |total: f64| vec![total / n; phases];
-
+            let connection = obj
+                .props
+                .get("EnergyConnection.PhaseConnectionDetail")
+                .and_then(|detail| detail.get("PhaseConnectionDetail.phaseConnection"))
+                .and_then(Value::as_str)
+                .map(kind_suffix);
+            let delta = connection == Some("D");
             let mut map = hot;
-            let configuration = if phases == 1 {
-                Configuration::SinglePhase
-            } else {
-                Configuration::Wye
+            let (configuration, phases) = match (delta, map.len()) {
+                // A single native branch label A/B/C denotes AB/BC/CA.
+                (true, 1) => {
+                    let other = match map[0].as_str() {
+                        "1" => "2",
+                        "2" => "3",
+                        "3" => "1",
+                        _ => {
+                            self.keep_unresolved(obj, "unresolvable generator delta branch");
+                            continue;
+                        }
+                    };
+                    map.push(other.to_owned());
+                    (Configuration::SinglePhase, 1)
+                }
+                // A machine terminal may name both physical conductors.
+                (true, 2) => (Configuration::SinglePhase, 1),
+                (true, n) => (Configuration::Delta, n),
+                (false, n) => {
+                    map.push(powerio_core::cim::NEUTRAL_TERMINAL.to_owned());
+                    (
+                        if n == 1 {
+                            Configuration::SinglePhase
+                        } else {
+                            Configuration::Wye
+                        },
+                        n,
+                    )
+                }
             };
-            map.push(powerio_core::cim::NEUTRAL_TERMINAL.to_owned());
+            let per_phase = |total: f64| vec![total / phases as f64; phases];
 
             let mut extras = extras_with_mrid(obj);
             if let Some(rated_u) = fnum(obj, "RotatingMachine.ratedU") {

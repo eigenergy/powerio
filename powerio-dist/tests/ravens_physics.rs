@@ -523,3 +523,19 @@ Solve
     let imag = back.transformers()[0].extras["%imag"].as_f64().unwrap();
     assert!((imag - 1.1).abs() < 1e-12, "{imag}");
 }
+
+#[test]
+fn upstream_delta_generator_preserves_its_connection_in_canonical_ravens() {
+    let input = include_str!("../../tests/data/dist/ravens/GeneratorPhaseConnections.json");
+    let original = parse_str(input, "ravens-json").unwrap();
+    let emitted = original.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&emitted.text, "ravens-json").unwrap();
+    for net in [&original, &back] {
+        let [machine] = net.generators().as_slice() else {
+            panic!("expected one generator");
+        };
+        assert_eq!(machine.configuration, powerio_dist::Configuration::Delta);
+        assert_eq!(machine.terminal_map, ["1", "2", "3"]);
+        assert_eq!(machine.p_nom, [-8e6 / 3.0; 3]);
+    }
+}

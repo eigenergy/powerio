@@ -1535,19 +1535,37 @@ impl Writer {
             if !self.representable_map(&what, &machine.terminal_map) {
                 continue;
             }
-            if machine.configuration == Configuration::Delta
+            let delta = machine.configuration == Configuration::Delta
                 || (machine.configuration == Configuration::SinglePhase
-                    && machine.terminal_map.last().is_none_or(|t| is_hot(t)))
-            {
-                self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, format!(
-                    "{what}: delta generator connection has no distribution-profile field; record dropped"
-                ));
-                continue;
+                    && machine.terminal_map.len() == 2
+                    && machine.terminal_map.iter().all(|t| is_hot(t)));
+            if delta {
+                let phase_count = machine.terminal_map.len();
+                if !machine.terminal_map.iter().all(|terminal| is_hot(terminal))
+                    || !matches!(phase_count, 2 | 3)
+                    || (phase_count == 2 && machine.p_nom.len().max(machine.q_nom.len()) > 1)
+                {
+                    self.warn(
+                        &C::EMIT_RAVENS_DIST_RECORD_DROPPED,
+                        format!("{what}: delta generator terminals do not identify a single pair or a three-phase bank; record dropped"),
+                    );
+                    continue;
+                }
             }
             let mut obj = identified(
                 "SynchronousMachine",
                 &machine.name,
                 imported_mrid(&machine.extras),
+            );
+            obj.insert(
+                "EnergyConnection.PhaseConnectionDetail".into(),
+                serde_json::json!({
+                    "PhaseConnectionDetail.phaseConnection": if delta {
+                        "PhaseShuntConnectionKind.D"
+                    } else {
+                        "PhaseShuntConnectionKind.Y"
+                    }
+                }),
             );
             // CIM load convention (the upstream opendss2xml converter emits
             // `-gen.kW`): a machine's active/reactive power is injection
