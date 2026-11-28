@@ -2192,102 +2192,11 @@ fn distribution_target_projection(
         let (projected, problems) =
             electrical_projection::ravens_projection(&held, &emission.diagnostics);
         held = projected;
-        for transformer in held.transformers_mut() {
-            // These are measured, documented losses in two exact fixtures,
-            // not permission to waive other transformer parameters.
-            if label == "center tap transformer"
-                && transformer.name == "t1"
-                && transformer.windings.len() == 3
-                && transformer.xsc_pct.len() == 3
-                && transformer.xsc_pct[1..].iter().any(|x| *x != 0.0)
-            {
-                let prefix =
-                    "transformer t1: only the first winding pair's short-circuit reactance";
-                if !emission.diagnostics.iter().any(|d| {
-                    d.code() == "EMIT.RAVENS_DIST.VALUE_COLLAPSED"
-                        && d.message().starts_with(prefix)
-                }) {
-                    cell.failures.push(format!(
-                        "{label}: missing named multi-winding reactance loss finding"
-                    ));
-                }
-                cell.verification_notes.push((label, format!("known RAVENS projection: transformer t1 leakage pairs 1 and 2 {:?} -> [0, 0]; exact projected values checked; electrical equivalence is not claimed", &transformer.xsc_pct[1..])));
-                transformer.xsc_pct[1..].fill(0.0);
-            }
-            if label == "PMD MATH two winding"
-                && ["tx1", "tx1_1", "tx1_2", "tx1_3"].contains(&transformer.name.as_str())
-            {
-                for (index, winding) in transformer.windings.iter_mut().enumerate() {
-                    if winding.tap.total_cmp(&1.0).is_eq() {
-                        continue;
-                    }
-                    let prefix = format!(
-                        "transformer {}: winding {} tap {} is dropped",
-                        transformer.name,
-                        index + 1,
-                        winding.tap
-                    );
-                    if !emission.diagnostics.iter().any(|d| {
-                        d.code() == "EMIT.RAVENS_DIST.FIELD_DROPPED"
-                            && d.message().starts_with(&prefix)
-                    }) {
-                        cell.failures.push(format!(
-                            "{label}: missing named winding {} tap loss finding",
-                            index + 1
-                        ));
-                    }
-                    cell.verification_notes.push((label, format!("known RAVENS projection: transformer {} winding {} tap {} -> 1; exact projected ratio checked; electrical equivalence is not claimed", transformer.name, index + 1, winding.tap)));
-                    winding.tap = 1.0;
-                }
-            }
-        }
         cell.failures.extend(
             problems
                 .into_iter()
                 .map(|problem| format!("{label}: {problem}")),
         );
-        if label == "pandapower three-phase" {
-            // A measured, documented loss of this fixture: the zero-sequence
-            // correction is a full (Y/3) * ones(3, 3) matrix.
-            let name = "trafo_0_zero_sequence_lv";
-            if let Some(shunt) = held.shunts_mut().iter_mut().find(|s| s.name == name) {
-                let prefix = format!("shunt {name}: off-diagonal susceptance");
-                if !emission.diagnostics.iter().any(|d| {
-                    d.code() == "EMIT.RAVENS_DIST.VALUE_COLLAPSED"
-                        && d.message().starts_with(&prefix)
-                }) {
-                    cell.failures.push(format!(
-                        "{label}: missing named off-diagonal shunt loss finding for {name}"
-                    ));
-                }
-                for matrix in [&mut shunt.g, &mut shunt.b] {
-                    for (i, row) in matrix.iter_mut().enumerate() {
-                        for (j, value) in row.iter_mut().enumerate() {
-                            if i != j {
-                                *value = 0.0;
-                            }
-                        }
-                    }
-                }
-                cell.verification_notes.push((label, format!("known RAVENS projection: shunt {name} off-diagonal G and B -> 0; the finding names the susceptance only; exact projected diagonal checked; electrical equivalence is not claimed")));
-            }
-            let name = "asymmetric_sgen_0";
-            if let Some(generator) = held.generators_mut().iter_mut().find(|g| g.name == name) {
-                let prefix = format!("generator {name}: unequal per-phase active power");
-                if !emission.diagnostics.iter().any(|d| {
-                    d.code() == "EMIT.RAVENS_DIST.VALUE_COLLAPSED"
-                        && d.message().starts_with(&prefix)
-                }) {
-                    cell.failures.push(format!(
-                        "{label}: missing named per-phase power loss finding for {name}"
-                    ));
-                }
-                let stated = generator.p_nom.clone();
-                balance_phases(&mut generator.p_nom);
-                balance_phases(&mut generator.q_nom);
-                cell.verification_notes.push((label, format!("known RAVENS projection: generator {name} per-phase P {stated:?} -> {:?}; exact projected values checked; electrical equivalence is not claimed", generator.p_nom)));
-            }
-        }
     }
     // Fixed by #863: the DSS writer now splits a generator with unequal
     // phase powers into one single phase generator per phase, the same
@@ -2355,12 +2264,6 @@ fn distribution_target_projection(
         }
     }
     held
-}
-
-/// Every phase takes the mean of the stated phase values.
-fn balance_phases(values: &mut [f64]) {
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    values.fill(mean);
 }
 
 /// The DSS writer states a full shunt admittance matrix as phase to phase
