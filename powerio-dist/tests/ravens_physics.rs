@@ -256,19 +256,18 @@ fn one_sided_voltage_limit_survives() {
 }
 
 #[test]
-fn unsupported_delta_inverter_is_diagnosed_instead_of_rewired() {
+fn delta_inverter_preserves_its_single_phase_terminal_pair() {
     let net = parse_dss_str(
         "clear\nnew circuit.c basekv=0.4 bus1=b\nnew pvsystem.pv bus1=b.1.2 phases=1 conn=delta kv=0.4 kva=10 pmpp=10\n",
     );
     let output = net.emit_value(DistTargetFormat::RavensJson);
-    assert!(
-        output
-            .warnings
-            .iter()
-            .any(|w| w.contains("RECORD_DROPPED") && w.contains("ibr pv"))
-    );
     let back = parse_str(&output.text, "ravens-json").unwrap();
-    assert_eq!(back.ibrs().len(), 0);
+    assert_eq!(
+        back.ibrs()[0].topology,
+        powerio_dist::IbrTopology::SinglePhase
+    );
+    assert_eq!(back.ibrs()[0].terminal_map, ["1", "2"]);
+    assert_eq!(back.ibrs()[0].s_max, net.ibrs()[0].s_max);
 }
 
 #[test]

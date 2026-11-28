@@ -61,6 +61,7 @@ pub(crate) fn parse_ravens_collecting(
         node_grounded: BTreeSet::new(),
         node_grounds: BTreeMap::new(),
         consumed: BTreeSet::new(),
+        mapped_taps: BTreeSet::new(),
         ungrounded_single_phase: Vec::new(),
     };
     mapper.warn(
@@ -402,6 +403,45 @@ fn letters_to_terminals(letters: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn energy_connection(obj: &Obj, hot: Vec<String>) -> Option<(Configuration, Vec<String>, usize)> {
+    let connection = obj
+        .props
+        .get("EnergyConnection.PhaseConnectionDetail")
+        .and_then(|detail| detail.get("PhaseConnectionDetail.phaseConnection"))
+        .and_then(Value::as_str)
+        .map(kind_suffix);
+    let delta = connection == Some("D");
+    let mut map = hot;
+    let (configuration, phases) = match (delta, map.len()) {
+        // A single native branch label A/B/C denotes AB/BC/CA.
+        (true, 1) => {
+            let other = match map[0].as_str() {
+                "1" => "2",
+                "2" => "3",
+                "3" => "1",
+                _ => return None,
+            };
+            map.push(other.to_owned());
+            (Configuration::SinglePhase, 1)
+        }
+        // A machine terminal may name both physical conductors.
+        (true, 2) => (Configuration::SinglePhase, 1),
+        (true, n) => (Configuration::Delta, n),
+        (false, n) => {
+            map.push(powerio_core::cim::NEUTRAL_TERMINAL.to_owned());
+            (
+                if n == 1 {
+                    Configuration::SinglePhase
+                } else {
+                    Configuration::Wye
+                },
+                n,
+            )
+        }
+    };
+    Some((configuration, map, phases))
+}
+
 fn hot_terminals(letters: &[String]) -> Vec<String> {
     letters_to_terminals(letters)
         .into_iter()
@@ -592,6 +632,7 @@ struct Mapper<'a> {
     /// Grounded terminals a `Ground` states per connectivity node.
     node_grounds: BTreeMap<String, Vec<String>>,
     /// Concrete kinds a typed mapping claimed (nested helpers included).
+    mapped_taps: BTreeSet<String>,
     consumed: BTreeSet<&'static str>,
     /// Single phase wye loads stating `grounded` false: (load index, node).
     ungrounded_single_phase: Vec<(usize, String)>,
@@ -1546,24 +1587,87 @@ impl Mapper<'_> {
             let delta = kind == Some("D");
             // `Yn`: the bank's neutral is grounded at its node.
             let grounded = kind == Some("Yn");
-            if delta {
-                self.warn(
-                    &C::READ_RAVENS_DIST_VALUE_COLLAPSED,
-                    format!(
-                        "shunt {name}: delta connection kept as per-phase diagonal susceptance; \
-                     the off-diagonal geometry is not reconstructed"
-                    ),
-                );
-            }
             let sections = fnum(obj, "ShuntCompensator.sections")
                 .or_else(|| fnum(obj, "ShuntCompensator.normalSections"))
                 .unwrap_or(1.0);
             let b_phase = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0) * sections;
             let g_phase = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0) * sections;
-            let diag = |v: f64| -> ConductorMatrix {
-                (0..n)
-                    .map(|i| (0..n).map(|j| if i == j { v } else { 0.0 }).collect())
-                    .collect()
+            let admittance = |axis: &str, positive: f64| -> Option<ConductorMatrix> {
+                let mut matrix = vec![vec![0.0; n]; n];
+                if let Some(rows) = obj
+                    .props
+                    .get("ShuntCompensator.ShuntCompensatorPhase")
+                    .and_then(Value::as_array)
+                    .filter(|rows| !rows.is_empty())
+                {
+                    for row in rows {
+                        let label = kind_suffix(row.get("ShuntCompensatorPhase.phase")?.as_str()?);
+                        let terminal = phase_terminal(label)?;
+                        let value = row
+                            .get(format!("LinearShuntCompensatorPhase.{axis}PerSection"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0)
+                            * row
+                                .get("ShuntCompensatorPhase.sections")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(sections);
+                        let pair = if delta && n == 2 {
+                            Some((0, 1))
+                        } else if delta {
+                            let other = match terminal {
+                                "1" => "2",
+                                "2" => "3",
+                                "3" => "1",
+                                _ => return None,
+                            };
+                            Some((
+                                map.iter().position(|t| t == terminal)?,
+                                map.iter().position(|t| t == other)?,
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((i, j)) = pair {
+                            matrix[i][i] += value;
+                            matrix[j][j] += value;
+                            matrix[i][j] -= value;
+                            matrix[j][i] -= value;
+                        } else {
+                            let i = map.iter().position(|t| t == terminal)?;
+                            matrix[i][i] += value;
+                            if let Some(j) = map.iter().position(|t| crate::cim::is_wire_neutral(t))
+                                && i != j
+                                && rows.len() < n
+                            {
+                                matrix[j][j] += value;
+                                matrix[i][j] -= value;
+                                matrix[j][i] -= value;
+                            }
+                        }
+                    }
+                } else {
+                    let zero = fnum(obj, &format!("LinearShuntCompensator.{axis}0PerSection"))
+                        .map_or(positive, |v| v * sections);
+                    if n == 3
+                        && positive != zero
+                        && map.iter().all(|t| !crate::cim::is_wire_neutral(t))
+                    {
+                        return Some(crate::sequence::calc_phase_from_sequence(
+                            n,
+                            positive,
+                            zero,
+                            crate::sequence::SequenceThird::DivideFirst,
+                        ));
+                    }
+                    for (i, row) in matrix.iter_mut().enumerate() {
+                        row[i] = positive;
+                    }
+                }
+                Some(matrix)
+            };
+            let (Some(g), Some(b)) = (admittance("g", g_phase), admittance("b", b_phase)) else {
+                self.keep_unresolved(obj, "unrecognized shunt phase connection");
+                continue;
             };
 
             let mut extras = extras_with_mrid(obj);
@@ -1591,8 +1695,7 @@ impl Mapper<'_> {
             }
 
             self.use_terminals(&at.node, &map);
-            let mut shunt =
-                DistShunt::new(name, at.node.clone(), map, diag(g_phase), diag(b_phase));
+            let mut shunt = DistShunt::new(name, at.node.clone(), map, g, b);
             shunt.extras = extras;
             self.net.shunts_mut().push(shunt);
         }
@@ -1603,6 +1706,7 @@ impl Mapper<'_> {
     fn map_machines(&mut self) {
         self.claim(&[
             "SynchronousMachine",
+            "SynchronousMachinePhase",
             "AsynchronousMachine",
             "GeneratingUnit",
         ]);
@@ -1628,43 +1732,9 @@ impl Mapper<'_> {
             } else {
                 hot
             };
-            let connection = obj
-                .props
-                .get("EnergyConnection.PhaseConnectionDetail")
-                .and_then(|detail| detail.get("PhaseConnectionDetail.phaseConnection"))
-                .and_then(Value::as_str)
-                .map(kind_suffix);
-            let delta = connection == Some("D");
-            let mut map = hot;
-            let (configuration, phases) = match (delta, map.len()) {
-                // A single native branch label A/B/C denotes AB/BC/CA.
-                (true, 1) => {
-                    let other = match map[0].as_str() {
-                        "1" => "2",
-                        "2" => "3",
-                        "3" => "1",
-                        _ => {
-                            self.keep_unresolved(obj, "unresolvable generator delta branch");
-                            continue;
-                        }
-                    };
-                    map.push(other.to_owned());
-                    (Configuration::SinglePhase, 1)
-                }
-                // A machine terminal may name both physical conductors.
-                (true, 2) => (Configuration::SinglePhase, 1),
-                (true, n) => (Configuration::Delta, n),
-                (false, n) => {
-                    map.push(powerio_core::cim::NEUTRAL_TERMINAL.to_owned());
-                    (
-                        if n == 1 {
-                            Configuration::SinglePhase
-                        } else {
-                            Configuration::Wye
-                        },
-                        n,
-                    )
-                }
+            let Some((configuration, map, phases)) = energy_connection(obj, hot) else {
+                self.keep_unresolved(obj, "unresolvable energy connection");
+                continue;
             };
             let per_phase = |total: f64| vec![total / phases as f64; phases];
 
@@ -1682,14 +1752,39 @@ impl Mapper<'_> {
             // upstream opendss2xml `-gen.kW`); undo it so DistGenerator holds
             // generation as positive watts. The maxQ/minQ bounds are not
             // negated.
-            let mut machine = DistGenerator::new(
-                name,
-                at.node.clone(),
-                map.clone(),
-                configuration,
-                per_phase(-f_or(obj, "RotatingMachine.p", 0.0)),
-                per_phase(-f_or(obj, "RotatingMachine.q", 0.0)),
-            );
+            let phase_records = obj
+                .props
+                .get("SynchronousMachine.SynchronousMachinePhase")
+                .and_then(Value::as_array);
+            let dispatch = |field: &str| -> Option<Vec<f64>> {
+                let total = fnum(obj, &format!("RotatingMachine.{field}"));
+                let Some(rows) = phase_records else {
+                    return Some(total.map_or_else(Vec::new, |v| per_phase(-v)));
+                };
+                let prop = format!("SynchronousMachinePhase.{field}");
+                if !rows.iter().any(|row| row.get(&prop).is_some()) {
+                    return Some(total.map_or_else(Vec::new, |v| per_phase(-v)));
+                }
+                let labels = super::channel_labels(configuration, &map, phases)?;
+                labels
+                    .into_iter()
+                    .map(|label| {
+                        let mut matching = rows.iter().filter(|row| {
+                            row.get("SynchronousMachinePhase.phase")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| kind_suffix(s) == label)
+                        });
+                        let value = matching.next()?.get(&prop)?.as_f64()?;
+                        matching.next().is_none().then_some(-value)
+                    })
+                    .collect()
+            };
+            let (Some(p), Some(q)) = (dispatch("p"), dispatch("q")) else {
+                self.keep_unresolved(obj, "generator phase powers do not match its terminals");
+                continue;
+            };
+            let mut machine =
+                DistGenerator::new(name, at.node.clone(), map.clone(), configuration, p, q);
             machine.q_max = fnum(obj, "SynchronousMachine.maxQ").map(per_phase);
             machine.q_min = fnum(obj, "SynchronousMachine.minQ").map(per_phase);
             if let Some(Value::Object(unit)) = obj.props.get("RotatingMachine.GeneratingUnit") {
@@ -1735,9 +1830,11 @@ impl Mapper<'_> {
             } else {
                 hot
             };
-            let phases = hot.len();
-            let n = phases as f64;
-            let per_phase = |total: f64| vec![total / n; phases];
+            let Some((configuration, map, phases)) = energy_connection(obj, hot) else {
+                self.keep_unresolved(obj, "unresolvable energy connection");
+                continue;
+            };
+            let per_phase = |total: f64| vec![total / phases as f64; phases];
 
             let unit = obj
                 .props
@@ -1764,11 +1861,10 @@ impl Mapper<'_> {
 
             let rated_s = f_or(obj, "PowerElectronicsConnection.ratedS", 0.0);
             let rated_u = fnum(obj, "PowerElectronicsConnection.ratedU");
-            let mut map = hot;
-            map.push(powerio_core::cim::NEUTRAL_TERMINAL.to_owned());
-            let topology = match phases {
-                1 => IbrTopology::SinglePhase,
-                _ => IbrTopology::ThreeLeg,
+            let topology = match configuration {
+                Configuration::SinglePhase => IbrTopology::SinglePhase,
+                Configuration::Delta => IbrTopology::ThreeLeg,
+                Configuration::Wye => IbrTopology::FourLeg,
             };
 
             let mut extras = extras_with_mrid(obj);
@@ -2278,87 +2374,94 @@ impl Mapper<'_> {
                 }
             };
 
-            // Short-circuit reactance: the test rides inline under the
-            // energised end's catalog record; the pairing beyond two
-            // windings is not encoded, so it maps for two-winding tanks.
-            let n_pairs = crate::model::pair_keys(windings.len()).len();
-            let mut xsc_pct = vec![0.0; n_pairs];
-            let mut found_sc = false;
-            for (num, einfo) in &end_infos {
-                let Some(Value::Array(tests)) =
-                    einfo.get("TransformerEndInfo.EnergisedEndShortCircuitTests")
+            // The converter numbers tests in upper-triangular pair order.
+            // Require either the grounded-end reference or a name and energised
+            // end that agree with this convention before assigning a measurement.
+            let pairs = crate::model::pair_keys(windings.len());
+            let mut xsc_pct = vec![0.0; pairs.len()];
+            let mut seen = BTreeSet::new();
+            for (index, (num, _)) in ends.iter().enumerate() {
+                let einfo = end_infos[num];
+                let Some(tests) = einfo
+                    .get("TransformerEndInfo.EnergisedEndShortCircuitTests")
+                    .and_then(Value::as_array)
                 else {
                     continue;
                 };
                 for test in tests {
-                    let Some(test) = test.as_object() else {
+                    let grounded = test
+                        .get("ShortCircuitTest.GroundedEnds")
+                        .and_then(|v| {
+                            v.as_array()
+                                .and_then(|a| (a.len() == 1).then(|| &a[0]))
+                                .or(Some(v))
+                        })
+                        .and_then(pointer_name);
+                    let ordinal = test
+                        .get("IdentifiedObject.name")
+                        .and_then(Value::as_str)
+                        .and_then(|name| name.strip_suffix("_shortcircuit"))
+                        .and_then(|s| s.rsplit_once('_'))
+                        .filter(|(prefix, _)| {
+                            *prefix == info.name
+                                || einfo
+                                    .get("IdentifiedObject.name")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.rsplit_once('_'))
+                                    .is_some_and(|(p, _)| p == *prefix)
+                        })
+                        .and_then(|(_, s)| s.parse::<usize>().ok())
+                        .and_then(|v| v.checked_sub(1));
+                    let pair = if let Some(name) = grounded {
+                        ends.iter()
+                            .position(|(n, _)| {
+                                end_infos[n]
+                                    .get("IdentifiedObject.name")
+                                    .and_then(Value::as_str)
+                                    == Some(name)
+                            })
+                            .and_then(|j| {
+                                pairs
+                                    .iter()
+                                    .position(|pair| *pair == (index.min(j), index.max(j)))
+                            })
+                    } else if pairs.len() == 1 {
+                        Some(0)
+                    } else {
+                        ordinal.filter(|&k| pairs.get(k).is_some_and(|p| p.0 == index))
+                    };
+                    let Some(k) = pair.filter(|k| !seen.contains(k)) else {
+                        self.warn(&C::READ_RAVENS_DIST_FIELD_UNMAPPED,format!("transformer tank {name}: short-circuit test on end {num} has an ambiguous or duplicate winding pair"));
                         continue;
                     };
-                    let z = test
+                    let Some(z) = test
                         .get("ShortCircuitTest.leakageImpedance")
                         .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    let base_power = test
+                    else {
+                        continue;
+                    };
+                    let base = test
                         .get("TransformerTest.basePower")
                         .and_then(Value::as_f64)
-                        .or_else(|| {
-                            einfo
-                                .get("TransformerEndInfo.ratedS")
-                                .and_then(Value::as_f64)
-                        })
-                        .unwrap_or(0.0);
-                    let rated_u = einfo
-                        .get("TransformerEndInfo.ratedU")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
+                        .unwrap_or(windings[index].s_rating);
                     if let Some(z_base) =
-                        crate::electrical::calc_impedance_base(rated_u, base_power)
+                        crate::electrical::calc_impedance_base(windings[index].v_ref, base)
                     {
-                        if !found_sc {
-                            // The MG-RAVENS tools' leakage impedance: percent
-                            // magnitude times base ohms, the pair resistance
-                            // included (see the writer).
-                            let r_pair = super::write::pair_resistance_pct(&windings);
-                            let z_pct = z / z_base;
-                            if z_pct < r_pair {
-                                self.warn(
-                                    &C::READ_RAVENS_DIST_VALUE_SUBSTITUTED,
-                                    format!(
-                                        "transformer tank {name}: leakage impedance {z} is \
-                                         {z_pct}% of the base, below the windings' {r_pair}% \
-                                         resistance; the reactance is 0 (a document stating \
-                                         plain CIM ohms reads this way)"
-                                    ),
-                                );
-                            }
-                            let x_pct = super::write::leakage_reactance_pct(z_pct, r_pair);
-                            // The test's base power, restated on winding 1's.
-                            let s_1 = windings.first().map_or(0.0, |w| w.s_rating);
-                            // Bit exact: an equal base must not pick up the
-                            // one ULP a multiply then divide can add.
-                            xsc_pct[0] = if s_1 > 0.0
-                                && base_power > 0.0
-                                && s_1.to_bits() != base_power.to_bits()
-                            {
-                                x_pct * s_1 / base_power
-                            } else {
-                                x_pct
-                            };
-                            found_sc = true;
-                        } else if windings.len() > 2 {
-                            self.warn(
-                                &C::READ_RAVENS_DIST_FIELD_UNMAPPED,
-                                format!(
-                                    "transformer tank {name}: additional short-circuit test on \
-                                 end {num} is not mapped (winding-pair topology beyond two \
-                                 windings is not encoded in the document)"
-                                ),
-                            );
+                        let r = super::write::pair_resistance_pct(&windings, pairs[k], base);
+                        if z / z_base < r {
+                            self.warn(&C::READ_RAVENS_DIST_VALUE_SUBSTITUTED,format!("transformer tank {name}: leakage impedance {z} is below the winding pair resistance; reactance is zero"));
                         }
+                        let x = super::write::leakage_reactance_pct(z / z_base, r);
+                        xsc_pct[k] = if base == windings[0].s_rating {
+                            x
+                        } else {
+                            x * (windings[0].s_rating / base)
+                        };
+                        seen.insert(k);
                     }
                 }
             }
-            if !found_sc {
+            if seen.len() < pairs.len() {
                 self.defaulted("transformer", &name, "xhl");
             }
 
@@ -2408,12 +2511,58 @@ impl Mapper<'_> {
 
             // The end that points at its tap changer is the regulated one
             // (`opendss2xml` writes the pointer on the tap winding).
-            let pointed = ends.iter().enumerate().find_map(|(k, (_, end))| {
-                end.get("TransformerEnd.RatioTapChanger")
-                    .and_then(pointer_name)
-                    .map(|rtc| (k, rtc.to_owned()))
-            });
-            self.apply_tap_changers(&name, pointed, &mut windings);
+            let mut retained = Map::new();
+            let pointed = ends
+                .iter()
+                .enumerate()
+                .filter_map(|(k, (_, end))| {
+                    end.get("TransformerEnd.RatioTapChanger")
+                        .and_then(pointer_name)
+                        .map(|name| (Some(k), name))
+                })
+                .collect::<Vec<_>>();
+            let controls = if pointed.is_empty() {
+                vec![(None, name.as_str())]
+            } else {
+                pointed
+            };
+            for (index, rtc_name) in controls {
+                let Some(rtc) = self
+                    .doc
+                    .of_kind("RatioTapChanger")
+                    .find(|o| o.name == rtc_name)
+                else {
+                    if index.is_some() {
+                        self.warn(
+                            &C::READ_RAVENS_DIST_FIELD_UNMAPPED,
+                            format!("transformer tank {name}: missing tap changer {rtc_name}"),
+                        );
+                    }
+                    continue;
+                };
+                let neutral_u = f_or(rtc, "TapChanger.neutralU", 0.0);
+                let k = index
+                    .or_else(|| {
+                        windings.iter().position(|w| {
+                            neutral_u > 0.0 && (w.v_ref - neutral_u).abs() <= 1e-6 * neutral_u.abs()
+                        })
+                    })
+                    .unwrap_or(windings.len() - 1);
+                windings[k].tap = super::tap_ratio(&rtc.props);
+                retained.insert((k + 1).to_string(), rtc.props.clone().into());
+                self.mapped_taps.insert(rtc.name.clone());
+            }
+            if !retained.is_empty() {
+                extras.insert("ravens_tap_changers".into(), retained.into());
+            }
+            for (key, prop) in [
+                ("normhkva", "TransformerEndInfo.shortTermS"),
+                ("emerghkva", "TransformerEndInfo.emergencyS"),
+            ] {
+                if let Some(value) = end_infos[&ends[0].0].get(prop).and_then(Value::as_f64) {
+                    extras.insert(key.into(), (value / 1e3).into());
+                }
+            }
             let mut transformer = DistTransformer::new(name, windings, xsc_pct, phases.max(1));
             transformer.extras = extras;
             if let Some(convention) = leadlag {
@@ -2424,60 +2573,6 @@ impl Mapper<'_> {
             self.net.transformers_mut().push(transformer);
         }
         Ok(())
-    }
-
-    /// A `TransformerEnd.RatioTapChanger` pointer names the tap changer and
-    /// its regulated end. Without one, the record links to its tank by name
-    /// (the older upstream exports) and the regulated end is matched through
-    /// `TapChanger.neutralU` against the winding rated voltages. The control
-    /// settings themselves stay untyped.
-    fn apply_tap_changers(
-        &mut self,
-        tank: &str,
-        pointed: Option<(usize, String)>,
-        windings: &mut [DistWinding],
-    ) {
-        let (rtc_name, pointed_end) = match pointed {
-            Some((end, rtc)) => (rtc, Some(end)),
-            None => (tank.to_owned(), None),
-        };
-        let Some(rtc) = self
-            .doc
-            .of_kind("RatioTapChanger")
-            .find(|o| o.name == rtc_name)
-        else {
-            return;
-        };
-        let step = f_or(rtc, "TapChanger.step", 1.0);
-        let neutral_step = f_or(rtc, "TapChanger.neutralStep", 0.0);
-        let increment = f_or(rtc, "RatioTapChanger.stepVoltageIncrement", 0.0);
-        // Two vintages: `step` as the tap ratio directly (the OpenDSS
-        // exporters), or as an integer position against neutralStep and a
-        // percent increment (the CIM definition).
-        let ratio = if (0.5..=1.5).contains(&step) {
-            step
-        } else {
-            1.0 + (step - neutral_step) * increment / 100.0
-        };
-        let neutral_u = f_or(rtc, "TapChanger.neutralU", 0.0);
-        let target = pointed_end.filter(|&end| end < windings.len()).or_else(|| {
-            windings
-                .iter()
-                .position(|w| {
-                    neutral_u > 0.0 && (w.v_ref - neutral_u).abs() <= 1e-6 * neutral_u.abs()
-                })
-                .or_else(|| windings.len().checked_sub(1))
-        });
-        if let Some(i) = target {
-            windings[i].tap = ratio;
-        }
-        self.warn(
-            &C::READ_RAVENS_DIST_RETAINED_SOURCE_ONLY,
-            format!(
-                "transformer tank {tank}: RatioTapChanger sets the winding tap to {ratio}; the \
-             regulator control settings are preserved untyped"
-            ),
-        );
     }
 
     // ----- buses ------------------------------------------------------------
@@ -2666,7 +2761,11 @@ impl Mapper<'_> {
             .objects
             .iter()
             .enumerate()
-            .filter(|(_, o)| !o.nested && !self.consumed.contains(o.kind.as_str()))
+            .filter(|(_, o)| {
+                !o.nested
+                    && !self.consumed.contains(o.kind.as_str())
+                    && !(o.kind == "RatioTapChanger" && self.mapped_taps.contains(&o.name))
+            })
             .map(|(i, _)| i)
             .collect();
         for i in unclaimed {

@@ -838,6 +838,30 @@ pub struct DistShunt {
 }
 
 impl DistShunt {
+    /// Positive- and zero-sequence (G, B) for a transposed three-phase shunt.
+    /// Both matrices must have equal self entries and equal mutual entries.
+    #[must_use]
+    pub fn sequence_admittances(&self) -> Option<[(f64, f64); 2]> {
+        fn sequence(matrix: &ConductorMatrix) -> Option<(f64, f64)> {
+            if matrix.len() != 3 || matrix.iter().any(|row| row.len() != 3) {
+                return None;
+            }
+            let own = matrix[0][0];
+            let mutual = matrix[0][1];
+            if !matrix.iter().enumerate().all(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .all(|(j, &v)| v == if i == j { own } else { mutual })
+            }) {
+                return None;
+            }
+            Some((own - mutual, own + 2.0 * mutual))
+        }
+        let (g1, g0) = sequence(&self.g)?;
+        let (b1, b0) = sequence(&self.b)?;
+        Some([(g1, b1), (g0, b0)])
+    }
+
     #[must_use]
     pub fn new(
         name: impl Into<String>,
