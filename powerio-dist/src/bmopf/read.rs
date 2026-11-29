@@ -991,10 +991,16 @@ impl Reader<'_> {
                         .insert("bmopf_meta".into(), Value::Object(items.clone()));
                 }
                 other => {
-                    self.diagnostics.push(
-                        &C::READ_BMOPF_RETAINED_SOURCE_ONLY,
-                        format!("top level `{other}` has no typed PowerIO representation; kept as named JSON data"),
-                    );
+                    if other != "time_series"
+                        || !items
+                            .values()
+                            .all(crate::load_shape::representable_bmopf_series)
+                    {
+                        self.diagnostics.push(
+                            &C::READ_BMOPF_RETAINED_SOURCE_ONLY,
+                            format!("top level `{other}` has no typed PowerIO representation; kept as named JSON data"),
+                        );
+                    }
                     for (name, v) in items {
                         self.net.untyped_objects_mut().push(UntypedObject {
                             class: other.to_string(),

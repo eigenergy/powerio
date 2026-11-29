@@ -30,6 +30,27 @@ fn visit(value: &mut Value, kind: &str, action: &mut impl FnMut(&mut Value)) {
 }
 
 #[test]
+fn native_two_wire_delta_capacitor_preserves_its_branch_admittance() {
+    let doc = json!({"LinearShuntCompensator":{"cap":{
+        "Ravens.cimObjectType":"LinearShuntCompensator",
+        "ShuntCompensator.phaseConnection":"PhaseShuntConnectionKind.D",
+        "LinearShuntCompensator.bPerSection":0.25,
+        "LinearShuntCompensator.b0PerSection":0.0,
+        "ShuntCompensator.sections":2,
+        "ConductingEquipment.Terminals":[terminal("port","BC")]
+    }}});
+    let net = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    let expected = vec![vec![0.5, -0.5], vec![-0.5, 0.5]];
+    assert_eq!(net.shunts()[0].terminal_map, ["2", "3"]);
+    assert_eq!(net.shunts()[0].b, expected);
+    let output = net.emit_value(DistTargetFormat::RavensJson);
+    assert_eq!(
+        parse_str(&output.text, "ravens-json").unwrap().shunts()[0].b,
+        expected
+    );
+}
+
+#[test]
 fn source_sequence_impedance_is_an_electrical_branch() {
     let text = json!({"EnergySource":{"s":{
         "Ravens.cimObjectType":"EnergySource",
@@ -537,4 +558,131 @@ fn upstream_delta_generator_preserves_its_connection_in_canonical_ravens() {
         assert_eq!(machine.terminal_map, ["1", "2", "3"]);
         assert_eq!(machine.p_nom, [-8e6 / 3.0; 3]);
     }
+}
+
+#[test]
+fn standard_integer_tap_and_multiple_off_nominal_windings() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=a\nnew transformer.t phases=3 windings=2 buses=(a b) conns=(wye wye) kvs=(12 0.48) kvas=(100 80) taps=(1.05 0.98) xhl=6\n",
+    );
+    let out = net.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(
+        back.transformers()[0]
+            .windings
+            .iter()
+            .map(|w| w.tap)
+            .collect::<Vec<_>>(),
+        [1.05, 0.98]
+    );
+    let mut json: Value = serde_json::from_str(&out.text).unwrap();
+    let rtc = &mut json["PowerSystemResource"]["TapChanger"]["RatioTapChanger"]["t_tap_1"];
+    rtc["TapChanger.step"] = 1.into();
+    rtc["TapChanger.neutralStep"] = 0.into();
+    rtc["RatioTapChanger.stepVoltageIncrement"] = 0.625.into();
+    rtc["TapChanger.controlEnabled"] = true.into();
+    let back = parse_str(&json.to_string(), "ravens-json").unwrap();
+    assert_eq!(back.transformers()[0].windings[0].tap, 1.00625);
+    let json: Value =
+        serde_json::from_str(&back.emit_value(DistTargetFormat::RavensJson).text).unwrap();
+    assert_eq!(
+        json["PowerSystemResource"]["TapChanger"]["RatioTapChanger"]["t_tap_1"]["TapChanger.controlEnabled"],
+        true
+    );
+}
+
+#[test]
+fn independent_active_and_reactive_shapes_survive_all_three_native_writers() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew loadshape.curve npts=3 minterval=15 mult=(1 0.5 0.7) qmult=(1.1 0.3 1.5)\nnew load.l bus1=b.1 phases=1 kv=7 kw=2 kvar=1 daily=curve\n",
+    );
+    let original = net
+        .untyped_objects()
+        .iter()
+        .find_map(powerio_dist::UntypedObject::regular_load_shape)
+        .unwrap();
+    assert_eq!(original.interval_seconds, 900.0);
+    let ravens = net.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&ravens.text, "ravens-json").unwrap();
+    assert_eq!(
+        back.untyped_objects()
+            .iter()
+            .find_map(powerio_dist::UntypedObject::regular_load_shape)
+            .unwrap(),
+        original
+    );
+    let bm = back.emit_value(DistTargetFormat::BmopfJson);
+    let native: Value = serde_json::from_str(&bm.text).unwrap();
+    let refs = &native["load"]["l"]["time_series"];
+    for (field, values) in [("p_nom", &original.p), ("q_nom", &original.q)] {
+        let series = &native["time_series"][refs[field].as_str().unwrap()];
+        assert_eq!(series["time"], json!([900., 1800., 2700.]));
+        assert_eq!(series["values"], json!(values));
+    }
+    let back = parse_str(&bm.text, "bmopf-json").unwrap();
+    assert!(
+        !back
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == "READ.BMOPF.FIELD_NOT_A_NUMBER")
+    );
+    for (fmt, token) in [
+        (DistTargetFormat::Dss, "dss"),
+        (DistTargetFormat::RavensJson, "ravens-json"),
+    ] {
+        let next = back.emit_value(fmt);
+        let again = parse_str(&next.text, token).unwrap();
+        assert_eq!(
+            again
+                .untyped_objects()
+                .iter()
+                .find_map(powerio_dist::UntypedObject::regular_load_shape)
+                .unwrap(),
+            original
+        );
+        assert!(again.loads()[0].extras.contains_key("daily"));
+    }
+}
+
+#[test]
+fn asymmetric_delta_generator_follows_the_branch_labels() {
+    let mut net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew generator.g bus1=b.3.1.2 phases=3 conn=delta kv=12 kw=6 kvar=3\n",
+    );
+    let g = &mut net.generators_mut()[0];
+    g.p_nom = vec![1000., 2000., 3000.];
+    g.q_nom = vec![50., -75., 100.];
+    let expected_p = g.p_nom.clone();
+    let output = net.emit_value(DistTargetFormat::RavensJson);
+    let mut doc: Value = serde_json::from_str(&output.text).unwrap();
+    visit(&mut doc, "SynchronousMachine", &mut |machine| {
+        machine["SynchronousMachine.SynchronousMachinePhase"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+    });
+    let again = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    let g = &again.generators()[0];
+    assert_eq!(g.terminal_map, ["1", "2", "3"]);
+    assert_eq!(g.p_nom, [expected_p[1], expected_p[2], expected_p[0]]);
+    assert_eq!(g.q_nom, [-75., 100., 50.]);
+}
+
+#[test]
+fn two_equal_open_delta_channels_keep_the_missing_leg() {
+    let mut net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew generator.g bus1=b.1.3.2 phases=2 conn=delta kv=12 kw=6 kvar=3\n",
+    );
+    let g = &mut net.generators_mut()[0];
+    g.terminal_map = vec!["1".into(), "3".into(), "2".into()];
+    g.p_nom = vec![3000., 3000.];
+    g.q_nom = vec![1500., 1500.];
+    let again = parse_str(
+        &net.emit_value(DistTargetFormat::RavensJson).text,
+        "ravens-json",
+    )
+    .unwrap();
+    let g = &again.generators()[0];
+    assert_eq!(g.terminal_map, ["1", "3", "2"]);
+    assert_eq!(g.p_nom, [3000., 3000.]);
 }

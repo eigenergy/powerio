@@ -163,6 +163,10 @@ fn named_axis(object: &UntypedObject) -> Option<(Vec<f64>, Vec<f64>)> {
         return None;
     };
     let doc: Value = serde_json::from_str(raw).ok()?;
+    numeric_axis(&doc)
+}
+
+fn numeric_axis(doc: &Value) -> Option<(Vec<f64>, Vec<f64>)> {
     if doc
         .as_object()?
         .keys()
@@ -180,12 +184,15 @@ fn named_axis(object: &UntypedObject) -> Option<(Vec<f64>, Vec<f64>)> {
     Some((array("time")?, array("values")?))
 }
 
-fn from_axes(p: &UntypedObject, q: &UntypedObject) -> Option<RegularLoadShape> {
-    let (time, mut p) = named_axis(p)?;
-    let (qt, mut q) = named_axis(q)?;
-    if time != qt || p.len() != time.len() || q.len() != time.len() {
-        return None;
-    }
+pub(crate) fn representable_bmopf_series(value: &Value) -> bool {
+    numeric_axis(value).is_some_and(|(time, values)| {
+        time.len() == values.len()
+            && values.iter().all(|v| v.is_finite())
+            && regular_interval(&time).is_some()
+    })
+}
+
+fn regular_interval(time: &[f64]) -> Option<f64> {
     let first = *time.first()?;
     let dt = if first == 0.0 { *time.get(1)? } else { first };
     if time
@@ -195,99 +202,118 @@ fn from_axes(p: &UntypedObject, q: &UntypedObject) -> Option<RegularLoadShape> {
     {
         return None;
     }
-    if first == 0.0 {
+    (dt.is_finite() && dt > 0.0).then_some(dt)
+}
+
+fn from_axes(p: Option<&UntypedObject>, q: Option<&UntypedObject>) -> Option<RegularLoadShape> {
+    let (time, values) = named_axis(p.or(q)?)?;
+    let (mut p, mut q) = match (p, q) {
+        (Some(_), Some(other)) => {
+            let (qt, q) = named_axis(other)?;
+            if time != qt {
+                return None;
+            }
+            (values, q)
+        }
+        (Some(_), None) => (values, vec![1.0; time.len()]),
+        (None, Some(_)) => (vec![1.0; time.len()], values),
+        (None, None) => return None,
+    };
+    if p.len() != time.len() || q.len() != time.len() {
+        return None;
+    }
+    let dt = regular_interval(&time)?;
+    if time[0] == 0.0 {
         p.rotate_left(1);
         q.rotate_left(1);
     }
     RegularLoadShape::new(dt, p, q)
 }
 
-/// Materialize profile tables in the target vocabulary. Existing source
-/// objects remain available on the network passed by the caller.
-pub(crate) fn for_target(
-    net: &MulticonductorNetwork,
-    target: DistTargetFormat,
-) -> (Cow<'_, MulticonductorNetwork>, Vec<String>) {
-    let mut held = Cow::Borrowed(net);
-    let mut notes = Vec::new();
-    if !matches!(
-        target,
-        DistTargetFormat::Dss | DistTargetFormat::RavensJson | DistTargetFormat::BmopfJson
-    ) {
-        return (held, notes);
-    }
+fn from_bmopf<'a>(
+    net: &'a MulticonductorNetwork,
+    held: &mut Cow<'a, MulticonductorNetwork>,
+    notes: &mut Vec<String>,
+) {
     let objects = net.untyped_objects();
-    if target != DistTargetFormat::BmopfJson
-        && *net.source_format() == Some(crate::DistSourceFormat::BmopfJson)
-    {
-        let profiles: BTreeMap<_, _> = objects
-            .iter()
-            .filter(|u| u.class == "time_series")
-            .map(|u| (u.name.as_str(), u))
-            .collect();
-        let mut occupied: BTreeSet<_> = objects
-            .iter()
-            .map(|u| u.name.to_ascii_lowercase())
-            .collect();
-        let mut generated = BTreeMap::new();
-        let mut consumed = BTreeSet::new();
-        for (index, load) in net.loads().iter().enumerate() {
-            let Some(refs) = load.extras.get("time_series").and_then(Value::as_object) else {
-                continue;
-            };
-            if refs.len() != 2 {
-                continue;
-            }
-            let Some((p, q)) = refs
-                .get("p_nom")
-                .and_then(Value::as_str)
-                .zip(refs.get("q_nom").and_then(Value::as_str))
-            else {
-                continue;
-            };
-            let Some(shape) = profiles
-                .get(p)
-                .zip(profiles.get(q))
-                .and_then(|(p, q)| from_axes(p, q))
-            else {
-                continue;
-            };
-            let name = generated
-                .entry((p, q))
-                .or_insert_with(|| {
-                    let mut name = format!("{}_shape", load.name);
-                    while !occupied.insert(name.to_ascii_lowercase()) {
-                        name.push('_');
-                    }
-                    held.to_mut()
-                        .untyped_objects_mut()
-                        .push(shape.schedule(&name));
-                    name
-                })
-                .clone();
-            let extra = &mut held.to_mut().loads_mut()[index].extras;
-            extra.remove("time_series");
-            extra.insert("daily".into(), name.into());
-            consumed.extend([p, q]);
+    let profiles: BTreeMap<_, _> = objects
+        .iter()
+        .filter(|u| u.class == "time_series")
+        .map(|u| (u.name.as_str(), u))
+        .collect();
+    let mut occupied: BTreeSet<_> = objects
+        .iter()
+        .map(|u| u.name.to_ascii_lowercase())
+        .collect();
+    let mut generated = BTreeMap::new();
+    let mut consumed = BTreeSet::new();
+    for (index, load) in net.loads().iter().enumerate() {
+        let Some(refs) = load.extras.get("time_series").and_then(Value::as_object) else {
+            continue;
+        };
+        if refs.is_empty()
+            || refs
+                .keys()
+                .any(|k| !matches!(k.as_str(), "p_nom" | "q_nom"))
+        {
+            continue;
         }
-        if !consumed.is_empty() {
-            // A second load may still reference a profile on an incompatible axis.
-            for l in held.loads() {
-                if let Some(refs) = l.extras.get("time_series").and_then(Value::as_object) {
-                    for name in refs.values().filter_map(Value::as_str) {
-                        consumed.remove(name);
-                    }
+        let p = refs.get("p_nom").and_then(Value::as_str);
+        let q = refs.get("q_nom").and_then(Value::as_str);
+        if refs.len() != usize::from(p.is_some()) + usize::from(q.is_some())
+            || [p, q]
+                .into_iter()
+                .flatten()
+                .any(|id| !profiles.contains_key(id))
+        {
+            continue;
+        }
+        let Some(shape) = from_axes(
+            p.and_then(|id| profiles.get(id).copied()),
+            q.and_then(|id| profiles.get(id).copied()),
+        ) else {
+            continue;
+        };
+        let name = generated
+            .entry((p, q))
+            .or_insert_with(|| {
+                let mut name = format!("{}_shape", load.name);
+                while !occupied.insert(name.to_ascii_lowercase()) {
+                    name.push('_');
+                }
+                held.to_mut()
+                    .untyped_objects_mut()
+                    .push(shape.schedule(&name));
+                name
+            })
+            .clone();
+        let extra = &mut held.to_mut().loads_mut()[index].extras;
+        extra.remove("time_series");
+        extra.insert("daily".into(), name.into());
+        consumed.extend([p, q].into_iter().flatten());
+    }
+    if !consumed.is_empty() {
+        // A second load may still reference a profile on an incompatible axis.
+        for l in held.loads() {
+            if let Some(refs) = l.extras.get("time_series").and_then(Value::as_object) {
+                for name in refs.values().filter_map(Value::as_str) {
+                    consumed.remove(name);
                 }
             }
-            held.to_mut()
-                .untyped_objects_mut()
-                .retain(|u| u.class != "time_series" || !consumed.contains(u.name.as_str()));
-            notes.push("finite BMOPF profiles are represented by repeating load shapes beyond their stated time horizon".into());
         }
+        held.to_mut()
+            .untyped_objects_mut()
+            .retain(|u| u.class != "time_series" || !consumed.contains(u.name.as_str()));
+        notes.push("finite BMOPF profiles are represented by repeating load shapes beyond their stated time horizon".into());
     }
-    if target == DistTargetFormat::Dss {
-        return (held, notes);
-    }
+}
+
+fn profile_tables<'a>(
+    net: &'a MulticonductorNetwork,
+    target: DistTargetFormat,
+    held: &mut Cow<'a, MulticonductorNetwork>,
+) -> BTreeMap<String, (String, String)> {
+    let objects = net.untyped_objects();
     let mut claimed = BTreeSet::new();
     let mut duplicates = BTreeSet::new();
     for u in objects.iter().filter(|u| {
@@ -345,6 +371,32 @@ pub(crate) fn for_target(
             references.insert(obj.name.to_ascii_lowercase(), (p, q));
         }
     }
+    references
+}
+
+/// Materialize profile tables in the target vocabulary. Existing source
+/// objects remain available on the network passed by the caller.
+pub(crate) fn for_target(
+    net: &MulticonductorNetwork,
+    target: DistTargetFormat,
+) -> (Cow<'_, MulticonductorNetwork>, Vec<String>) {
+    let mut held = Cow::Borrowed(net);
+    let mut notes = Vec::new();
+    if !matches!(
+        target,
+        DistTargetFormat::Dss | DistTargetFormat::RavensJson | DistTargetFormat::BmopfJson
+    ) {
+        return (held, notes);
+    }
+    if target != DistTargetFormat::BmopfJson
+        && *net.source_format() == Some(crate::DistSourceFormat::BmopfJson)
+    {
+        from_bmopf(net, &mut held, &mut notes);
+    }
+    if target == DistTargetFormat::Dss {
+        return (held, notes);
+    }
+    let references = profile_tables(net, target, &mut held);
     let mut periodic = false;
     for (idx, load) in net.loads().iter().enumerate() {
         let modes = ["daily", "yearly", "duty"];

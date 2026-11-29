@@ -65,6 +65,22 @@ pub(crate) fn emit_ravens_json_text(
         responses: BTreeMap::new(),
         profiles: BTreeMap::new(),
         tap_changers: Map::new(),
+        tap_names: net
+            .untyped_objects()
+            .iter()
+            .filter(|u| u.class == "RatioTapChanger")
+            .map(|u| u.name.clone())
+            .chain(
+                net.transformers()
+                    .iter()
+                    .filter_map(|xf| xf.extras.get("ravens_tap_changers")?.as_object())
+                    .flat_map(|records| {
+                        records.values().filter_map(|r| {
+                            r.get("IdentifiedObject.name")?.as_str().map(str::to_owned)
+                        })
+                    }),
+            )
+            .collect(),
         bases: bus_bases(net),
         equipment_bases: BTreeMap::new(),
     };
@@ -144,7 +160,7 @@ pub(super) fn pair_resistance_pct(
         .into_iter()
         .map(|k| {
             let w = &windings[k];
-            if w.s_rating == base || w.s_rating <= 0.0 {
+            if w.s_rating.total_cmp(&base).is_eq() || w.s_rating <= 0.0 {
                 w.r_pct
             } else {
                 w.r_pct * base / w.s_rating
@@ -219,6 +235,38 @@ fn identified(kind: &str, name: &str, imported: Option<&str>) -> Map<String, Val
 
 fn extras_mrid(extras: &Extras) -> Option<&str> {
     extras.get(MRID_KEY).and_then(Value::as_str)
+}
+
+/// Older CMF exports put instrument ratios directly on the changer as
+/// strings. The native TapChangerRatio object carries the same measurements.
+fn normalize_tap_ratios(rtc: &mut Map<String, Value>, name: &str) {
+    let key = "TapChanger.TapChangerRatio";
+    let mut ratios = match rtc.get(key) {
+        None => identified("TapChangerRatio", &format!("{name}_Ratios"), None),
+        Some(Value::Object(row)) => row.clone(),
+        _ => return,
+    };
+    let mut changed = false;
+    for field in ["ctRating", "ctRatio", "ptRatio"] {
+        let old = format!("TapChanger.{field}");
+        let new = format!("TapChangerRatio.{field}");
+        let Some(value) = rtc
+            .get(&old)
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()))
+            .filter(|v| v.is_finite())
+        else {
+            continue;
+        };
+        if ratios.get(&new).is_some_and(|v| v.as_f64() != Some(value)) {
+            continue;
+        }
+        ratios.insert(new, value.into());
+        rtc.remove(&old);
+        changed = true;
+    }
+    if changed {
+        rtc.insert(key.into(), ratios.into());
+    }
 }
 
 /// The imported mRID of an element other than a transformer: its own
@@ -326,6 +374,7 @@ struct Writer {
     /// `EnergyConnectionProfile` rows keyed by name.
     profiles: BTreeMap<String, Value>,
     tap_changers: Map<String, Value>,
+    tap_names: BTreeSet<String>,
     /// Propagated nominal line-to-line volts per bus id (lowercased).
     bases: BTreeMap<String, f64>,
     /// Equipment reference voltages may differ from the voltage of their bus.
@@ -1201,13 +1250,27 @@ impl Writer {
                     ),
                 );
             }
+            let mut extras = load.extras.clone();
+            if let Some(token) = extras.get("conn").and_then(Value::as_str)
+                && (delta && matches!(token.to_ascii_lowercase().as_str(), "d" | "delta")
+                    || !delta
+                        && matches!(
+                            token.to_ascii_lowercase().as_str(),
+                            "wye" | "y" | "ln" | "star"
+                        ))
+            {
+                extras.remove("conn");
+            }
             self.warn_extras(
                 &what,
-                &load.extras,
+                &extras,
                 &[
                     "kv",
                     "phases",
                     "daily",
+                    "duty",
+                    "growth",
+                    "cvrcurve",
                     "yearly",
                     "spectrum",
                     "pf",
@@ -1357,21 +1420,31 @@ impl Writer {
                     .or_else(|| v.as_f64().map(|f| format!("{f}")))
             })
         };
-        let (daily, yearly, spectrum) = (text("daily"), text("yearly"), text("spectrum"));
-        if daily.is_none() && yearly.is_none() && spectrum.is_none() {
+        let daily = text("daily");
+        let duty = text("duty");
+        let growth = text("growth");
+        let yearly = text("yearly");
+        let cvr = text("cvrcurve");
+        let spectrum = text("spectrum");
+        let values = [&daily, &duty, &growth, &yearly, &cvr, &spectrum];
+        if values.iter().all(|v| v.is_none()) {
             return;
         }
-        let blank = String::new();
         let name = format!(
-            "Load:{}:::{}::{}",
-            daily.as_ref().unwrap_or(&blank),
-            yearly.as_ref().unwrap_or(&blank),
-            spectrum.as_ref().unwrap_or(&blank),
+            "Load:{}",
+            values
+                .iter()
+                .map(|v| v.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(":")
         );
         self.profiles.entry(name.clone()).or_insert_with(|| {
             let mut profile = identified("EnergyConnectionProfile", &name, None);
             for (key, value) in [
                 ("EnergyConnectionProfile.dssDaily", &daily),
+                ("EnergyConnectionProfile.dssDuty", &duty),
+                ("EnergyConnectionProfile.dssLoadGrowth", &growth),
+                ("EnergyConnectionProfile.dssLoadCvrCurve", &cvr),
                 ("EnergyConnectionProfile.dssYearly", &yearly),
                 ("EnergyConnectionProfile.dssSpectrum", &spectrum),
             ] {
@@ -1381,7 +1454,7 @@ impl Writer {
             }
             Value::Object(profile)
         });
-        if let Some(schedule) = daily.or(yearly) {
+        if let Some(schedule) = daily.or(yearly).or(duty) {
             let preserved = net
                 .untyped_objects()
                 .iter()
@@ -1689,8 +1762,36 @@ impl Writer {
             // The maxQ/minQ and GeneratingUnit bounds below are NOT negated —
             // they are symmetric limits / positive operating ranges, matching
             // upstream.
+            let open_delta =
+                delta && machine.terminal_map.len() == 3 && machine.power_channels() == 2;
+            let dispatch = [("p", &machine.p_nom), ("q", &machine.q_nom)];
+            let uneven = dispatch
+                .iter()
+                .any(|(_, v)| v.windows(2).any(|p| p[0].total_cmp(&p[1]).is_ne()));
             let mut by_phase = Vec::new();
-            for (field, values) in [("p", &machine.p_nom), ("q", &machine.q_nom)] {
+            if open_delta || uneven {
+                let Some(labels) = super::channel_labels(
+                    machine.configuration,
+                    &machine.terminal_map,
+                    machine.power_channels(),
+                ) else {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED,format!("{what}: phase dispatch has no unambiguous branch mapping; record dropped"));
+                    continue;
+                };
+                for label in labels {
+                    let mut row = identified(
+                        "SynchronousMachinePhase",
+                        &format!("{}_{label}", machine.name),
+                        None,
+                    );
+                    row.insert(
+                        "SynchronousMachinePhase.phase".into(),
+                        format!("SinglePhaseKind.{label}").into(),
+                    );
+                    by_phase.push(row);
+                }
+            }
+            for (field, values) in dispatch {
                 if values.is_empty() {
                     continue;
                 }
@@ -1698,41 +1799,15 @@ impl Writer {
                     format!("RotatingMachine.{field}"),
                     self.num(-values.iter().sum::<f64>(), &what),
                 );
-                if values
-                    .windows(2)
-                    .any(|pair| pair[0].total_cmp(&pair[1]).is_ne())
-                {
-                    if let Some(labels) = super::channel_labels(
-                        machine.configuration,
-                        &machine.terminal_map,
-                        values.len(),
-                    ) {
-                        if by_phase.is_empty() {
-                            by_phase = labels
-                                .iter()
-                                .map(|letter| {
-                                    let mut row = identified(
-                                        "SynchronousMachinePhase",
-                                        &format!("{}_{letter}", machine.name),
-                                        None,
-                                    );
-                                    row.insert(
-                                        "SynchronousMachinePhase.phase".into(),
-                                        format!("SinglePhaseKind.{letter}").into(),
-                                    );
-                                    row
-                                })
-                                .collect();
-                        }
-                        for (row, value) in by_phase.iter_mut().zip(values) {
-                            row.insert(
-                                format!("SynchronousMachinePhase.{field}"),
-                                self.num(-value, &what),
-                            );
-                        }
-                    } else {
-                        self.warn_nonuniform(&what, field, values);
-                    }
+                if !by_phase.is_empty() && by_phase.len() != values.len() {
+                    self.warn(&C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,format!("{what}: {field} has a different channel count; only the total is stated"));
+                    continue;
+                }
+                for (row, value) in by_phase.iter_mut().zip(values) {
+                    row.insert(
+                        format!("SynchronousMachinePhase.{field}"),
+                        self.num(-value, &what),
+                    );
                 }
             }
             if !by_phase.is_empty() {
@@ -2279,15 +2354,24 @@ impl Writer {
                     .get("ravens_tap_changers")
                     .and_then(|v| v.get(num.to_string()))
                     .and_then(Value::as_object);
-                if w.tap != 1.0 || retained.is_some() {
+                if w.tap.total_cmp(&1.0).is_ne() || retained.is_some() {
                     let name = retained
                         .and_then(|record| record.get("IdentifiedObject.name"))
                         .and_then(Value::as_str)
-                        .map_or_else(|| format!("{}_tap_{num}", xf.name), str::to_owned);
+                        .map_or_else(
+                            || {
+                                let mut name = format!("{}_tap_{num}", xf.name);
+                                while !self.tap_names.insert(name.clone()) {
+                                    name.push('_');
+                                }
+                                name
+                            },
+                            str::to_owned,
+                        );
                     let mut rtc = retained
                         .cloned()
                         .unwrap_or_else(|| identified("RatioTapChanger", &name, None));
-                    if retained.is_none_or(|row| super::tap_ratio(row) != w.tap) {
+                    if retained.is_none_or(|row| super::tap_ratio(row).total_cmp(&w.tap).is_ne()) {
                         rtc.insert("TapChanger.step".into(), self.num(w.tap, &what));
                         rtc.insert(
                             "RatioTapChanger.stepVoltageIncrement".into(),
@@ -2297,6 +2381,7 @@ impl Writer {
                     if retained.is_none() {
                         rtc.insert("TapChanger.controlEnabled".into(), false.into());
                     }
+                    normalize_tap_ratios(&mut rtc, &name);
                     self.tap_changers.insert(name.clone(), rtc.into());
                     end.insert(
                         "TransformerEnd.RatioTapChanger".into(),
@@ -2337,10 +2422,19 @@ impl Writer {
                     ("normhkva", "TransformerEndInfo.shortTermS"),
                     ("emerghkva", "TransformerEndInfo.emergencyS"),
                 ] {
-                    if let Some(kva) = xf64(&xf.extras, key)
-                        && xf.windings[0].s_rating > 0.0
+                    let rating = if let Some(per_end) = xf
+                        .extras
+                        .get("ravens_winding_ratings")
+                        .and_then(|r| r.get(key))
+                        .and_then(Value::as_array)
                     {
-                        let value = kva * 1e3 * (w.s_rating / xf.windings[0].s_rating);
+                        per_end.get(k).and_then(Value::as_f64)
+                    } else {
+                        xf64(&xf.extras, key)
+                            .filter(|_| xf.windings[0].s_rating > 0.0)
+                            .map(|kva| kva * 1e3 * (w.s_rating / xf.windings[0].s_rating))
+                    };
+                    if let Some(value) = rating {
                         info.insert(prop.into(), self.num(value, &what));
                     }
                 }
@@ -2709,7 +2803,25 @@ fn insert_at(
             None => return Err("a document path segment is not an object"),
         }
     }
-    if cursor.contains_key(&name) {
+    if let Some(generated) = cursor.get_mut(&name) {
+        if *generated == value {
+            return Ok(());
+        }
+        // A retained wire catalog refers to these shared definitions. Where
+        // their electrical fields agree, keep the source identifier and its
+        // annotations instead of losing identity to a generated mRID.
+        if let (Some(old), Some(new)) = (value.as_object(), generated.as_object())
+            && matches!(
+                old.get("Ravens.cimObjectType").and_then(Value::as_str),
+                Some("BaseVoltage" | "OperationalLimitType")
+            )
+            && new
+                .iter()
+                .all(|(k, v)| k.starts_with("IdentifiedObject.") || old.get(k) == Some(v))
+        {
+            *generated = value;
+            return Ok(());
+        }
         return Err("its document slot is already taken");
     }
     cursor.insert(name, value);
