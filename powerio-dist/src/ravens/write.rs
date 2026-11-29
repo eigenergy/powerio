@@ -69,6 +69,7 @@ pub(crate) fn emit_ravens_json_text(
         equipment_bases: BTreeMap::new(),
     };
     let doc = w.document(net);
+    super::read::check_restored_lines(net, &doc)?;
     Ok(TextEmission::new(
         serde_json::to_string_pretty(&doc).expect("maps and finite numbers") + "\n",
         Vec::new(),
@@ -1406,7 +1407,29 @@ impl Writer {
     #[allow(clippy::too_many_lines)] // one bank writes in one pass: admittance, connection kind, terminal
     fn write_shunts(&mut self, net: &MulticonductorNetwork) -> Map<String, Value> {
         let mut table = Map::new();
-        for shunt in net.shunts() {
+        let mut banks = Vec::new();
+        let mut occupied: BTreeSet<_> = net
+            .shunts()
+            .iter()
+            .map(|s| s.name.to_ascii_lowercase())
+            .collect();
+        for cap in net.capacitors() {
+            match crate::calc_capacitor_susceptance(net,cap) {
+                Ok(Some(b)) => {
+                    let mut name = cap.name.clone();
+                    while !occupied.insert(name.to_ascii_lowercase()) {name.push_str("_bank");}
+                    let n = b.len();
+                    let mut bank = crate::DistShunt::new(name,cap.bus.clone(),cap.terminal_map.clone(),vec![vec![0.0;n];n],b);
+                    bank.extras=cap.extras.clone();
+                    bank.extras.insert("kv".into(),(cap.v_nom/1e3).into());
+                    bank.extras.insert("kvar".into(),(cap.q_rated/1e3).into());
+                    if cap.configuration==Configuration::Delta { bank.extras.insert("conn".into(),"delta".into()); }
+                    banks.push(bank);
+                }
+                _ => self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED,format!("capacitor {}: connection or nameplate cannot produce a finite shunt admittance",cap.name)),
+            }
+        }
+        for shunt in net.shunts().iter().chain(&banks) {
             let what = format!("shunt {}", shunt.name);
             if !self.representable_map(&what, &shunt.terminal_map) {
                 continue;
@@ -1444,17 +1467,59 @@ impl Writer {
                 };
                 let diagonal =
                     (0..n).all(|i| (0..n).all(|j| i == j || values(i, j) == Some((0.0, 0.0))));
-                if n == 2
-                    && values(0, 1) == Some((-g, -b))
-                    && values(1, 0) == Some((-g, -b))
-                    && values(1, 1) == Some((g, b))
-                    && (g != 0.0 || b != 0.0)
-                {
-                    delta = shunt.terminal_map.iter().all(|t| is_hot(t));
-                    let config = crate::Configuration::SinglePhase;
-                    if let Some(labels) = super::channel_labels(config, &shunt.terminal_map, 1) {
-                        phase_values.push((labels[0], g, b));
-                    }
+                let neutral = shunt.terminal_map.iter().position(|t| !is_hot(t));
+                let phases = n.saturating_sub(usize::from(neutral.is_some()));
+                let connection = if n == 2 {
+                    Configuration::SinglePhase
+                } else if neutral.is_some() {
+                    Configuration::Wye
+                } else {
+                    Configuration::Delta
+                };
+                let channels = if n == 2 { 1 } else { phases };
+                let bank = crate::calc_connection_channels(connection, n, channels, neutral)
+                    .ok()
+                    .and_then(|coils| {
+                        let conductances = coils
+                            .iter()
+                            .map(|c| Some(-values(c.from, c.to?)?.0))
+                            .collect::<Option<Vec<_>>>()?;
+                        let susceptances = coils
+                            .iter()
+                            .map(|c| Some(-values(c.from, c.to?)?.1))
+                            .collect::<Option<Vec<_>>>()?;
+                        let matches = |a: &ConductorMatrix, b: &ConductorMatrix| {
+                            a.len() == b.len()
+                                && a.iter().zip(b).all(|(a, b)| {
+                                    a.len() == b.len()
+                                        && a.iter().zip(b).all(|(a, b)| {
+                                            (a - b).abs() <= 1e-13 * a.abs().max(b.abs())
+                                        })
+                                })
+                        };
+                        if !matches(
+                            &crate::calc_coil_susceptance_matrix(n, &coils, &conductances),
+                            &shunt.g,
+                        ) || !matches(
+                            &crate::calc_coil_susceptance_matrix(n, &coils, &susceptances),
+                            &shunt.b,
+                        ) {
+                            return None;
+                        }
+                        let labels =
+                            super::channel_labels(connection, &shunt.terminal_map, channels)?;
+                        Some(
+                            labels
+                                .into_iter()
+                                .zip(conductances)
+                                .zip(susceptances)
+                                .map(|((label, g), b)| (label, g, b))
+                                .collect(),
+                        )
+                    });
+                if let Some(rows) = bank.filter(|_| !diagonal) {
+                    delta = neutral.is_none();
+                    phase_values = rows;
                 } else if diagonal && (1..n).any(|k| values(k, k) != Some((g, b))) && !delta {
                     for (k, terminal) in shunt.terminal_map.iter().enumerate() {
                         if let Some(label) = terminal_phase(terminal) {

@@ -221,6 +221,67 @@ struct Obj {
     props: Map<String, Value>,
 }
 
+/// Check the native representation of every unresolved line before returning a
+/// canonical document. A stale raw object or missing catalog must fail closed.
+pub(super) fn check_restored_lines(
+    net: &MulticonductorNetwork,
+    root: &Value,
+) -> std::result::Result<(), powerio_core::Error> {
+    let lines = net.untyped_objects().iter().filter(|u| {
+        u.class == "ACLineSegment"
+            && u.props
+                .iter()
+                .any(|(k, _)| k.as_deref() == Some(crate::readiness::UNRESOLVED_RAVENS_KEY))
+    });
+    let mut index = None;
+    for u in lines {
+        let fail = |why: &str| {
+            powerio_core::Error::new(
+                &C::BUILD_DIST_ELECTRICAL_INCOMPLETE,
+                format!("ACLineSegment {}: {why}", u.name),
+            )
+        };
+        let native = u
+            .props
+            .iter()
+            .find(|(k, _)| k.as_deref() == Some("ravens_json"))
+            .and_then(|(_, v)| serde_json::from_str::<Value>(v).ok())
+            .ok_or_else(|| fail("missing native line data"))?;
+        let actual = root
+            .get("PowerSystemResource")
+            .and_then(|v| v.pointer("/Equipment/ConductingEquipment/Conductor/ACLineSegment"))
+            .and_then(|v| v.get(&u.name));
+        if actual != Some(&native)
+            || native.get("Ravens.cimObjectType").and_then(Value::as_str) != Some("ACLineSegment")
+        {
+            return Err(fail(
+                "the native line could not be restored to its equipment table",
+            ));
+        }
+        let doc = index.get_or_insert_with(|| {
+            Doc::collect(root.as_object().expect("the emitted root is an object"))
+        });
+        let mut todo = vec![&native];
+        let mut seen = BTreeSet::new();
+        while let Some(value) = todo.pop() {
+            match value {
+                Value::Object(map) => todo.extend(map.values()),
+                Value::Array(items) => todo.extend(items),
+                Value::String(reference)
+                    if pointer_parts(value).is_some() && seen.insert(reference.as_str()) =>
+                {
+                    let target = doc
+                        .resolve(value)
+                        .ok_or_else(|| fail(&format!("missing native dependency {reference}")))?;
+                    todo.extend(target.props.values());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Name-keyed object index, walked out of the class-hierarchy nesting.
 struct Doc {
     objects: Vec<Obj>,
@@ -1003,6 +1064,7 @@ impl Mapper<'_> {
                     }
                     Err(why) => {
                         self.keep_unresolved(obj, &why);
+                        self.preserve_dependencies(obj);
                         continue;
                     }
                 },
@@ -2770,6 +2832,14 @@ impl Mapper<'_> {
             .collect();
         for i in unclaimed {
             let obj = &self.doc.objects[i];
+            if self
+                .net
+                .untyped_objects()
+                .iter()
+                .any(|u| u.class == obj.kind && u.name == obj.name)
+            {
+                continue;
+            }
             *by_kind.entry(obj.kind.clone()).or_default() += 1;
             self.push_untyped(obj);
         }
