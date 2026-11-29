@@ -464,6 +464,90 @@ fn letters_to_terminals(letters: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn shunt_matrix(
+    obj: &Obj,
+    map: &[String],
+    axis: &str,
+    positive: f64,
+    sections: f64,
+    delta: bool,
+) -> Option<ConductorMatrix> {
+    let n = map.len();
+    let mut matrix = vec![vec![0.0; n]; n];
+    if let Some(rows) = obj
+        .props
+        .get("ShuntCompensator.ShuntCompensatorPhase")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty())
+    {
+        for row in rows {
+            let label = kind_suffix(row.get("ShuntCompensatorPhase.phase")?.as_str()?);
+            let terminal = phase_terminal(label)?;
+            let value = row
+                .get(format!("LinearShuntCompensatorPhase.{axis}PerSection"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                * row
+                    .get("ShuntCompensatorPhase.sections")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(sections);
+            let pair = if delta && n == 2 {
+                Some((0, 1))
+            } else if delta {
+                let other = match terminal {
+                    "1" => "2",
+                    "2" => "3",
+                    "3" => "1",
+                    _ => return None,
+                };
+                Some((
+                    map.iter().position(|t| t == terminal)?,
+                    map.iter().position(|t| t == other)?,
+                ))
+            } else {
+                None
+            };
+            if let Some((i, j)) = pair {
+                matrix[i][i] += value;
+                matrix[j][j] += value;
+                matrix[i][j] -= value;
+                matrix[j][i] -= value;
+            } else {
+                let i = map.iter().position(|t| t == terminal)?;
+                matrix[i][i] += value;
+                if let Some(j) = map.iter().position(|t| crate::cim::is_wire_neutral(t))
+                    && i != j
+                    && rows.len() < n
+                {
+                    matrix[j][j] += value;
+                    matrix[i][j] -= value;
+                    matrix[j][i] -= value;
+                }
+            }
+        }
+    } else {
+        let zero = fnum(obj, &format!("LinearShuntCompensator.{axis}0PerSection"))
+            .map_or(positive, |v| v * sections);
+        let hot_only = map.iter().all(|t| !crate::cim::is_wire_neutral(t));
+        if delta && n == 2 && hot_only && zero == 0.0 {
+            // MG-RAVENS supplies the branch admittance for one line-to-line capacitor.
+            return Some(vec![vec![positive, -positive], vec![-positive, positive]]);
+        }
+        if n == 3 && positive.total_cmp(&zero).is_ne() && hot_only {
+            return Some(crate::sequence::calc_phase_from_sequence(
+                n,
+                positive,
+                zero,
+                crate::sequence::SequenceThird::DivideFirst,
+            ));
+        }
+        for (i, row) in matrix.iter_mut().enumerate() {
+            row[i] = positive;
+        }
+    }
+    Some(matrix)
+}
+
 fn energy_connection(obj: &Obj, hot: Vec<String>) -> Option<(Configuration, Vec<String>, usize)> {
     let connection = obj
         .props
@@ -471,8 +555,44 @@ fn energy_connection(obj: &Obj, hot: Vec<String>) -> Option<(Configuration, Vec<
         .and_then(|detail| detail.get("PhaseConnectionDetail.phaseConnection"))
         .and_then(Value::as_str)
         .map(kind_suffix);
-    let delta = connection == Some("D");
+    let delta = match connection {
+        Some("D") => true,
+        None | Some("Y" | "Yn" | "I") => false,
+        _ => return None,
+    };
     let mut map = hot;
+    if delta
+        && let Some(rows) = obj
+            .props
+            .get("SynchronousMachine.SynchronousMachinePhase")
+            .and_then(Value::as_array)
+            .filter(|rows| rows.len() == 2)
+    {
+        let labels = rows
+            .iter()
+            .map(|r| {
+                r.get("SynchronousMachinePhase.phase")?
+                    .as_str()
+                    .map(kind_suffix)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        for order in [
+            ["1", "2", "3"],
+            ["1", "3", "2"],
+            ["2", "1", "3"],
+            ["2", "3", "1"],
+            ["3", "1", "2"],
+            ["3", "2", "1"],
+        ] {
+            let proposed = order.map(str::to_string).to_vec();
+            if super::channel_labels(Configuration::Delta, &proposed, 2).as_deref()
+                == Some(labels.as_slice())
+            {
+                return Some((Configuration::Delta, proposed, 2));
+            }
+        }
+        return None;
+    }
     let (configuration, phases) = match (delta, map.len()) {
         // A single native branch label A/B/C denotes AB/BC/CA.
         (true, 1) => {
@@ -692,8 +812,8 @@ struct Mapper<'a> {
     node_grounded: BTreeSet<String>,
     /// Grounded terminals a `Ground` states per connectivity node.
     node_grounds: BTreeMap<String, Vec<String>>,
-    /// Concrete kinds a typed mapping claimed (nested helpers included).
     mapped_taps: BTreeSet<String>,
+    /// Concrete kinds a typed mapping claimed (nested helpers included).
     consumed: BTreeSet<&'static str>,
     /// Single phase wye loads stating `grounded` false: (load index, node).
     ungrounded_single_phase: Vec<(usize, String)>,
@@ -1604,6 +1724,7 @@ impl Mapper<'_> {
         let profile = self.doc.of_kind("EnergyConnectionProfile").find(|p| {
             fstr(p, "EnergyConnectionProfile.dssDaily") == Some(schedule.as_str())
                 || fstr(p, "EnergyConnectionProfile.dssYearly") == Some(schedule.as_str())
+                || fstr(p, "EnergyConnectionProfile.dssDuty") == Some(schedule.as_str())
         });
         let Some(profile) = profile else {
             extras.insert("daily".into(), schedule.into());
@@ -1611,6 +1732,9 @@ impl Mapper<'_> {
         };
         for (prop, key) in [
             ("EnergyConnectionProfile.dssDaily", "daily"),
+            ("EnergyConnectionProfile.dssDuty", "duty"),
+            ("EnergyConnectionProfile.dssLoadGrowth", "growth"),
+            ("EnergyConnectionProfile.dssLoadCvrCurve", "cvrcurve"),
             ("EnergyConnectionProfile.dssYearly", "yearly"),
             ("EnergyConnectionProfile.dssSpectrum", "spectrum"),
         ] {
@@ -1654,80 +1778,10 @@ impl Mapper<'_> {
                 .unwrap_or(1.0);
             let b_phase = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0) * sections;
             let g_phase = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0) * sections;
-            let admittance = |axis: &str, positive: f64| -> Option<ConductorMatrix> {
-                let mut matrix = vec![vec![0.0; n]; n];
-                if let Some(rows) = obj
-                    .props
-                    .get("ShuntCompensator.ShuntCompensatorPhase")
-                    .and_then(Value::as_array)
-                    .filter(|rows| !rows.is_empty())
-                {
-                    for row in rows {
-                        let label = kind_suffix(row.get("ShuntCompensatorPhase.phase")?.as_str()?);
-                        let terminal = phase_terminal(label)?;
-                        let value = row
-                            .get(format!("LinearShuntCompensatorPhase.{axis}PerSection"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0)
-                            * row
-                                .get("ShuntCompensatorPhase.sections")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(sections);
-                        let pair = if delta && n == 2 {
-                            Some((0, 1))
-                        } else if delta {
-                            let other = match terminal {
-                                "1" => "2",
-                                "2" => "3",
-                                "3" => "1",
-                                _ => return None,
-                            };
-                            Some((
-                                map.iter().position(|t| t == terminal)?,
-                                map.iter().position(|t| t == other)?,
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some((i, j)) = pair {
-                            matrix[i][i] += value;
-                            matrix[j][j] += value;
-                            matrix[i][j] -= value;
-                            matrix[j][i] -= value;
-                        } else {
-                            let i = map.iter().position(|t| t == terminal)?;
-                            matrix[i][i] += value;
-                            if let Some(j) = map.iter().position(|t| crate::cim::is_wire_neutral(t))
-                                && i != j
-                                && rows.len() < n
-                            {
-                                matrix[j][j] += value;
-                                matrix[i][j] -= value;
-                                matrix[j][i] -= value;
-                            }
-                        }
-                    }
-                } else {
-                    let zero = fnum(obj, &format!("LinearShuntCompensator.{axis}0PerSection"))
-                        .map_or(positive, |v| v * sections);
-                    if n == 3
-                        && positive != zero
-                        && map.iter().all(|t| !crate::cim::is_wire_neutral(t))
-                    {
-                        return Some(crate::sequence::calc_phase_from_sequence(
-                            n,
-                            positive,
-                            zero,
-                            crate::sequence::SequenceThird::DivideFirst,
-                        ));
-                    }
-                    for (i, row) in matrix.iter_mut().enumerate() {
-                        row[i] = positive;
-                    }
-                }
-                Some(matrix)
-            };
-            let (Some(g), Some(b)) = (admittance("g", g_phase), admittance("b", b_phase)) else {
+            let (Some(g), Some(b)) = (
+                shunt_matrix(obj, &map, "g", g_phase, sections, delta),
+                shunt_matrix(obj, &map, "b", b_phase, sections, delta),
+            ) else {
                 self.keep_unresolved(obj, "unrecognized shunt phase connection");
                 continue;
             };
@@ -2514,7 +2568,7 @@ impl Mapper<'_> {
                             self.warn(&C::READ_RAVENS_DIST_VALUE_SUBSTITUTED,format!("transformer tank {name}: leakage impedance {z} is below the winding pair resistance; reactance is zero"));
                         }
                         let x = super::write::leakage_reactance_pct(z / z_base, r);
-                        xsc_pct[k] = if base == windings[0].s_rating {
+                        xsc_pct[k] = if base.total_cmp(&windings[0].s_rating).is_eq() {
                             x
                         } else {
                             x * (windings[0].s_rating / base)
@@ -2617,13 +2671,36 @@ impl Mapper<'_> {
             if !retained.is_empty() {
                 extras.insert("ravens_tap_changers".into(), retained.into());
             }
+            let mut per_winding = Map::new();
             for (key, prop) in [
                 ("normhkva", "TransformerEndInfo.shortTermS"),
                 ("emerghkva", "TransformerEndInfo.emergencyS"),
             ] {
-                if let Some(value) = end_infos[&ends[0].0].get(prop).and_then(Value::as_f64) {
-                    extras.insert(key.into(), (value / 1e3).into());
+                let values: Vec<_> = ends
+                    .iter()
+                    .map(|(n, _)| end_infos[n].get(prop).and_then(Value::as_f64))
+                    .collect();
+                if let Some(primary) = values[0] {
+                    extras.insert(key.into(), (primary / 1e3).into());
                 }
+                let proportional =
+                    values
+                        .iter()
+                        .zip(&windings)
+                        .all(|(&actual, w)| match (actual, values[0]) {
+                            (None, None) => true,
+                            (Some(value), Some(primary)) if windings[0].s_rating > 0.0 => {
+                                (value - primary * (w.s_rating / windings[0].s_rating)).abs()
+                                    <= 1e-13 * value.abs()
+                            }
+                            _ => false,
+                        });
+                if !proportional {
+                    per_winding.insert(key.into(), serde_json::json!(values));
+                }
+            }
+            if !per_winding.is_empty() {
+                extras.insert("ravens_winding_ratings".into(), per_winding.into());
             }
             let mut transformer = DistTransformer::new(name, windings, xsc_pct, phases.max(1));
             transformer.extras = extras;
@@ -2824,9 +2901,9 @@ impl Mapper<'_> {
             .iter()
             .enumerate()
             .filter(|(_, o)| {
-                !o.nested
-                    && !self.consumed.contains(o.kind.as_str())
-                    && !(o.kind == "RatioTapChanger" && self.mapped_taps.contains(&o.name))
+                !(o.nested
+                    || self.consumed.contains(o.kind.as_str())
+                    || o.kind == "RatioTapChanger" && self.mapped_taps.contains(&o.name))
             })
             .map(|(i, _)| i)
             .collect();
@@ -2840,8 +2917,17 @@ impl Mapper<'_> {
             {
                 continue;
             }
-            *by_kind.entry(obj.kind.clone()).or_default() += 1;
             self.push_untyped(obj);
+            if obj.kind != "EnergyConsumerSchedule"
+                || self
+                    .net
+                    .untyped_objects()
+                    .last()
+                    .and_then(UntypedObject::regular_load_shape)
+                    .is_none()
+            {
+                *by_kind.entry(obj.kind.clone()).or_default() += 1;
+            }
         }
         for (kind, count) in by_kind {
             self.warn(

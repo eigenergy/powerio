@@ -153,6 +153,7 @@ fn assert_matches(net: &MulticonductorNetwork, line: &str, reference: &Reference
     for i in 0..n {
         for j in 0..n {
             let k = i * n + j;
+            assert_eq!(code.b_from[i][j].to_bits(), code.b_from[j][i].to_bits());
             let b = code.b_from[i][j] + code.b_to[i][j];
             for (what, got, want, tolerance) in [
                 ("r", code.r_series[i][j], reference.r[k], 1e-13 * z_scale),
@@ -568,7 +569,11 @@ fn an_unstated_neutral_wire_is_refused_with_its_position() {
         ),
     ] {
         let net = parse_str(&source, format).unwrap();
-        for target in [DistTargetFormat::Dss, DistTargetFormat::PmdJson] {
+        for target in [
+            DistTargetFormat::Dss,
+            DistTargetFormat::PmdJson,
+            DistTargetFormat::BmopfJson,
+        ] {
             let error = powerio_dist::emit(
                 &powerio_core::PioModule::new((*net).clone()),
                 target,
@@ -588,4 +593,27 @@ fn an_unstated_neutral_wire_is_refused_with_its_position() {
         powerio_core::Destination::memory("out").unwrap(),
     );
     assert!(echo.is_ok());
+    let mut net = (*net).clone();
+    let emitted = helpers::emit_value(&net, DistTargetFormat::RavensJson);
+    let parsed = parse_str(&emitted.text, "ravens-json").unwrap();
+    for source_line in net
+        .untyped_objects()
+        .iter()
+        .filter(|u| u.class == "ACLineSegment")
+    {
+        let actual = parsed
+            .untyped_objects()
+            .iter()
+            .find(|u| u.name == source_line.name && u.class == source_line.class)
+            .unwrap();
+        assert_eq!(source_line.props, actual.props);
+    }
+    net.untyped_objects_mut().retain(|u| u.name != "s601");
+    let error = powerio_dist::emit(
+        &powerio_core::PioModule::new(net),
+        DistTargetFormat::RavensJson,
+        powerio_core::Destination::memory("out").unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("missing native dependency"));
 }

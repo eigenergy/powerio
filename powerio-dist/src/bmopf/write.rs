@@ -1753,26 +1753,7 @@ impl Writer {
         // BMOPF generation cost is per phase conductor. The model stores the
         // stated array exactly; a one-entry statement broadcasts to the
         // phase count, and an absent cost defaults to zero with a warning.
-        let n_phase = [&g.p_nom, &g.q_nom]
-            .into_iter()
-            .chain(
-                [&g.p_min, &g.p_max, &g.q_min, &g.q_max]
-                    .into_iter()
-                    .filter_map(Option::as_ref),
-            )
-            .map(Vec::len)
-            .find(|n| *n != 0)
-            .unwrap_or_else(|| {
-                if g.configuration == Configuration::SinglePhase {
-                    1
-                } else {
-                    g.terminal_map
-                        .iter()
-                        .filter(|t| !crate::cim::is_wire_neutral(t))
-                        .count()
-                        .max(1)
-                }
-            });
+        let n_phase = g.power_channels();
         let cost = match &g.cost {
             Some(stated) if stated.len() == 1 => vec![stated[0]; n_phase],
             Some(stated) => {

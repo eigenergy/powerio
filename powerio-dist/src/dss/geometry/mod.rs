@@ -301,13 +301,13 @@ impl Geometry {
         let keep = self.kept_conductors();
         // Native reduction retains the phase block of the inverted full
         // potential matrix; it does not Kron-reduce that admittance.
-        let b = inverse
-            .iter()
-            .take(keep)
-            .map(|row| {
-                row.iter()
-                    .take(keep)
-                    .map(|v| v * TWO_PI * EPSILON_0 * omega)
+        // Reciprocity gives a symmetric inverse. Taking the same triangular
+        // entry for both directions avoids carrying elimination roundoff as a
+        // directional coupling in formats that store the full matrix.
+        let b = (0..keep)
+            .map(|i| {
+                (0..keep)
+                    .map(|j| inverse[i.max(j)][i.min(j)] * TWO_PI * EPSILON_0 * omega)
                     .collect()
             })
             .collect();

@@ -601,6 +601,32 @@ pub struct DistGenerator {
 }
 
 impl DistGenerator {
+    /// Number of power channels in the dispatch or operating limits. An
+    /// explicit return conductor has no independent generation cost.
+    #[must_use]
+    pub fn power_channels(&self) -> usize {
+        [&self.p_nom, &self.q_nom]
+            .into_iter()
+            .chain(
+                [&self.p_min, &self.p_max, &self.q_min, &self.q_max]
+                    .into_iter()
+                    .filter_map(Option::as_ref),
+            )
+            .map(Vec::len)
+            .find(|n| *n != 0)
+            .unwrap_or_else(|| {
+                if self.configuration == Configuration::SinglePhase {
+                    1
+                } else {
+                    self.terminal_map
+                        .iter()
+                        .filter(|t| !crate::cim::is_wire_neutral(t))
+                        .count()
+                        .max(1)
+                }
+            })
+    }
+
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -637,6 +663,18 @@ pub enum IbrTopology {
     SinglePhase,
     ThreeLeg,
     FourLeg,
+}
+
+impl IbrTopology {
+    /// AC connection used to turn inverter terminal ratings into physical coils.
+    #[must_use]
+    pub const fn configuration(self) -> Configuration {
+        match self {
+            Self::SinglePhase => Configuration::SinglePhase,
+            Self::ThreeLeg => Configuration::Delta,
+            Self::FourLeg => Configuration::Wye,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,7 +889,7 @@ impl DistShunt {
             if !matrix.iter().enumerate().all(|(i, row)| {
                 row.iter()
                     .enumerate()
-                    .all(|(j, &v)| v == if i == j { own } else { mutual })
+                    .all(|(j, &v)| v.total_cmp(&(if i == j { own } else { mutual })).is_eq())
             }) {
                 return None;
             }
