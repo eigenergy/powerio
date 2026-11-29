@@ -155,6 +155,7 @@ fn emit_renamed(
         kv_estimate: estimate_bus_kv(net),
         terminal_kv: terminal_voltage::estimate(net),
         native_source_line: None,
+        shape_names: BTreeSet::new(),
         native_source_code: None,
     };
     w.network(net);
@@ -180,6 +181,7 @@ struct DssWriter {
     kv_estimate: BTreeMap<String, f64>,
     terminal_kv: terminal_voltage::TerminalVoltages,
     native_source_line: Option<String>,
+    shape_names: BTreeSet<String>,
     native_source_code: Option<String>,
 }
 
@@ -717,11 +719,12 @@ impl DssWriter {
                 ));
                 continue;
             }
-            // Canonical output is a static snapshot and does not regenerate
-            // loadshape objects. Replaying these references creates dangling
-            // native dependencies even when the snapshot never uses a shape.
+            // A reference is valid only when its definition was emitted.
             if matches!(class, "load" | "generator" | "vsource")
                 && matches!(key.as_str(), "daily" | "yearly" | "duty")
+                && !value
+                    .as_str()
+                    .is_some_and(|v| self.shape_names.contains(&v.to_ascii_lowercase()))
             {
                 self.warn(
                     &C::EMIT_DSS_EXTRAS_DROPPED,
@@ -876,6 +879,38 @@ impl DssWriter {
         ));
         self.out.push('\n');
 
+        let mut seen = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        for u in net.untyped_objects().iter().filter(|u| {
+            u.class.eq_ignore_ascii_case("loadshape") || u.class == "EnergyConsumerSchedule"
+        }) {
+            if !seen.insert(u.name.to_ascii_lowercase()) {
+                repeated.insert(u.name.to_ascii_lowercase());
+            }
+        }
+        for u in net.untyped_objects() {
+            if repeated.contains(&u.name.to_ascii_lowercase())
+                || !u
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                continue;
+            }
+            if let Some(shape) = u.regular_load_shape() {
+                let array =
+                    |values: &[f64]| values.iter().map(|v| num(*v)).collect::<Vec<_>>().join(" ");
+                self.out.push_str(&format!(
+                    "New LoadShape.{} npts={} sinterval={} mult=({}) qmult=({})\n",
+                    u.name,
+                    shape.p.len(),
+                    num(shape.interval_seconds),
+                    array(&shape.p),
+                    array(&shape.q)
+                ));
+                self.shape_names.insert(u.name.to_ascii_lowercase());
+            }
+        }
         self.source_elements(net);
         self.line_codes(net);
         self.lines(net);
@@ -888,6 +923,12 @@ impl DssWriter {
         self.ibrs(net);
 
         for u in net.untyped_objects() {
+            if (u.class.eq_ignore_ascii_case("loadshape") || u.class == "EnergyConsumerSchedule")
+                && self.shape_names.contains(&u.name.to_ascii_lowercase())
+            {
+                continue;
+            }
+
             self.warn(
                 &C::EMIT_DSS_RECORD_DROPPED,
                 format!(

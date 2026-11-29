@@ -1,0 +1,391 @@
+//! Fixed-interval, dimensionless P/Q multipliers shared by the distribution formats.
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+
+use crate::{DistTargetFormat, MulticonductorNetwork, UntypedObject};
+
+/// Active and reactive multipliers in OpenDSS order. The first sample is at
+/// one interval, and the final sample applies at time zero on a repeating axis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegularLoadShape {
+    pub interval_seconds: f64,
+    pub p: Vec<f64>,
+    pub q: Vec<f64>,
+}
+
+impl UntypedObject {
+    /// Interpret a literal OpenDSS load shape or native RAVENS schedule.
+    /// File-backed, absolute-power, and irregular profiles retain their original representation.
+    #[must_use]
+    pub fn regular_load_shape(&self) -> Option<RegularLoadShape> {
+        if self.class.eq_ignore_ascii_case("loadshape") {
+            let mut step = 3600.0;
+            let mut npts = None;
+            let mut p = None;
+            let mut q = None;
+            for (key, value) in &self.props {
+                let key = key.as_deref()?.to_ascii_lowercase();
+                let value = value.trim();
+                match key.as_str() {
+                    "npts" => npts = Some(value.parse::<usize>().ok()?),
+                    "interval" | "minterval" | "sinterval" => {
+                        step = value.parse::<f64>().ok()?
+                            * match key.as_str() {
+                                "interval" => 3600.0,
+                                "minterval" => 60.0,
+                                _ => 1.0,
+                            };
+                    }
+                    "pmult" | "mult" | "qmult" => {
+                        let values = value
+                            .trim_matches(['(', ')', '[', ']'])
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .filter(|v| !v.is_empty())
+                            .map(str::parse::<f64>)
+                            .collect::<Result<Vec<_>, _>>()
+                            .ok()?;
+                        if key == "qmult" {
+                            q = Some(values);
+                        } else {
+                            p = Some(values);
+                        }
+                    }
+                    "useactual"
+                        if ["false", "no", "n", "0"]
+                            .contains(&value.to_ascii_lowercase().as_str()) => {}
+                    _ => return None,
+                }
+            }
+            let p = p?;
+            if npts.is_some_and(|n| n != p.len()) {
+                return None;
+            }
+            let q = q.unwrap_or_else(|| p.clone());
+            return RegularLoadShape::new(step, p, q);
+        }
+        if self.class != "EnergyConsumerSchedule" {
+            return None;
+        }
+        let raw = self
+            .props
+            .iter()
+            .find(|(k, _)| k.as_deref() == Some("ravens_json"))?;
+        let obj: Value = serde_json::from_str(&raw.1).ok()?;
+        for (key, v) in obj.as_object()? {
+            if key.starts_with("IdentifiedObject.") || key == "Ravens.cimObjectType" {
+                continue;
+            }
+            match key.as_str() {
+                "BasicIntervalSchedule.value1Unit" | "BasicIntervalSchedule.value2Unit"
+                    if v.as_str() == Some("UnitSymbol.none") => {}
+                "BasicIntervalSchedule.value1Multiplier"
+                | "BasicIntervalSchedule.value2Multiplier"
+                    if v.as_str() == Some("UnitMultiplier.none") => {}
+                "EnergyConsumerSchedule.timeStep" | "EnergyConsumerSchedule.RegularTimePoints" => {}
+                _ => return None,
+            }
+        }
+        let step = obj.get("EnergyConsumerSchedule.timeStep")?.as_f64()?;
+        let mut values = BTreeMap::new();
+        for row in obj
+            .get("EnergyConsumerSchedule.RegularTimePoints")?
+            .as_array()?
+        {
+            let n = row.get("RegularTimePoint.sequenceNumber")?.as_u64()?;
+            let p = row.get("RegularTimePoint.value1")?.as_f64()?;
+            let q = row.get("RegularTimePoint.value2")?.as_f64()?;
+            if values.insert(n, (p, q)).is_some() {
+                return None;
+            }
+        }
+        if !values.keys().copied().eq(1..=values.len() as u64) {
+            return None;
+        }
+        let (p, q) = values.into_values().unzip();
+        RegularLoadShape::new(step, p, q)
+    }
+}
+
+impl RegularLoadShape {
+    fn new(interval_seconds: f64, p: Vec<f64>, q: Vec<f64>) -> Option<Self> {
+        (interval_seconds.is_finite()
+            && interval_seconds > 0.0
+            && !p.is_empty()
+            && p.len() == q.len()
+            && p.iter().chain(&q).all(|v| v.is_finite()))
+        .then_some(Self {
+            interval_seconds,
+            p,
+            q,
+        })
+    }
+    fn schedule(&self, name: &str) -> UntypedObject {
+        let points: Vec<_> = self
+            .p
+            .iter()
+            .zip(&self.q)
+            .enumerate()
+            .map(|(k, (p, q))| {
+                json!({
+                    "Ravens.cimObjectType":"RegularTimePoint","RegularTimePoint.sequenceNumber":k+1,
+                    "RegularTimePoint.value1":p,"RegularTimePoint.value2":q
+                })
+            })
+            .collect();
+        let data = json!({"Ravens.cimObjectType":"EnergyConsumerSchedule","IdentifiedObject.name":name,
+            "IdentifiedObject.mRID":crate::ravens::det_mrid("EnergyConsumerSchedule",name),
+            "BasicIntervalSchedule.value1Unit":"UnitSymbol.none","BasicIntervalSchedule.value2Unit":"UnitSymbol.none",
+            "EnergyConsumerSchedule.timeStep":self.interval_seconds,"EnergyConsumerSchedule.RegularTimePoints":points});
+        UntypedObject::new(
+            "EnergyConsumerSchedule",
+            name,
+            vec![
+                (Some("ravens_path".into()), "BasicIntervalSchedule".into()),
+                (Some("ravens_json".into()), data.to_string()),
+            ],
+        )
+    }
+}
+
+fn native_series(name: &str, step: f64, values: &[f64]) -> UntypedObject {
+    let time: Vec<_> = (1..=values.len()).map(|i| step * i as f64).collect();
+    UntypedObject::new(
+        "time_series",
+        name,
+        vec![(None, json!({"time":time,"values":values}).to_string())],
+    )
+}
+
+fn named_axis(object: &UntypedObject) -> Option<(Vec<f64>, Vec<f64>)> {
+    let [(None, raw)] = object.props.as_slice() else {
+        return None;
+    };
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    if doc
+        .as_object()?
+        .keys()
+        .any(|k| !matches!(k.as_str(), "values" | "time" | "description"))
+    {
+        return None;
+    }
+    let array = |key: &str| {
+        doc.get(key)?
+            .as_array()?
+            .iter()
+            .map(Value::as_f64)
+            .collect::<Option<Vec<_>>>()
+    };
+    Some((array("time")?, array("values")?))
+}
+
+fn from_axes(p: &UntypedObject, q: &UntypedObject) -> Option<RegularLoadShape> {
+    let (time, mut p) = named_axis(p)?;
+    let (qt, mut q) = named_axis(q)?;
+    if time != qt || p.len() != time.len() || q.len() != time.len() {
+        return None;
+    }
+    let first = *time.first()?;
+    let dt = if first == 0.0 { *time.get(1)? } else { first };
+    if time
+        .iter()
+        .enumerate()
+        .any(|(i, &t)| (t - (first + i as f64 * dt)).abs() > 1e-9 * dt.abs())
+    {
+        return None;
+    }
+    if first == 0.0 {
+        p.rotate_left(1);
+        q.rotate_left(1);
+    }
+    RegularLoadShape::new(dt, p, q)
+}
+
+/// Materialize profile tables in the target vocabulary. Existing source
+/// objects remain available on the network passed by the caller.
+pub(crate) fn for_target(
+    net: &MulticonductorNetwork,
+    target: DistTargetFormat,
+) -> (Cow<'_, MulticonductorNetwork>, Vec<String>) {
+    let mut held = Cow::Borrowed(net);
+    let mut notes = Vec::new();
+    if !matches!(
+        target,
+        DistTargetFormat::Dss | DistTargetFormat::RavensJson | DistTargetFormat::BmopfJson
+    ) {
+        return (held, notes);
+    }
+    let objects = net.untyped_objects();
+    if target != DistTargetFormat::BmopfJson
+        && *net.source_format() == Some(crate::DistSourceFormat::BmopfJson)
+    {
+        let profiles: BTreeMap<_, _> = objects
+            .iter()
+            .filter(|u| u.class == "time_series")
+            .map(|u| (u.name.as_str(), u))
+            .collect();
+        let mut occupied: BTreeSet<_> = objects
+            .iter()
+            .map(|u| u.name.to_ascii_lowercase())
+            .collect();
+        let mut generated = BTreeMap::new();
+        let mut consumed = BTreeSet::new();
+        for (index, load) in net.loads().iter().enumerate() {
+            let Some(refs) = load.extras.get("time_series").and_then(Value::as_object) else {
+                continue;
+            };
+            if refs.len() != 2 {
+                continue;
+            }
+            let Some((p, q)) = refs
+                .get("p_nom")
+                .and_then(Value::as_str)
+                .zip(refs.get("q_nom").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            let Some(shape) = profiles
+                .get(p)
+                .zip(profiles.get(q))
+                .and_then(|(p, q)| from_axes(p, q))
+            else {
+                continue;
+            };
+            let name = generated
+                .entry((p, q))
+                .or_insert_with(|| {
+                    let mut name = format!("{}_shape", load.name);
+                    while !occupied.insert(name.to_ascii_lowercase()) {
+                        name.push('_');
+                    }
+                    held.to_mut()
+                        .untyped_objects_mut()
+                        .push(shape.schedule(&name));
+                    name
+                })
+                .clone();
+            let extra = &mut held.to_mut().loads_mut()[index].extras;
+            extra.remove("time_series");
+            extra.insert("daily".into(), name.into());
+            consumed.extend([p, q]);
+        }
+        if !consumed.is_empty() {
+            // A second load may still reference a profile on an incompatible axis.
+            for l in held.loads() {
+                if let Some(refs) = l.extras.get("time_series").and_then(Value::as_object) {
+                    for name in refs.values().filter_map(Value::as_str) {
+                        consumed.remove(name);
+                    }
+                }
+            }
+            held.to_mut()
+                .untyped_objects_mut()
+                .retain(|u| u.class != "time_series" || !consumed.contains(u.name.as_str()));
+            notes.push("finite BMOPF profiles are represented by repeating load shapes beyond their stated time horizon".into());
+        }
+    }
+    if target == DistTargetFormat::Dss {
+        return (held, notes);
+    }
+    let mut claimed = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    for u in objects.iter().filter(|u| {
+        u.class.eq_ignore_ascii_case("loadshape") || u.class == "EnergyConsumerSchedule"
+    }) {
+        let name = u.name.to_ascii_lowercase();
+        if !claimed.insert(name.clone()) {
+            duplicates.insert(name);
+        }
+    }
+    let mut used: BTreeSet<_> = objects
+        .iter()
+        .filter(|u| u.class == "time_series")
+        .map(|u| u.name.clone())
+        .collect();
+    let mut references = BTreeMap::new();
+    for (idx, obj) in objects.iter().enumerate() {
+        if duplicates.contains(&obj.name.to_ascii_lowercase())
+            || (target == DistTargetFormat::RavensJson && obj.class == "EnergyConsumerSchedule")
+        {
+            continue;
+        }
+        let Some(shape) = obj.regular_load_shape() else {
+            continue;
+        };
+        if target == DistTargetFormat::RavensJson {
+            held.to_mut().untyped_objects_mut()[idx] = shape.schedule(&obj.name);
+            references.insert(
+                obj.name.to_ascii_lowercase(),
+                (obj.name.clone(), obj.name.clone()),
+            );
+        } else {
+            let mut free = |base: String| {
+                let mut n = base;
+                while !used.insert(n.clone()) {
+                    n.push('_');
+                }
+                n
+            };
+            let p = free(obj.name.clone());
+            let q = if shape.p == shape.q {
+                p.clone()
+            } else {
+                free(format!("{}_q", obj.name))
+            };
+            held.to_mut().untyped_objects_mut()[idx] =
+                native_series(&p, shape.interval_seconds, &shape.p);
+            if p != q {
+                held.to_mut().untyped_objects_mut().push(native_series(
+                    &q,
+                    shape.interval_seconds,
+                    &shape.q,
+                ));
+            }
+            references.insert(obj.name.to_ascii_lowercase(), (p, q));
+        }
+    }
+    let mut periodic = false;
+    for (idx, load) in net.loads().iter().enumerate() {
+        let modes = ["daily", "yearly", "duty"];
+        let mut names = load
+            .extras
+            .iter()
+            .filter(|(k, _)| modes.contains(&k.as_str()))
+            .filter_map(|(_, v)| v.as_str());
+        let Some(first) = names.next() else {
+            continue;
+        };
+        if target == DistTargetFormat::BmopfJson
+            && names.any(|other| !other.eq_ignore_ascii_case(first))
+        {
+            continue;
+        }
+        let Some((p, q)) = references.get(&first.to_ascii_lowercase()) else {
+            continue;
+        };
+        let extras = &mut held.to_mut().loads_mut()[idx].extras;
+        if target == DistTargetFormat::BmopfJson {
+            if extras.contains_key("time_series") {
+                continue;
+            }
+            for key in modes {
+                extras.remove(key);
+            }
+            extras.insert("time_series".into(), json!({"p_nom":p,"q_nom":q}));
+            periodic = true;
+        } else {
+            for key in modes {
+                if let Some(v) = extras.get_mut(key)
+                    && v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(first))
+                {
+                    *v = p.as_str().into();
+                }
+            }
+        }
+    }
+    if periodic {
+        notes.push("BMOPF records one cycle of the load shape; repetition beyond its last sample is not specified".into());
+    }
+    (held, notes)
+}

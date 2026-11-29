@@ -664,7 +664,11 @@ pub(crate) fn emit_text_with_options(
     {
         TextEmission::faithful(text)
     } else {
-        crate::readiness::require_resolved_geometry(module.value())?;
+        if format == DistTargetFormat::RavensJson {
+            crate::readiness::require_geometry_for_output(module.value(), true)?;
+        } else {
+            crate::readiness::require_resolved_geometry(module.value())?;
+        }
         if format != DistTargetFormat::Dss {
             crate::readiness::require_earth_referenced_sources(module.value())?;
         }
@@ -712,6 +716,8 @@ pub(crate) fn emit_value_text_with_options(
     options: &EmitOptions,
 ) -> Result<TextEmission, powerio_core::Error> {
     net.validate_component_locations()?;
+    let (profiled, profile_notes) = crate::load_shape::for_target(net, format);
+    let net = profiled.as_ref();
     let mut conv = match format {
         DistTargetFormat::Gridlabd | DistTargetFormat::GridlabdArras => {
             return crate::glm::emit_glm_text(net);
@@ -738,6 +744,18 @@ pub(crate) fn emit_value_text_with_options(
             ));
         }
     };
+    for note in profile_notes {
+        conv.push(
+            if format == DistTargetFormat::BmopfJson {
+                &crate::diagnostics::codes::EMIT_BMOPF_RETAINED_SOURCE_ONLY
+            } else if format == DistTargetFormat::Dss {
+                &crate::diagnostics::codes::EMIT_DSS_EXTRAS_DROPPED
+            } else {
+                &crate::diagnostics::codes::EMIT_RAVENS_DIST_FIELD_DROPPED
+            },
+            note,
+        );
+    }
     // BMOPF writes component points and line routes as typed `geo` and
     // reports the ones it cannot write itself.
     let writes_geometry = format == DistTargetFormat::BmopfJson;
