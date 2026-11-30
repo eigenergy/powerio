@@ -37,7 +37,9 @@ impl StudyOperation {
         match self {
             Self::ImportNetwork => None,
             Self::NormalizeNetwork => Some(ArtifactKind::Network),
-            Self::BuildAdmittance | Self::SolveOptimalPowerFlow => Some(ArtifactKind::NormalizedNetwork),
+            Self::BuildAdmittance | Self::SolveOptimalPowerFlow => {
+                Some(ArtifactKind::NormalizedNetwork)
+            }
             Self::SolvePowerFlow => Some(ArtifactKind::AdmittanceMatrices),
             Self::RunContingencyAnalysis => Some(ArtifactKind::PowerFlowSolution),
             Self::AggregateContingencies => Some(ArtifactKind::ContingencyResults),
