@@ -430,11 +430,8 @@ Solve
     );
 }
 
-/// A single phase wye load stating `grounded` false whose neutral no
-/// equipment but such loads reaches hangs from a floating node, so it does
-/// not draw its stated power. The reader keeps the statement, as a round
-/// trip needs, and says so for every such load; a neutral a four wire line
-/// carries is not reported.
+/// A three-wire feeder leaves these loads' shared neutral disconnected.
+/// Adding a fourth conductor connects it to the source.
 #[test]
 fn isolated_single_phase_load_neutrals_are_reported() {
     let deck = |line_conductors: &str| {
@@ -472,10 +469,11 @@ Solve
         parse_str(&written, "ravens-json").unwrap()
     };
     let three_wire = read("1.2.3");
-    let reported: Vec<&String> = three_wire
-        .warnings
+    let reported: Vec<_> = three_wire
+        .diagnostics
         .iter()
-        .filter(|w| w.contains("the neutral floats"))
+        .filter(|d| d.code() == "READ.RAVENS_DIST.VALUE_CONFLICT")
+        .map(powerio_dist::Diagnostic::message)
         .collect();
     assert_eq!(reported.len(), 2, "{:#?}", three_wire.warnings);
     assert!(reported.iter().any(|w| w.contains("load a:")));
@@ -493,9 +491,9 @@ Solve
     let four_wire = read("1.2.3.4");
     assert!(
         !four_wire
-            .warnings
+            .diagnostics
             .iter()
-            .any(|w| w.contains("the neutral floats")),
+            .any(|d| d.code() == "READ.RAVENS_DIST.VALUE_CONFLICT"),
         "{:#?}",
         four_wire.warnings
     );
