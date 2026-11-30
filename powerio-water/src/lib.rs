@@ -30,6 +30,7 @@
 //! values, and the sections the model does not type (controls, rules,
 //! energy, quality, reporting, and the rest) are written back line for line.
 
+pub mod controls;
 pub mod diagnostics;
 pub mod energy;
 pub mod hydraulics;

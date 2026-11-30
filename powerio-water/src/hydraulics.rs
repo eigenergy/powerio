@@ -48,6 +48,19 @@ impl Default for ResistanceOptions {
     }
 }
 
+/// Operating state that replaces the network's own for one snapshot: link
+/// statuses and settings (a control acting, a tank closing its inlets) and
+/// tank levels (a simulation carrying them between instants).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OperatingState {
+    /// Status or setting by link ID, in source units as in `[STATUS]`; it
+    /// replaces any `[STATUS]` entry for the link. A later entry for the
+    /// same link wins.
+    pub status: Vec<(String, StatusOverride)>,
+    /// Head of a tank by tank ID, m, in place of its initial level.
+    pub tank_heads: Vec<(String, f64)>,
+}
+
 /// The role a node plays in a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -326,8 +339,28 @@ fn unsupported(message: String) -> Error {
 
 impl HydraulicSnapshot {
     /// Build the view of `net` at `time` seconds.
-    #[allow(clippy::too_many_lines)] // one block per element table
+    ///
+    /// # Errors
+    /// An element the view cannot represent (see [`Self::build_with`]).
     pub fn build(net: &WaterNetwork, time: u64, options: ResistanceOptions) -> Result<Self, Error> {
+        Self::build_with(net, time, options, &OperatingState::default())
+    }
+
+    /// Build the view of `net` at `time` seconds with `state` replacing the
+    /// network's link statuses and tank levels where it names them.
+    ///
+    /// # Errors
+    /// An undefined node, pattern, or curve; a pipe or valve without a
+    /// positive size; a pump curve that is not a one- or three-point power
+    /// curve; a constant power pump, a general purpose valve, or a valve
+    /// whose setting is a curve.
+    #[allow(clippy::too_many_lines)] // one block per element table
+    pub fn build_with(
+        net: &WaterNetwork,
+        time: u64,
+        options: ResistanceOptions,
+        state: &OperatingState,
+    ) -> Result<Self, Error> {
         let units = net.options.flow_units;
         let qf = units.to_m3_per_s();
         let lf = units.length_to_m();
@@ -363,7 +396,7 @@ impl HydraulicSnapshot {
                 emitter: None,
             });
         }
-        if !net.tanks.is_empty() {
+        if !net.tanks.is_empty() && state.tank_heads.is_empty() {
             diagnostics.push(Diagnostic::of(
                 &codes::BUILD_WATER_ASSUMPTION,
                 "tanks are fixed-head nodes at their initial level for this instant",
@@ -372,6 +405,12 @@ impl HydraulicSnapshot {
         let mut tanks = Vec::with_capacity(net.tanks.len());
         for t in &net.tanks {
             let d = t.diameter * lf;
+            let head = state
+                .tank_heads
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == t.id)
+                .map_or((t.elevation + t.initial_level) * lf, |(_, h)| *h);
             tanks.push(HydraulicTank {
                 node: nodes.len(),
                 initial_head: (t.elevation + t.initial_level) * lf,
@@ -384,7 +423,7 @@ impl HydraulicSnapshot {
                 id: t.id.clone(),
                 kind: NodeKind::Tank,
                 elevation: t.elevation * lf,
-                fixed_head: Some((t.elevation + t.initial_level) * lf),
+                fixed_head: Some(head),
                 demand: 0.0,
                 emitter: None,
             });
@@ -399,9 +438,11 @@ impl HydraulicSnapshot {
             Ok(at)
         };
         let status_of = |link: &str| {
-            net.status
+            state
+                .status
                 .iter()
                 .rev()
+                .chain(net.status.iter().rev())
                 .find(|(id, _)| id == link)
                 .map(|(_, s)| s.clone())
         };

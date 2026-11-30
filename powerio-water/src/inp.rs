@@ -545,7 +545,7 @@ fn parse_number(token: &str) -> Option<f64> {
 /// Parse an EPANET time: `h:mm[:ss]`, or a decimal with an optional unit
 /// (`SEC`, `MIN`, `HOURS`, `DAYS`; hours by default). AM and PM clock times
 /// are not durations and are refused.
-fn parse_duration(tokens: &[String]) -> Option<u64> {
+pub(crate) fn parse_duration(tokens: &[String]) -> Option<u64> {
     let value = tokens.first()?;
     let unit = tokens.get(1).map(|u| u.to_ascii_uppercase());
     if value.contains(':') {
