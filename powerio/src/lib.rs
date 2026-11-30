@@ -220,7 +220,7 @@ pub use powerio_prob::{
     UpdateReport, UpdatedField, apply_bus_load_active_power, apply_updates,
     evaluate_lindist3flow_pf_limits,
 };
-/// Typed study graph, deterministic plan compiler, and backend execution contract.
+/// Typed study graph, deterministic plan compiler, and backend execution interface.
 pub use powerio_study::{
     ArtifactKind, CompiledStudy, StudyBackend, StudyError, StudyExecutionError, StudyOperation,
     StudyPlan, StudyResults, StudyStep, StudyStepId,
