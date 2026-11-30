@@ -3,7 +3,7 @@
 This page lists every structural value type in the PowerIO IR, field by
 field: each field's type, unit, and sign convention, the invariant the
 deserializer or the constructors enforce, and what a reader uses when the
-field is absent. The generated schema at `docs/schema/pio-ir/0.12.5/schema.json`
+field is absent. The generated schema at `docs/schema/pio-ir/0.12.6/schema.json`
 is the machine form of the same definitions. To keep the two from drifting
 apart, `powerio/tests/ir_reference.rs` reads this page and checks in both
 directions that each table lists the same fields the schema defines for its
@@ -95,14 +95,24 @@ The positive sequence transmission model, in the units MATPOWER uses: powers
 in MW and MVAr, voltage magnitudes in per unit, angles in degrees, and
 impedances in per unit on `base_mva`. Bus identifiers are the source's own.
 
-Schema definition: `BalancedNetwork`.
+A network with declared AC/DC equipment wraps this body and the equipment in a
+`"powerio.BalancedAcDcNetwork"` record at every nesting depth.
+
+Schema definition: `AcDcNetworkWire`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `type` | token | | | `"powerio.BalancedAcDcNetwork"` | error |
+| `value` | object | | | contains the ordinary network body and the validated DC equipment | error |
+
+Schema definitions: `BalancedNetwork/anyOf/0`, `BalancedNetworkBody`.
 
 | field | type | unit | sign | invariant | if absent |
 |---|---|---|---|---|---|
 | `name` | string | | | | required |
 | `base_mva` | float | MVA | | finite and positive | required |
 | `base_frequency` | float | Hz | | positive | 60 |
-| `source_format` | token | | | one of the format tokens (`matpower`, `psse`, `psse-rawx`, `powermodels-json`, `egret-json`, `powerworld`, `powerworld-pwb`, `pslf`, `pandapower-json`, `pypsa-csv`, `gridfm`, `goc3-json`, `surge-json`, `opfdata-json`, `xiidm`, `jiidm`, `cgmes`, `ucte`, `ieee-cdf`, `sincal`, `in-memory`, `normalized`) | required |
+| `source_format` | token | | | one of the format tokens (`matpower`, `matpower-acdc`, `psse`, `psse-rawx`, `powermodels-json`, `egret-json`, `powerworld`, `powerworld-pwb`, `pslf`, `pandapower-json`, `pypsa-csv`, `gridfm`, `goc3-json`, `surge-json`, `opfdata-json`, `xiidm`, `jiidm`, `cgmes`, `ucte`, `ieee-cdf`, `sincal`, `in-memory`, `normalized`) | required |
 | `buses` | array of `Bus` | | | `id` unique | required |
 | `loads` | array of `Load` | | | `bus` names a bus | required |
 | `shunts` | array of `Shunt` | | | `bus` names a bus | required |

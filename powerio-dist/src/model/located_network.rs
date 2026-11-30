@@ -5,7 +5,7 @@
 //! Dispatch peeks at one map key, then streams the selected representation;
 //! it does not buffer an entire network in a serde untagged union.
 
-use serde::de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -93,16 +93,12 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
             f.write_str("a multiconductor network or a tagged located network")
         }
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            let first = map.next_key::<String>()?;
-            let located = first
-                .as_deref()
-                .is_some_and(|key| matches!(key, "type" | "value"));
-            let d = serde::de::value::MapAccessDeserializer::new(FirstKey {
-                first,
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            let (located, d) = powerio_core::__implementation::tagged_record(
                 map,
-                legacy: !located,
-            });
+                "component_locations",
+                "component geography requires a powerio.LocatedMulticonductorNetwork record",
+            )?;
             let tables = if located {
                 let wrapper = LocatedNetworkWire::deserialize(d)?;
                 let mut tables = wrapper.value.network;
@@ -119,45 +115,6 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         }
     }
     powerio_core::__implementation::nonfinite::NonFiniteDe(d).deserialize_map(NetworkVisitor)
-}
-
-struct FirstKey<M> {
-    first: Option<String>,
-    map: M,
-    legacy: bool,
-}
-
-impl<'de, M: MapAccess<'de>> MapAccess<'de> for FirstKey<M> {
-    type Error = M::Error;
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Self::Error> {
-        let key = match self.first.take() {
-            Some(first) => Some(first),
-            None => self.map.next_key::<String>()?,
-        };
-        key.map(|key| {
-            if self.legacy && matches!(key.as_str(), "type" | "value" | "component_locations") {
-                return Err(serde::de::Error::custom(
-                    "component geography requires a powerio.LocatedMulticonductorNetwork record",
-                ));
-            }
-            seed.deserialize(key.into_deserializer())
-        })
-        .transpose()
-    }
-    fn next_value_seed<V: DeserializeSeed<'de>>(
-        &mut self,
-        seed: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.map.next_value_seed(seed)
-    }
-    fn size_hint(&self) -> Option<usize> {
-        self.map
-            .size_hint()
-            .map(|n| n.saturating_add(usize::from(self.first.is_some())))
-    }
 }
 
 #[cfg(feature = "schema")]
