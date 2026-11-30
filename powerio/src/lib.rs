@@ -199,8 +199,6 @@ pub use powerio_dist::{
 
 pub use powerio_prob::solution::{SocwrOpfDuals, SocwrOpfSolution, SocwrOpfValues};
 
-/// Typed study graph, deterministic plan compiler, and backend execution contract.
-pub use powerio_study::{ArtifactKind, CompiledStudy, StudyBackend, StudyError, StudyExecutionError, StudyOperation, StudyPlan, StudyResults, StudyStep, StudyStepId};
 /// The calculation types used by solver consumers. The full problem
 /// vocabulary lives in [`powerio_prob`]; these types sit at the facade root so
 /// a consumer does not need a second PowerIO dependency to name its boundary.
@@ -221,6 +219,11 @@ pub use powerio_prob::{
     ThreeWindingTransformerTerminalActivePower, ThreeWindingTransformerTerminalPower, UpdateChange,
     UpdateReport, UpdatedField, apply_bus_load_active_power, apply_updates,
     evaluate_lindist3flow_pf_limits,
+};
+/// Typed study graph, deterministic plan compiler, and backend execution contract.
+pub use powerio_study::{
+    ArtifactKind, CompiledStudy, StudyBackend, StudyError, StudyExecutionError, StudyOperation,
+    StudyPlan, StudyResults, StudyStep, StudyStepId,
 };
 
 /// Matrix and graph data, re-exported from `powerio-matrix` under the
