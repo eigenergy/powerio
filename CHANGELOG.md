@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Study orchestration**
+
+- Add the `powerio-study` crate and facade exports for typed study plans.
+  The compiler validates dependency references, artifact types, input
+  cardinality and cycles, then produces a deterministic topological execution
+  order. A backend contract executes the compiled plan and routes dependency
+  artifacts between network import, normalization, admittance construction,
+  power flow, optimal power flow, contingency analysis and aggregation.
+
 - PowerSystems JSON writes the first in-service local regulator's setpoint on each
   PV or reference bus and reports conflicting setpoints. Reading the file
   restores the original bus voltage magnitude (#955).
