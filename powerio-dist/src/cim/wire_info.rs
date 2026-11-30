@@ -230,6 +230,20 @@ pub(crate) fn segment_impedance(
     conductors: &[Conductor<'_>],
     frequency: f64,
 ) -> Result<Impedance, String> {
+    segment_impedance_with_neutrals(spacing, records, conductors, frequency, None)
+}
+
+/// Supplies the physical wires only for positions no segment phase names.
+pub(crate) type MissingNeutrals<'a> =
+    dyn FnMut(&BTreeMap<u32, (f64, f64)>, &[u32]) -> Result<Vec<Wire>, String> + 'a;
+
+pub(crate) fn segment_impedance_with_neutrals(
+    spacing: &str,
+    records: &[Position],
+    conductors: &[Conductor<'_>],
+    frequency: f64,
+    missing_neutrals: Option<&mut MissingNeutrals<'_>>,
+) -> Result<Impedance, String> {
     let positions = positions(spacing, records)?;
     let mut notes = Vec::new();
     let mut taken = BTreeMap::new();
@@ -267,19 +281,27 @@ pub(crate) fn segment_impedance(
     }
     let keep = wires.len();
     wires.extend(reduced);
-    let unnamed: Vec<String> = positions
+    let unnamed: Vec<u32> = positions
         .keys()
         .filter(|n| !taken.contains_key(n))
-        .map(u32::to_string)
+        .copied()
         .collect();
     if !unnamed.is_empty() {
-        return Err(format!(
-            "WireSpacingInfo {spacing} places {} conductors, but no ACLineSegmentPhase names a \
+        if let Some(complete) = missing_neutrals {
+            wires.extend(complete(&positions, &unnamed)?);
+        } else {
+            return Err(format!(
+                "WireSpacingInfo {spacing} places {} conductors, but no ACLineSegmentPhase names a \
              wire for position(s) {}; that conductor's wire (typically the neutral) is not \
              stated, so its effect on the phase impedance is unknown",
-            positions.len(),
-            unnamed.join(", ")
-        ));
+                positions.len(),
+                unnamed
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
     let matrices = catalog_matrices(wires, keep, frequency).map_err(|e| {
         format!("cannot calculate line impedance for WireSpacingInfo {spacing}: {e}")

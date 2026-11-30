@@ -6,7 +6,9 @@
   schedules with separate active and reactive multipliers. MG-RAVENS also
   carries generator phase connections and dispatch, winding taps and pairwise
   transformer tests, and coupled shunts. Canonical MG-RAVENS output preserves
-  lines with unknown impedance together with their conductor and spacing records (#969).
+  lines with unknown impedance together with their conductor and spacing records.
+  `--neutral-conductors-from` reads missing neutral assignments from a matching
+  OpenDSS feeder for MG-RAVENS conversion (#969).
 
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.

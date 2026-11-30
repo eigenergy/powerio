@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use crate::diagnostics::codes as C;
+use crate::dss::geometry::companion::{Companion, Segment};
 use crate::model::{
     ConductorMatrix, Configuration, DistBus, DistGenerator, DistIbr, DistLine, DistLineCode,
     DistLoad, DistLoadVoltageModel, DistShunt, DistSourceFormat, DistSwitch, DistTransformer,
@@ -33,6 +34,7 @@ const FMT: &str = "MG-RAVENS";
 pub(crate) fn parse_ravens_collecting(
     text: &str,
     diags: &mut crate::collect::Diagnostics,
+    companion: Option<&Companion>,
 ) -> Result<MulticonductorNetwork> {
     let root_value: Value = serde_json::from_str(text).map_err(|e| Error::Json {
         format: FMT,
@@ -51,6 +53,7 @@ pub(crate) fn parse_ravens_collecting(
 
     let mut mapper = Mapper {
         doc: &doc,
+        companion,
         net: MulticonductorNetwork::from_tables(MulticonductorNetworkTables {
             source_format: Some(DistSourceFormat::RavensJson),
             base_frequency: crate::dss::defaults::BASE_FREQUENCY,
@@ -456,6 +459,64 @@ fn terminal_entries(props: &Map<String, Value>) -> Vec<TerminalEntry> {
     with_seq.into_iter().map(|(_, t)| t).collect()
 }
 
+fn wire_positions(spacing: &Obj) -> Vec<crate::cim::wire_info::Position> {
+    use crate::cim::wire_info::Position;
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
+    spacing
+        .props
+        .get("WireSpacingInfo.WirePositions")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|p| Position {
+            sequence: p.get("WirePosition.sequenceNumber").and_then(number),
+            x: p.get("WirePosition.xCoord").and_then(number),
+            y: p.get("WirePosition.yCoord").and_then(number),
+        })
+        .collect()
+}
+
+/// Identity and connected phases used to match a line to an OpenDSS feeder.
+fn companion_segment<'a>(
+    doc: &'a Doc,
+    obj: &'a Obj,
+    spacing: &'a str,
+    phases: &[(u64, String, &Map<String, Value>)],
+    from: &'a TerminalEntry,
+    to: &'a TerminalEntry,
+) -> std::result::Result<Segment<'a>, String> {
+    let segment_phases = phases
+        .iter()
+        .map(|(seq, letter, p)| {
+            let node = phase_terminal(letter)
+                .and_then(|s| s.parse::<i32>().ok())
+                .ok_or_else(|| format!("unknown line phase {letter}"))?;
+            if letter == "N" || !from.phases.contains(letter) || !to.phases.contains(letter) {
+                return Err(
+                    "OpenDSS companion requires matching phase terminals at both ends".to_owned(),
+                );
+            }
+            let wire_name = p
+                .get("PowerSystemResource.AssetDatasheet")
+                .and_then(|v| doc.resolve(v))
+                .and_then(|info| info.props.get("WireInfo.sizeDescription"))
+                .and_then(Value::as_str);
+            Ok((*seq, node, wire_name))
+        })
+        .collect::<std::result::Result<Vec<_>, String>>()?;
+    if from.phases.len() != segment_phases.len() || to.phases.len() != segment_phases.len() {
+        return Err("OpenDSS companion requires matching phase terminals at both ends".to_owned());
+    }
+    Ok(Segment {
+        name: &obj.name,
+        spacing,
+        ends: [&from.node, &to.node],
+        length_m: fnum(obj, "Conductor.length").ok_or("RAVENS line has no length to match")?,
+        phases: segment_phases,
+    })
+}
+
 /// Phase letters → terminal names, dropping codes the crate has no terminal
 /// for. Neutral (`N`) maps to terminal 4 like everywhere else in the crate.
 fn letters_to_terminals(letters: &[String]) -> Vec<String> {
@@ -805,6 +866,7 @@ fn validate_transformer_bases(name: &str, ends: &BTreeMap<u64, &Map<String, Valu
 
 struct Mapper<'a> {
     doc: &'a Doc,
+    companion: Option<&'a Companion>,
     net: MulticonductorNetwork,
     /// The reader's findings, flushed into the caller's collector once the
     /// parse is done.
@@ -1176,7 +1238,13 @@ impl Mapper<'_> {
                 .and_then(pointer_name)
             {
                 Some(code) => code.to_owned(),
-                None => match self.line_code_from_conductors(obj, &phase_rows, terminal_neutral) {
+                None => match self.line_code_from_conductors(
+                    obj,
+                    &phase_rows,
+                    from,
+                    to,
+                    terminal_neutral,
+                ) {
                     Ok(code) => {
                         computed += 1;
                         if !terminal_neutral {
@@ -1284,10 +1352,12 @@ impl Mapper<'_> {
         &mut self,
         obj: &Obj,
         phases: &[(u64, String, &Map<String, Value>)],
+        from: &TerminalEntry,
+        to: &TerminalEntry,
         terminal_neutral: bool,
     ) -> std::result::Result<String, String> {
         use crate::cim::wire_info::{
-            CATALOG_CLASSES, Catalog, Conductor, Position, segment_impedance,
+            CATALOG_CLASSES, Catalog, Conductor, MissingNeutrals, segment_impedance_with_neutrals,
         };
         let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
         let spacing = obj
@@ -1297,19 +1367,7 @@ impl Mapper<'_> {
             .and_then(|p| self.doc.resolve(p))
             .filter(|s| s.kind == "WireSpacingInfo")
             .ok_or("no PerLengthImpedance and no WireSpacingInfo; its impedance is unknown")?;
-        let records: Vec<Position> = spacing
-            .props
-            .get("WireSpacingInfo.WirePositions")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .filter_map(Value::as_object)
-            .map(|p| Position {
-                sequence: p.get("WirePosition.sequenceNumber").and_then(number),
-                x: p.get("WirePosition.xCoord").and_then(number),
-                y: p.get("WirePosition.yCoord").and_then(number),
-            })
-            .collect();
+        let records = wire_positions(spacing);
         if phases.is_empty() {
             return Err(
                 "names a WireSpacingInfo but no ACLineSegmentPhase naming its wires".into(),
@@ -1341,12 +1399,42 @@ impl Mapper<'_> {
                 }
             })
             .collect();
-        let impedance = segment_impedance(
+        let mut supplied = Vec::new();
+        let mut complete = |positions: &BTreeMap<u32, (f64, f64)>, missing: &[u32]| {
+            let companion = self.companion.ok_or("no OpenDSS companion")?;
+            let segment = companion_segment(self.doc, obj, &spacing.name, phases, from, to)?;
+            let neutrals = companion.neutrals(&segment, positions, missing)?;
+            let wires = neutrals
+                .into_iter()
+                .zip(missing)
+                .map(|((name, wire), number)| {
+                    supplied.push(format!("position {number} = {name}"));
+                    wire
+                })
+                .collect();
+            Ok(wires)
+        };
+        let supplement = self
+            .companion
+            .is_some()
+            .then_some(&mut complete as &mut MissingNeutrals<'_>);
+        let impedance = segment_impedance_with_neutrals(
             &spacing.name,
             &records,
             &conductors,
             self.net.base_frequency(),
+            supplement,
         )?;
+        if !supplied.is_empty() {
+            self.warn(
+                &C::READ_RAVENS_DIST_NEUTRAL_FROM_OPENDSS,
+                format!(
+                    "ACLineSegment {} uses the OpenDSS companion's neutral assignment: {}",
+                    obj.name,
+                    supplied.join(", ")
+                ),
+            );
+        }
         for note in &impedance.notes {
             self.warn(
                 &C::READ_RAVENS_DIST_VALUE_DEFAULTED,

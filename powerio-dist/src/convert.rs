@@ -439,6 +439,14 @@ pub fn parse_with_dss_limits(
     source: powerio_core::Source,
     dss_limits: crate::dss::DssReadLimits,
 ) -> std::result::Result<powerio_core::PioModule<MulticonductorNetwork>, powerio_core::Error> {
+    parse_configured(source, dss_limits, None)
+}
+
+pub(crate) fn parse_configured(
+    source: powerio_core::Source,
+    dss_limits: crate::DssReadLimits,
+    companion: Option<&crate::dss::geometry::companion::Companion>,
+) -> std::result::Result<powerio_core::PioModule<MulticonductorNetwork>, powerio_core::Error> {
     if source
         .format()
         .is_some_and(|f| is_sincal_multiconductor_token(f.as_str()))
@@ -471,7 +479,13 @@ pub fn parse_with_dss_limits(
     }
     let mut warnings = crate::collect::Diagnostics::new();
     let mut dss_replay = None;
-    match parse_to_network(&source, &mut warnings, &mut dss_replay, dss_limits) {
+    match parse_to_network(
+        &source,
+        &mut warnings,
+        &mut dss_replay,
+        dss_limits,
+        companion,
+    ) {
         Ok((network, format)) => {
             // Record the detected format before the common constructor builds
             // descriptors and the coarse `/value` source map.
@@ -509,6 +523,7 @@ fn parse_to_network(
     warnings: &mut crate::collect::Diagnostics,
     dss_replay: &mut Option<crate::dss::read::ReplayContext>,
     dss_limits: crate::dss::DssReadLimits,
+    companion: Option<&crate::dss::geometry::companion::Companion>,
 ) -> crate::Result<(MulticonductorNetwork, DistTargetFormat)> {
     let declared = source
         .format()
@@ -571,7 +586,7 @@ fn parse_to_network(
         DistTargetFormat::CimDist => crate::cim::parse_cim_collecting(source, warnings),
         DistTargetFormat::RavensJson => {
             let buffer = primary(source)?;
-            crate::ravens::read::parse_ravens_collecting(source_text(&buffer)?, warnings)
+            crate::ravens::read::parse_ravens_collecting(source_text(&buffer)?, warnings, companion)
         }
         DistTargetFormat::PmdMathJson => {
             let buffer = primary(source)?;

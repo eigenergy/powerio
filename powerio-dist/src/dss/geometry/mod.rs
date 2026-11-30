@@ -6,6 +6,7 @@
 //! explicit unresolved-geometry diagnostics.
 mod cable;
 pub(super) mod cache;
+pub(crate) mod companion;
 pub(crate) use cable::{Data as CableData, Screen};
 pub(super) mod definition;
 pub(super) mod direct;
