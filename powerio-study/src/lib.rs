@@ -125,9 +125,10 @@ impl StudyPlan {
             ordered.push(self.steps[&id].clone());
             if let Some(children) = dependents.get(&id) {
                 for child in children {
-                    let degree = indegree.get_mut(child).expect("dependent is a declared step");
-                    *degree -= 1;
-                    if *degree == 0 { ready.insert(child.clone()); }
+                    if let Some(degree) = indegree.get_mut(child) {
+                        *degree -= 1;
+                        if *degree == 0 { ready.insert(child.clone()); }
+                    }
                 }
             }
         }
@@ -182,17 +183,22 @@ impl<A> StudyResults<A> {
 
 /// Failure returned by the backend while executing a particular study step.
 #[derive(Debug)]
-pub struct StudyExecutionError<E> {
-    pub step: StudyStepId,
-    pub source: E,
+pub enum StudyExecutionError<E> {
+    Backend { step: StudyStepId, source: E },
+    MissingArtifact { step: StudyStepId, dependency: StudyStepId },
 }
 impl<E: fmt::Display> fmt::Display for StudyExecutionError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "study step '{}' failed: {}", self.step, self.source)
+        match self {
+            Self::Backend { step, source } => write!(f, "study step '{step}' failed: {source}"),
+            Self::MissingArtifact { step, dependency } => write!(f, "study step '{step}' has no artifact from dependency '{dependency}'"),
+        }
     }
 }
 impl<E: std::error::Error + 'static> std::error::Error for StudyExecutionError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.source) }
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self { Self::Backend { source, .. } => Some(source), Self::MissingArtifact { .. } => None }
+    }
 }
 
 impl CompiledStudy {
@@ -205,11 +211,15 @@ impl CompiledStudy {
     ) -> Result<StudyResults<B::Artifact>, StudyExecutionError<B::Error>> {
         let mut artifacts = BTreeMap::new();
         for step in &self.steps {
-            let inputs: Vec<_> = step.dependencies.iter()
-                .map(|id| (id.as_str(), artifacts.get(id).expect("compiled dependencies execute first")))
-                .collect();
+            let mut inputs = Vec::with_capacity(step.dependencies.len());
+            for id in &step.dependencies {
+                let artifact = artifacts.get(id).ok_or_else(|| StudyExecutionError::MissingArtifact {
+                    step: step.id.clone(), dependency: id.clone()
+                })?;
+                inputs.push((id.as_str(), artifact));
+            }
             let artifact = backend.execute(step, &inputs)
-                .map_err(|source| StudyExecutionError { step: step.id.clone(), source })?;
+                .map_err(|source| StudyExecutionError::Backend { step: step.id.clone(), source })?;
             artifacts.insert(step.id.clone(), artifact);
         }
         Ok(StudyResults { artifacts })
