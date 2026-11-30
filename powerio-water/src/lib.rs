@@ -6,7 +6,9 @@
 //! source bytes; [`emit_inp`] echoes those bytes for an unchanged module and
 //! otherwise writes the canonical text. [`hydraulics::HydraulicSnapshot`]
 //! converts the network at one instant to SI units with resistance and pump
-//! laws, the form a solver formulates over.
+//! laws, the form a solver formulates over, with each pump's efficiency
+//! and energy price from `[ENERGY]` ([`WaterNetwork::energy`] reads that
+//! section as typed data).
 //!
 //! ```no_run
 //! let module = powerio_water::parse(powerio_core::Source::open("Net1.inp")?)?;
@@ -29,6 +31,7 @@
 //! energy, quality, reporting, and the rest) are written back line for line.
 
 pub mod diagnostics;
+pub mod energy;
 pub mod hydraulics;
 pub mod inp;
 pub mod model;

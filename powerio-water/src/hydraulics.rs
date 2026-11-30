@@ -13,6 +13,7 @@ use powerio_core::{Diagnostic, Error};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::codes;
+use crate::energy::EnergyOptions;
 use crate::model::{
     FlowUnits, HeadlossFormula, LinkStatus, NodeRef, PumpCharacteristic, StatusOverride, ValveKind,
     ValveSetting, WaterNetwork,
@@ -135,6 +136,9 @@ pub struct HydraulicSnapshot {
     /// carry tank levels between instants. Within one snapshot a tank is a
     /// fixed head at its initial level.
     pub tanks: Vec<HydraulicTank>,
+    /// Efficiency and energy price of every pump, in source order, from
+    /// `[ENERGY]` (EPANET's defaults when it is absent).
+    pub pump_energy: Vec<HydraulicPumpEnergy>,
     /// The assumptions made building the view.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -151,6 +155,73 @@ pub struct HydraulicTank {
     /// Cross-section area, m², for a cylindrical tank; `None` when a volume
     /// curve sets the volume-level relation instead.
     pub area: Option<f64>,
+}
+
+/// A pump's wire-to-water efficiency.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PumpEfficiency {
+    /// One efficiency at every flow, as a fraction in `(0, 1]`.
+    Constant(f64),
+    /// `(flow m³/s, efficiency fraction)` points at the pump's nominal
+    /// speed, in increasing flow. EPANET interpolates linearly and holds the
+    /// end values beyond the first and last points.
+    Curve(Vec<(f64, f64)>),
+}
+
+impl PumpEfficiency {
+    /// The efficiency at flow `q` and nominal speed, by EPANET's linear
+    /// interpolation.
+    #[must_use]
+    pub fn at(&self, q: f64) -> f64 {
+        match self {
+            Self::Constant(e) => *e,
+            Self::Curve(points) => {
+                let Some(&(q0, e0)) = points.first() else {
+                    return 0.0;
+                };
+                if q <= q0 {
+                    return e0;
+                }
+                for w in points.windows(2) {
+                    let ((qa, ea), (qb, eb)) = (w[0], w[1]);
+                    if q <= qb {
+                        return if qb > qa {
+                            ea + (eb - ea) * (q - qa) / (qb - qa)
+                        } else {
+                            eb
+                        };
+                    }
+                }
+                points.last().map_or(0.0, |p| p.1)
+            }
+        }
+    }
+
+    /// The largest efficiency the pump reaches.
+    #[must_use]
+    pub fn max(&self) -> f64 {
+        match self {
+            Self::Constant(e) => *e,
+            Self::Curve(points) => points.iter().map(|p| p.1).fold(0.0, f64::max),
+        }
+    }
+}
+
+/// A pump's energy data at the snapshot's instant.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicPumpEnergy {
+    /// Dense index of the pump's link.
+    pub link: usize,
+    pub efficiency: PumpEfficiency,
+    /// The relative speed the snapshot applied to the pump's head curve (its
+    /// `[PUMPS]` speed, pattern, and `[STATUS]` setting). An efficiency
+    /// curve holds at speed one; at speed `s` a flow `q` sits at the curve's
+    /// homologous flow `q / s`.
+    pub speed: f64,
+    /// Energy price per kWh at this instant: the pump's price, else the
+    /// global one, times its price pattern's multiplier.
+    pub price: f64,
 }
 
 /// `8 / (g π²)`: converts `K` to a q² coefficient per d⁴.
@@ -197,6 +268,56 @@ fn power_curve(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
     let c = ((h0 - h2) / (h0 - h1)).ln() / (q2 / q1).ln();
     let b = (h0 - h1) / q1.powf(c);
     (c > 0.0 && b > 0.0).then_some((h0, b, c))
+}
+
+/// A pump's efficiency from `[ENERGY]`: its curve, converted to m³/s and
+/// fractions, else the global efficiency.
+fn pump_efficiency(
+    net: &WaterNetwork,
+    energy: &EnergyOptions,
+    pump: &str,
+    qf: f64,
+) -> Result<PumpEfficiency, Error> {
+    let Some(id) = energy
+        .pump(pump)
+        .and_then(|o| o.efficiency_curve.as_deref())
+    else {
+        let e = energy.global_efficiency / 100.0;
+        if !(e > 0.0 && e <= 1.0) {
+            return Err(unsupported(format!(
+                "the global pump efficiency {} % is outside (0, 100]",
+                energy.global_efficiency
+            )));
+        }
+        return Ok(PumpEfficiency::Constant(e));
+    };
+    let curve = net.curve(id).ok_or_else(|| {
+        unsupported(format!(
+            "pump `{pump}` names undefined efficiency curve `{id}`"
+        ))
+    })?;
+    let points: Vec<(f64, f64)> = curve
+        .points
+        .iter()
+        .map(|&(q, e)| (q * qf, e / 100.0))
+        .collect();
+    let increasing = points.windows(2).all(|w| w[1].0 > w[0].0);
+    if points.is_empty()
+        || !increasing
+        || points
+            .iter()
+            .any(|&(q, e)| q < 0.0 || !(0.0..=1.0).contains(&e))
+    {
+        return Err(unsupported(format!(
+            "pump `{pump}`: efficiency curve `{id}` needs flows increasing from zero or above and efficiencies within 0 to 100 %"
+        )));
+    }
+    if points.iter().all(|p| p.1 <= 0.0) {
+        return Err(unsupported(format!(
+            "pump `{pump}`: efficiency curve `{id}` is zero everywhere"
+        )));
+    }
+    Ok(PumpEfficiency::Curve(points))
 }
 
 fn unsupported(message: String) -> Error {
@@ -355,6 +476,8 @@ impl HydraulicSnapshot {
                 law,
             });
         }
+        let energy = net.energy()?;
+        let mut pump_energy = Vec::with_capacity(net.pumps.len());
         for p in &net.pumps {
             let mut speed = p.speed.unwrap_or(1.0)
                 * pattern_factor(net, p.speed_pattern.as_deref(), time, false)?;
@@ -394,6 +517,22 @@ impl HydraulicSnapshot {
                     }
                 }
             };
+            let options = energy.pump(&p.id);
+            let efficiency = pump_efficiency(net, &energy, &p.id, qf)?;
+            let price = options.and_then(|o| o.price).unwrap_or(energy.global_price);
+            let pattern = options
+                .and_then(|o| o.price_pattern.as_deref())
+                .or(energy.global_price_pattern.as_deref());
+            pump_energy.push(HydraulicPumpEnergy {
+                link: links.len(),
+                efficiency,
+                speed: if matches!(law, LinkLaw::Closed) {
+                    0.0
+                } else {
+                    speed
+                },
+                price: price * pattern_factor(net, pattern, time, false)?,
+            });
             links.push(HydraulicLink {
                 id: p.id.clone(),
                 kind: LinkKind::Pump,
@@ -468,6 +607,7 @@ impl HydraulicSnapshot {
             nodes,
             links,
             tanks,
+            pump_energy,
             diagnostics,
         })
     }

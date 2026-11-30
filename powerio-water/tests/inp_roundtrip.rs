@@ -237,3 +237,67 @@ fn tank_geometry_in_si() {
     let d = 50.5 * ft;
     assert!((tank.area.unwrap() - std::f64::consts::FRAC_PI_4 * d * d).abs() < 1e-9);
 }
+
+/// `[ENERGY]` stays verbatim for writing and reaches the snapshot typed:
+/// efficiency curves in SI flow and fractions, prices on their pattern.
+#[test]
+fn energy_section_reaches_the_snapshot() {
+    use powerio_water::hydraulics::PumpEfficiency;
+    let text = fixture("feature_tour.inp")
+        .replace(
+            " Global Efficiency   75\n Global Price        0.0\n",
+            " Global Efficiency   75\n Global Price        0.1\n Pump PU9 Effic E1\n pump PU9 pattern day\n Demand Charge 4\n",
+        )
+        .replace(" C1   1500   250\n", " C1   1500   250\n E1   0 0\n E1   1500 80\n E1   3000 60\n");
+    let net = read_inp(&text).unwrap().network;
+    assert_eq!(
+        write_inp(&net),
+        write_inp(&read_inp(&write_inp(&net)).unwrap().network)
+    );
+    let energy = net.energy().unwrap();
+    assert_eq!(energy.global_price, 0.1);
+    assert_eq!(energy.demand_charge, 4.0);
+    let pump = energy.pump("PU9").unwrap();
+    assert_eq!(pump.efficiency_curve.as_deref(), Some("E1"));
+    assert_eq!(pump.price_pattern.as_deref(), Some("day"));
+
+    let gpm = FlowUnits::Gpm.to_m3_per_s();
+    let step = net.times.pattern_timestep;
+    let at = |time| HydraulicSnapshot::build(&net, time, ResistanceOptions::default()).unwrap();
+    let snap = at(0);
+    let [e] = snap.pump_energy.as_slice() else {
+        panic!("one pump expected")
+    };
+    assert_eq!(snap.links[e.link].id, "PU9");
+    let PumpEfficiency::Curve(points) = &e.efficiency else {
+        panic!("{:?}", e.efficiency)
+    };
+    assert_eq!(points.len(), 3);
+    assert!((points[1].0 - 1500.0 * gpm).abs() < 1e-12 && points[1].1 == 0.8);
+    assert!((e.efficiency.at(750.0 * gpm) - 0.4).abs() < 1e-12);
+    assert!((e.efficiency.at(2250.0 * gpm) - 0.7).abs() < 1e-12);
+    assert_eq!(e.efficiency.at(1e9), 0.6);
+    assert_eq!(e.efficiency.max(), 0.8);
+    assert!((e.price - 0.1).abs() < 1e-12 && e.speed == 1.0);
+    // Second pattern step: price and speed both follow `day` (1.2).
+    let e = &at(step).pump_energy[0];
+    assert!((e.price - 0.12).abs() < 1e-12 && (e.speed - 1.2).abs() < 1e-12);
+
+    // Without `[ENERGY]`, EPANET's defaults.
+    let plain = read_inp(&fixture("two_loop.inp")).unwrap().network;
+    let defaults = plain.energy().unwrap();
+    assert_eq!(defaults.global_efficiency, 75.0);
+    assert_eq!(defaults.global_price, 0.0);
+
+    let bad = fixture("feature_tour.inp").replace(" Global Price        0.0\n", " Global Cost 3\n");
+    assert!(read_inp(&bad).unwrap().network.energy().is_err());
+    let missing = text.replace(" Pump PU9 Effic E1\n", " Pump PU9 Effic E9\n");
+    assert!(
+        HydraulicSnapshot::build(
+            &read_inp(&missing).unwrap().network,
+            0,
+            ResistanceOptions::default()
+        )
+        .is_err()
+    );
+}
