@@ -49,23 +49,14 @@ impl Assignment<'_> {
 pub(crate) fn locate_assignments(content: &str) -> Vec<Assignment<'_>> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    let mut block_comments = 0usize;
+    let mut blocks = tokens::BlockComments::default();
     let mut lines = content.split_inclusive('\n');
     while let Some(piece) = lines.next() {
         let start = off;
         off += piece.len();
         let line = trim_eol(piece);
-        match line.trim() {
-            "%{" => {
-                block_comments += 1;
-                continue;
-            }
-            "%}" if block_comments > 0 => {
-                block_comments -= 1;
-                continue;
-            }
-            _ if block_comments > 0 => continue,
-            _ => {}
+        if blocks.skips(line) {
+            continue;
         }
         let mut end = start + line.len();
         let (code, _comment) = tokens::comment_split(line);
@@ -79,7 +70,7 @@ pub(crate) fn locate_assignments(content: &str) -> Vec<Assignment<'_>> {
                         off += piece.len();
                         let l = trim_eol(piece);
                         end = s + l.len();
-                        if tokens::comment_split(l).0.contains(']') {
+                        if !blocks.skips(l) && tokens::comment_split(l).0.contains(']') {
                             break;
                         }
                     }
@@ -92,7 +83,9 @@ pub(crate) fn locate_assignments(content: &str) -> Vec<Assignment<'_>> {
                     off += piece.len();
                     let l = trim_eol(piece);
                     end = s + l.len();
-                    depth += net_bracket_depth(tokens::comment_split(l).0);
+                    if !blocks.skips(l) {
+                        depth += net_bracket_depth(tokens::comment_split(l).0);
+                    }
                 }
             }
             out.push(Assignment {
@@ -111,6 +104,13 @@ pub(crate) fn locate_assignments(content: &str) -> Vec<Assignment<'_>> {
 /// and the braces/semicolons are simply skipped. A doubled quote (`''`) is the
 /// MATLAB escape for a literal quote inside the string and is unescaped.
 pub(crate) fn parse_string_cell(raw: &str) -> Vec<String> {
+    let stripped;
+    let raw = if raw.contains('%') {
+        stripped = tokens::strip_comments(raw);
+        &stripped
+    } else {
+        raw
+    };
     let bytes = raw.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -151,7 +151,7 @@ pub(crate) fn parse_string_cell(raw: &str) -> Vec<String> {
 /// If `code` begins (after leading whitespace) with `mpc.<ident> =`, return the
 /// field name and the trimmed right-hand side. The identifier must be followed
 /// by `=` so `mpc.bus_name` isn't mistaken for `mpc.bus`.
-fn parse_assignment_start(code: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_assignment_start(code: &str) -> Option<(&str, &str)> {
     let rest = code.trim_start().strip_prefix("mpc.")?;
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))

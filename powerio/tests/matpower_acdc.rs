@@ -250,6 +250,45 @@ fn nonliteral_assignments_and_unsupported_electrical_tables_are_located() {
 }
 
 #[test]
+fn extended_cases_require_literal_and_unambiguous_ac_tables() {
+    let start = CASE.find("mpc.branch = [").unwrap();
+    let end = start + CASE[start..].find("];").unwrap() + 2;
+    let literal = &CASE[start..end];
+    for replacement in [
+        String::from("mpc.branch = read_table();"),
+        literal.replace("];", "] / 100;"),
+        format!("{literal}\nmpc.branch = [];"),
+    ] {
+        let mut text = CASE.to_owned();
+        text.replace_range(start..end, &replacement);
+        let error = powerio::parse(source("bad.m", &text)).unwrap_err();
+        assert_eq!(
+            error.diagnostics()[0].code(),
+            "PARSE.MATPOWER_ACDC.MALFORMED"
+        );
+        assert!(error.to_string().contains("mpc.branch"));
+    }
+}
+
+#[test]
+fn commented_rows_and_closing_delimiters_do_not_become_equipment() {
+    let quoted = CASE.replace(
+        "mpc.dcbranch = [",
+        "mpc.dcbranch = [\n%{\n4 5 0.1 0 0 1 1 1 1;\n%{\n];\n%}\n%}\n",
+    );
+    let input = format!(
+        "{quoted}\nmpc.bus_name = {{\n%{{\n'ignored'}};\n%}}\n'PCC 50%'; 'B2'; 'B3'; 'B4'; 'B5'\n}};\n"
+    );
+    let m = parse(&input);
+    let net = network(&m);
+    assert_eq!(
+        net.ac_dc_equivalent(),
+        network(&parse(CASE)).ac_dc_equivalent()
+    );
+    assert_eq!(net.buses()[0].name.as_deref(), Some("PCC 50%"));
+}
+
+#[test]
 fn untagged_and_mixed_ir_refuse_equipment() {
     let original = stored(&parse(CASE));
     let extended = &original["value"]["data"]["value"];

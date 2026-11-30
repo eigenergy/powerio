@@ -8,7 +8,7 @@ use crate::acdc::{
 use crate::collect::Diagnostics;
 use crate::{BalancedNetwork, BusId, Result};
 use powerio_core::ComponentId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 const BUS: &str = "busdc_i grid Pdc Vdc basekVdc Vdcmax Vdcmin Cdc";
@@ -90,6 +90,54 @@ fn rhs(a: Assignment<'_>) -> &str {
         .trim()
 }
 
+// The row decoders validate the matrix contents. Check the delimiters
+// separately so a computed table cannot disappear or lose a trailing operation.
+fn complete_matrix(a: Assignment<'_>) -> bool {
+    let last = super::tokens::comment_split(a.text.lines().next_back().unwrap_or_default()).0;
+    rhs(a).starts_with('[')
+        && last
+            .split_once(']')
+            .is_some_and(|(_, tail)| matches!(tail.trim(), "" | ";"))
+}
+
+fn validate_declarations(assignments: &[Assignment<'_>], warnings: &mut Diagnostics) -> Result<()> {
+    let mut seen = HashSet::new();
+    for &a in assignments {
+        let valid = match a.field {
+            "busdc" | "dcbus" | "branchdc" | "dcbranch" | "convdc" | "dcconv" | "bus" | "gen"
+            | "branch" | "gencost" | "dcline" | "dclinecost" | "storage" | "areas" => {
+                complete_matrix(a)
+            }
+            "version" | "baseMVA" | "bus_name" | "gentype" | "genfuel" => {
+                super::conversions::literal_assignment(a.text, a.field)
+            }
+            "dcpol" => true, // The scalar decoder also restricts its value to 1 or 2.
+            _ => {
+                warnings.enter_record(a.start, a.range().1);
+                return Err(invalid(format!(
+                    "unsupported MATPOWER AC/DC extension {}",
+                    a.field
+                )));
+            }
+        };
+        if !valid {
+            warnings.enter_record(a.start, a.range().1);
+            return Err(invalid(format!(
+                "mpc.{} requires a complete literal declaration",
+                a.field
+            )));
+        }
+        if !seen.insert(a.field) {
+            warnings.enter_record(a.start, a.range().1);
+            return Err(invalid(format!(
+                "duplicate MATPOWER AC/DC declaration mpc.{}",
+                a.field
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn table<T>(
     source: &str,
     assignment: Option<Assignment<'_>>,
@@ -102,17 +150,6 @@ fn table<T>(
         return Ok(Vec::new());
     };
     warnings.enter_record(a.start, a.range().1);
-    let last = super::tokens::comment_split(a.text.lines().next_back().unwrap_or_default()).0;
-    if !rhs(a).starts_with('[')
-        || !last
-            .split_once(']')
-            .is_some_and(|(_, tail)| matches!(tail.trim(), "" | ";"))
-    {
-        return Err(invalid(format!(
-            "mpc.{} requires a complete literal matrix",
-            a.field
-        )));
-    }
     let header = source[..a.start]
         .lines()
         .rev()
@@ -157,38 +194,7 @@ pub(super) fn read(
     if !explicit && !assignments.iter().any(|a| dc_field(a.field)) {
         return Ok(());
     }
-    // A fresh export can reproduce only the electrical tables of this profile.
-    for a in assignments {
-        if !matches!(
-            a.field,
-            "busdc"
-                | "dcbus"
-                | "branchdc"
-                | "dcbranch"
-                | "convdc"
-                | "dcconv"
-                | "dcpol"
-                | "version"
-                | "baseMVA"
-                | "bus"
-                | "gen"
-                | "branch"
-                | "gencost"
-                | "dcline"
-                | "dclinecost"
-                | "storage"
-                | "areas"
-                | "bus_name"
-                | "gentype"
-                | "genfuel"
-        ) {
-            warnings.enter_record(a.start, a.range().1);
-            return Err(invalid(format!(
-                "unsupported MATPOWER AC/DC extension {}",
-                a.field
-            )));
-        }
-    }
+    validate_declarations(assignments, warnings)?;
     let bus = unique(assignments, &["busdc", "dcbus"], warnings)?;
     let branch = unique(assignments, &["branchdc", "dcbranch"], warnings)?;
     let station = unique(assignments, &["convdc", "dcconv"], warnings)?;

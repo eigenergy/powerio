@@ -16,7 +16,10 @@ The profile accepts `busdc`/`dcbus`, `convdc`/`dcconv`, and
 nonempty topology declarations; `branchdc = []` supports back-to-back stations.
 DC buses have eight columns, or nine with the documented `area` header;
 branches have nine and converters 34. Headers, when present, must describe
-the supported layout. Aliases cannot be supplied twice. All numeric fields
+the supported layout. Each AC or DC table must have one literal declaration.
+Computed tables, indexed updates and repeated aliases are rejected at their
+source locations. Nested MATLAB block comments may contain inactive rows and
+delimiters. All numeric fields
 must be finite, flags integral 0/1, and references valid even on disabled
 records. DC external IDs are positive 32-bit integers in a separate namespace
 from AC bus IDs. Source `grid` numbers are metadata, not partitions.

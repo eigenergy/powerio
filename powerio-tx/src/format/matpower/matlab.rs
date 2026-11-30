@@ -95,6 +95,7 @@ where
     let mut inside = false; // past the opening `[`
     let mut done = false; // reached the closing `]`
     let mut line_start = 0usize;
+    let mut blocks = super::tokens::BlockComments::default();
     for piece in assignment.split_inclusive('\n') {
         let this_line_start = line_start;
         line_start += piece.len();
@@ -102,6 +103,9 @@ where
             break;
         }
         let line = super::locate::trim_eol(piece);
+        if blocks.skips(line) {
+            continue;
+        }
         let mut code = super::tokens::comment_split(line).0;
         let mut code_start = this_line_start;
         if !inside {
