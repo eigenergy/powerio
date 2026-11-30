@@ -103,6 +103,22 @@ pub(crate) const SWITCH_CLASSES: &[&str] = &[
 ];
 pub(crate) const SWITCH_CLASS_KEY: &str = "ravens_switch_class";
 
+/// Schedule choices for the one native EnergyConsumer.LoadProfile pointer.
+fn profile_schedules(
+    profile: &serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = &str> + Clone {
+    [
+        "EnergyConnectionProfile.dssDaily",
+        "EnergyConnectionProfile.dssYearly",
+        "EnergyConnectionProfile.dssDuty",
+    ]
+    .into_iter()
+    .filter_map(|key| profile.get(key)?.as_str())
+}
+
+/// Bound pairwise winding tests and dense conductor matrices on input and output.
+const MAX_MATRIX_DIM: usize = 64;
+
 /// OpenDSS-derived files store the ratio in step and 100 times that ratio
 /// in the increment. Standard CIM uses the step position and a percent increment.
 fn tap_ratio(row: &serde_json::Map<String, serde_json::Value>) -> f64 {
@@ -133,7 +149,7 @@ fn channel_labels(
             let from = terminal_phase(&map[channel.from])?;
             let to = channel.to.and_then(|i| terminal_phase(&map[i]));
             match (from, to) {
-                (phase, None | Some("N")) => Some(phase),
+                (phase, None | Some("N")) | ("N", Some(phase)) => Some(phase),
                 ("A", Some("B")) | ("B", Some("A")) => Some("A"),
                 ("B", Some("C")) | ("C", Some("B")) => Some("B"),
                 ("A", Some("C")) | ("C", Some("A")) => Some("C"),

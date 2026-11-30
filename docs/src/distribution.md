@@ -193,15 +193,13 @@ is refused.
 | `EnergySource` | voltage sources; a source whose phasors are not one balanced set is written as one single phase `EnergySource` per conductor with the same phasors |
 | `RotatingMachine`, `PowerElectronicsConnection` | generators and inverter based resources |
 
-A segment with a `PerLengthPhaseImpedance` takes it. A segment without one,
-on a `WireSpacingInfo`, takes the impedance of its wires, calculated as the
-CIM reader does (see [Wire catalog lines](#wire-catalog-lines)). A segment
-whose wires cannot be calculated stays untyped at its source path with the
-reason, and the catalog records stay untyped as well. In-service equipment
-kept untyped this way (a segment, switch, tank or load the reader cannot
-type) round trips to MG-RAVENS, and conversion to any other format refuses
-it (`READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED`) rather than writing the
-feeder without it.
+PowerIO uses a segment’s stated `PerLengthPhaseImpedance` or calculates its
+impedance from the conductor properties and positions. If a conductor
+assignment is missing, MG-RAVENS output can preserve the original segment
+and the records it references. A missing referenced record prevents that
+export. Conversion to a format that requires the line impedance reports
+`READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED`. See
+[Line impedance from conductor properties and spacing](#line-impedance-from-conductor-properties-and-spacing).
 
 Voltage limits follow the upstream converter's line-to-line base, including
 single-phase equipment. PowerIO converts them to phase-to-ground bounds in the
@@ -382,12 +380,12 @@ code. A diagram without a code is a drawing. PowerIO does not reproject: the
 network's `geo` metadata names the CRS, and a geographic layer applied with
 `apply_geo_layer` replaces the coordinates with reprojected ones.
 
-### Wire catalog lines
+### Line impedance from conductor properties and spacing
 
-A segment with no `PerLengthImpedance` that names a `WireSpacingInfo` takes
-the impedance of its conductors: each `ACLineSegmentPhase` names a
-`WirePosition` by its `sequenceNumber` and a wire catalog entry by its
-`PowerSystemResource.AssetDatasheet` (`OverheadWireInfo`, `WireInfo`,
+When a segment omits `PerLengthImpedance`, PowerIO calculates it from
+conductor properties and spacing. Each `ACLineSegmentPhase` identifies
+its `WirePosition` by sequence number. Its `PowerSystemResource.AssetDatasheet`
+identifies the record containing its electrical properties (`OverheadWireInfo`, `WireInfo`,
 `ConcentricNeutralCableInfo` or `TapeShieldCableInfo`). The OpenDSS line
 constants that read `geometry` calculate it, under OpenDSS's default earth
 (Deri, 100 ohm-m) since CIM states none, reported once as a
@@ -405,8 +403,8 @@ MG-RAVENS; either way conversion to another format refuses it. The
 MG-RAVENS `IEEE13_Assets` example, as XML or JSON, is such a document: it
 names no wire for the neutral of nine of its eleven segments (`650632`,
 `632670`, `670671`, `671680`, `632633`, `632645`, `671684`, `684611` and
-`684652`); `645646` states a `PerLengthImpedance`. Its one complete wire
-catalog segment (`692675`, concentric neutral) matches OpenDSS to 2e-5,
+`684652`); `645646` states a `PerLengthImpedance`. Segment `692675` specifies all
+its concentric-neutral cables. Its calculated impedance matches OpenDSS to 2e-5,
 the difference of the exporter's 1609.3 m mile; the same conductors stated
 completely, neutral included, match OpenDSS to 1e-13 of each matrix's
 largest entry.

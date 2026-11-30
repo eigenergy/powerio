@@ -547,6 +547,10 @@ Solve
 #[test]
 fn upstream_delta_generator_preserves_its_connection_in_canonical_ravens() {
     let input = include_str!("../../tests/data/dist/ravens/GeneratorPhaseConnections.json");
+    assert_eq!(
+        powerio_core::cim::ravens::detect_profile(input),
+        powerio_core::cim::ravens::Profile::Multiconductor
+    );
     let original = parse_str(input, "ravens-json").unwrap();
     let emitted = original.emit_value(DistTargetFormat::RavensJson);
     let back = parse_str(&emitted.text, "ravens-json").unwrap();
@@ -685,4 +689,116 @@ fn two_equal_open_delta_channels_keep_the_missing_leg() {
     let g = &again.generators()[0];
     assert_eq!(g.terminal_map, ["1", "3", "2"]);
     assert_eq!(g.p_nom, [3000., 3000.]);
+}
+
+#[test]
+fn mixed_native_and_imported_profiles_keep_their_own_loads() {
+    let mut dss = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew loadshape.curve npts=2 interval=1 mult=(0.5 1) qmult=(1 0.25)\nnew load.l bus1=b.1 phases=1 kv=7 kw=2 kvar=1 daily=curve\n",
+    );
+    let mut net = parse_str(
+        &dss.emit_value(DistTargetFormat::BmopfJson).text,
+        "bmopf-json",
+    )
+    .unwrap();
+    let mut additional = dss.loads_mut().pop().unwrap();
+    additional.name = "additional".into();
+    net.loads_mut().push(additional);
+    net.untyped_objects_mut()
+        .extend(dss.untyped_objects().iter().cloned());
+    let back = parse_str(
+        &net.emit_value(DistTargetFormat::RavensJson).text,
+        "ravens-json",
+    )
+    .unwrap();
+    let shapes: std::collections::BTreeMap<_, _> = back
+        .untyped_objects()
+        .iter()
+        .filter_map(|u| Some((u.name.as_str(), u.regular_load_shape()?)))
+        .collect();
+    assert_eq!(shapes.len(), 2);
+    for load in back.loads() {
+        let shape = &shapes[load.extras["daily"].as_str().unwrap()];
+        assert_eq!(shape.p, [0.5, 1.0]);
+        assert_eq!(shape.q, [1.0, 0.25]);
+    }
+}
+
+#[test]
+fn multiple_grounded_ends_cannot_be_assigned_to_one_winding_pair() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=a\nnew transformer.t phases=3 windings=3 buses=(a b c) conns=(wye wye wye) kvs=(12 0.48 0.24) kvas=(100 80 60) xhl=6 xht=7 xlt=8\n",
+    );
+    let mut doc: Value =
+        serde_json::from_str(&net.emit_value(DistTargetFormat::RavensJson).text).unwrap();
+    visit(&mut doc, "ShortCircuitTest", &mut |test| {
+        if test["IdentifiedObject.name"]
+            .as_str()
+            .unwrap()
+            .ends_with("_1_shortcircuit")
+        {
+            test["ShortCircuitTest.GroundedEnds"] =
+                json!(["TransformerEndInfo::'end2'", "TransformerEndInfo::'end3'"]);
+        }
+    });
+    let back = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    assert_eq!(back.transformers()[0].xsc_pct[0], 0.0);
+    assert!(
+        back.warnings
+            .iter()
+            .any(|w| w.contains("ambiguous or duplicate winding pair"))
+    );
+}
+
+#[test]
+fn shunt_with_neutral_first_keeps_its_phase_to_neutral_admittance() {
+    let mut net = parse_dss_str("clear\nnew circuit.c basekv=12 bus1=b\n");
+    let mut bus = DistBus::new("port", vec!["4".into(), "2".into()]);
+    bus.grounded.push("4".into());
+    net.buses_mut().push(bus);
+    let b = vec![vec![0.5, -0.5], vec![-0.5, 0.5]];
+    net.shunts_mut().push(powerio_dist::DistShunt::new(
+        "sh",
+        "port",
+        vec!["4".into(), "2".into()],
+        vec![vec![0.; 2]; 2],
+        b.clone(),
+    ));
+    let back = parse_str(
+        &net.emit_value(DistTargetFormat::RavensJson).text,
+        "ravens-json",
+    )
+    .unwrap();
+    assert_eq!(back.shunts()[0].terminal_map, ["2", "4"]);
+    assert_eq!(back.shunts()[0].b, b);
+}
+
+#[test]
+fn loads_with_a_shared_daily_curve_keep_their_own_yearly_schedules() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew loadshape.common npts=1 mult=(1)\nnew loadshape.summer npts=1 mult=(0.7)\nnew loadshape.winter npts=1 mult=(0.9)\nnew load.a bus1=b.1 phases=1 kv=7 kw=2 daily=common yearly=summer\nnew load.b bus1=b.1 phases=1 kv=7 kw=2 daily=common yearly=winter\n",
+    );
+    let out = net.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    for load in back.loads() {
+        assert_eq!(load.extras["daily"], "common");
+        assert_eq!(
+            load.extras["yearly"],
+            if load.name == "a" { "summer" } else { "winter" }
+        );
+    }
+    let mut doc: Value = serde_json::from_str(&out.text).unwrap();
+    visit(&mut doc, "EnergyConsumer", &mut |load| {
+        load["EnergyConsumer.LoadProfile"] = "EnergyConsumerSchedule::'common'".into();
+    });
+    let back = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    assert!(
+        back.warnings
+            .iter()
+            .any(|w| w.contains("matches multiple profile rows"))
+    );
+    for load in back.loads() {
+        assert_eq!(load.extras["daily"], "common");
+        assert!(!load.extras.contains_key("yearly"));
+    }
 }

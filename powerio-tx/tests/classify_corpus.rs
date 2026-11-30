@@ -113,6 +113,12 @@ const EXPECTED: &[(&str, &str, Option<&str>)] = &[
         "distribution",
         Some("ravens-json"),
     ),
+    // This fragment states the machine connection on the equipment itself.
+    (
+        "dist/ravens/GeneratorPhaseConnections.json",
+        "distribution",
+        Some("ravens-json"),
+    ),
     ("egret/case14.json", "transmission", Some("egret-json")),
     ("egret/case30.json", "transmission", Some("egret-json")),
     ("egret/case9.json", "transmission", Some("egret-json")),

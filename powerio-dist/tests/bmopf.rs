@@ -6146,3 +6146,17 @@ fn free_form_extras_are_kept_as_stated() {
     let out: serde_json::Value = serde_json::from_str(&emit_bmopf_json(&net).text).unwrap();
     assert_eq!(out["extras"], extras);
 }
+
+#[test]
+fn generator_cost_uses_the_native_neutral_name_when_dispatch_is_unspecified() {
+    let net = parse_bmopf_str(r#"{
+        "terminal_conventions":{"phase":["p","q"],"neutral":["return"]},
+        "bus":{"b":{"terminal_names":["p","q","return"]}},
+        "generator":{"g":{"bus":"b","terminal_map":["p","q","return"],"configuration":"WYE","cost":[0.5]}}
+    }"#).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&emit_bmopf_json(&net).text).unwrap();
+    assert_eq!(
+        doc["generator"]["g"]["energy_cost_rate"],
+        serde_json::json!([0.5, 0.5])
+    );
+}

@@ -1,6 +1,6 @@
-//! Wire catalog line impedance from every reader that states conductors:
-//! an OpenDSS geometry (overhead, concentric-neutral and tape-shielded
-//! cable), and the same conductors as CIM and MG-RAVENS wire catalog lines
+//! Compare line impedances for identical conductor properties and spacing in
+//! OpenDSS, CIM and MG-RAVENS. The cases cover overhead wires, concentric-neutral
+//! cables and tape-shielded cables
 //! (`WireSpacingInfo`, `WirePosition`, `OverheadWireInfo`,
 //! `ConcentricNeutralCableInfo`, `TapeShieldCableInfo`). All three go
 //! through the one DSS line constants kernel.
@@ -187,9 +187,9 @@ fn dss_geometries_match_opendss_including_tape_shielded_cable() {
     emit_value(&net, DistTargetFormat::RavensJson);
 }
 
-// ----- the same conductors as CIM wire catalog entries ----------------------
+// ----- the same conductors as CIM WireInfo records ----------------------
 
-/// One catalog entry: CIM class, id, and its properties in SI units.
+/// A conductor’s CIM class, ID and properties in SI units.
 struct Entry {
     class: &'static str,
     id: &'static str,
@@ -492,7 +492,7 @@ fn ravens(omit_neutrals: bool) -> String {
 }
 
 #[test]
-fn cim_wire_catalog_lines_match_opendss() {
+fn cim_line_impedances_match_opendss() {
     let net = parse_str(&cim(false), "cim-dist").unwrap();
     assert!(
         !net.warnings
@@ -512,7 +512,7 @@ fn cim_wire_catalog_lines_match_opendss() {
 }
 
 #[test]
-fn ravens_wire_catalog_lines_match_opendss() {
+fn ravens_line_impedances_match_opendss() {
     let net = parse_str(&ravens(false), "ravens-json").unwrap();
     assert!(
         !net.warnings
@@ -609,6 +609,9 @@ fn an_unstated_neutral_wire_is_refused_with_its_position() {
         assert_eq!(source_line.props, actual.props);
     }
     net.untyped_objects_mut().retain(|u| u.name != "s601");
+    // A connectivity node with the same name cannot supply the missing spacing.
+    net.buses_mut()
+        .push(powerio_dist::DistBus::new("s601", vec!["1".into()]));
     let error = powerio_dist::emit(
         &powerio_core::PioModule::new(net),
         DistTargetFormat::RavensJson,

@@ -372,7 +372,7 @@ fn reduce_to_line_matrices(
 }
 
 /// Line constants for a reader whose source states its conductors and their
-/// positions instead of a DSS geometry (a CIM wire catalog line), under
+/// positions in CIM `WireInfo` and `WirePosition` records, under
 /// OpenDSS's default earth: Deri's model at 100 ohm-m. The first `keep`
 /// conductors stay in the result; the rest are Kron reduced, as a DSS
 /// geometry with `reduce=y` reduces its neutrals, and cable screens always
@@ -385,7 +385,7 @@ pub(crate) fn catalog_matrices(
     let n = wires.len();
     let cables = wires.iter().take_while(|w| w.cable.is_some()).count();
     if keep == 0 || keep > n {
-        return Err("a wire catalog line needs at least one unreduced conductor".into());
+        return Err("line impedance requires at least one unreduced conductor".into());
     }
     Geometry {
         wires,

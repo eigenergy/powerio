@@ -601,30 +601,23 @@ pub struct DistGenerator {
 }
 
 impl DistGenerator {
-    /// Number of power channels in the dispatch or operating limits. An
-    /// explicit return conductor has no independent generation cost.
-    #[must_use]
-    pub fn power_channels(&self) -> usize {
+    /// Number of power channels explicitly stated by a dispatch or rating.
+    pub(crate) fn stated_power_channels(&self) -> Option<usize> {
         [&self.p_nom, &self.q_nom]
             .into_iter()
             .chain(
-                [&self.p_min, &self.p_max, &self.q_min, &self.q_max]
-                    .into_iter()
-                    .filter_map(Option::as_ref),
+                [
+                    &self.p_min,
+                    &self.p_max,
+                    &self.q_min,
+                    &self.q_max,
+                    &self.s_max,
+                ]
+                .into_iter()
+                .filter_map(Option::as_ref),
             )
             .map(Vec::len)
             .find(|n| *n != 0)
-            .unwrap_or_else(|| {
-                if self.configuration == Configuration::SinglePhase {
-                    1
-                } else {
-                    self.terminal_map
-                        .iter()
-                        .filter(|t| !crate::cim::is_wire_neutral(t))
-                        .count()
-                        .max(1)
-                }
-            })
     }
 
     #[must_use]
