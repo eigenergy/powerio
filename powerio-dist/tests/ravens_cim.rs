@@ -25,14 +25,9 @@ fn has(out: &Conv, code: &str, prefix: &str) -> bool {
         .any(|d| d.code() == code && d.message().starts_with(prefix))
 }
 
-/// Apply the named, diagnosed RAVENS losses to the expected network: the
-/// pairs beyond the first of a three winding tank, and regulator taps.
-/// Each one must carry its own finding; nothing else is waived.
+/// Compare the circuit that has representable conductor identities.
 fn ravens_expected(net: &MulticonductorNetwork, out: &Conv) -> MulticonductorNetwork {
     let (expected, problems) = electrical_projection::ravens_projection(net, &out.diagnostics);
-    assert!(problems.is_empty(), "{}", problems.join("; "));
-    let (expected, problems) =
-        electrical_projection::ravens_transformer_projection(&expected, &out.diagnostics);
     assert!(problems.is_empty(), "{}", problems.join("; "));
     expected
 }

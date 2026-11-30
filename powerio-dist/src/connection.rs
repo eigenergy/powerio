@@ -28,6 +28,7 @@ impl ConnectionChannel {
 ///   neutral, the terminal at `neutral` or else the last;
 /// - delta with two terminals per power: each consecutive pair, the first of
 ///   the pair to the second;
+/// - two-phase open delta: adjacent pairs of the three ordered terminals;
 /// - delta with one terminal per power: a ring, terminal `k` to terminal
 ///   `k + 1`, the last back to the first.
 ///
@@ -71,6 +72,10 @@ pub fn calc_connection_channels(
             ..channel_count)
             .map(|pair| ConnectionChannel::new(2 * pair, Some(2 * pair + 1)))
             .collect(),
+        Configuration::Delta if terminal_count == 3 && channel_count == 2 => vec![
+            ConnectionChannel::new(0, Some(1)),
+            ConnectionChannel::new(1, Some(2)),
+        ],
         Configuration::Delta if channel_count > 0 && terminal_count == channel_count => (0
             ..terminal_count)
             .map(|terminal| ConnectionChannel::new(terminal, Some((terminal + 1) % terminal_count)))

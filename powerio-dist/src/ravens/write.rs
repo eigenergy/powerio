@@ -64,10 +64,28 @@ pub(crate) fn emit_ravens_json_text(
         used_types: BTreeSet::new(),
         responses: BTreeMap::new(),
         profiles: BTreeMap::new(),
+        tap_changers: Map::new(),
+        tap_names: net
+            .untyped_objects()
+            .iter()
+            .filter(|u| u.class == "RatioTapChanger")
+            .map(|u| u.name.clone())
+            .chain(
+                net.transformers()
+                    .iter()
+                    .filter_map(|xf| xf.extras.get("ravens_tap_changers")?.as_object())
+                    .flat_map(|records| {
+                        records.values().filter_map(|r| {
+                            r.get("IdentifiedObject.name")?.as_str().map(str::to_owned)
+                        })
+                    }),
+            )
+            .collect(),
         bases: bus_bases(net),
         equipment_bases: BTreeMap::new(),
     };
     let doc = w.document(net);
+    super::read::check_restored_lines(net, &doc)?;
     Ok(TextEmission::new(
         serde_json::to_string_pretty(&doc).expect("maps and finite numbers") + "\n",
         Vec::new(),
@@ -79,6 +97,16 @@ pub(crate) fn emit_ravens_json_text(
 /// an arbitrary rating here would change their physical ohms.
 fn validate_transformer_bases(net: &MulticonductorNetwork) -> Result<(), powerio_core::Error> {
     for transformer in net.transformers() {
+        if transformer.windings.len() > super::MAX_MATRIX_DIM {
+            return Err(powerio_core::Error::new(
+                &C::BUILD_DIST_ELECTRICAL_INCOMPLETE,
+                format!(
+                    "transformer {} exceeds the MG-RAVENS limit of {} windings",
+                    transformer.name,
+                    super::MAX_MATRIX_DIM
+                ),
+            ));
+        }
         let needs_base = transformer.windings.iter().any(|w| w.r_pct != 0.0)
             || transformer.xsc_pct.iter().any(|x| *x != 0.0)
             || ["%noloadloss", "%imag"]
@@ -132,20 +160,23 @@ fn written_r_ohm(r_pct: f64, z_base: f64) -> f64 {
     })
 }
 
-/// The (1, 2) pair's series resistance in percent on winding 1's rating,
-/// the resistance the MG-RAVENS leakage impedance magnitude includes.
-pub(crate) fn pair_resistance_pct(windings: &[crate::model::DistWinding]) -> f64 {
-    let Some(w1) = windings.first() else {
-        return 0.0;
-    };
-    let on_w1 = |w: &crate::model::DistWinding| {
-        if w.s_rating > 0.0 {
-            w.r_pct * w1.s_rating / w.s_rating
-        } else {
-            w.r_pct
-        }
-    };
-    windings.iter().take(2).map(on_w1).sum()
+/// Winding copper resistance as a percent of the short-circuit test base.
+pub(super) fn pair_resistance_pct(
+    windings: &[crate::DistWinding],
+    (i, j): (usize, usize),
+    base: f64,
+) -> f64 {
+    [i, j]
+        .into_iter()
+        .map(|k| {
+            let w = &windings[k];
+            if w.s_rating.total_cmp(&base).is_eq() || w.s_rating <= 0.0 {
+                w.r_pct
+            } else {
+                w.r_pct * base / w.s_rating
+            }
+        })
+        .sum()
 }
 
 /// The reactance a leakage impedance magnitude `z_pct` (percent) leaves
@@ -214,6 +245,38 @@ fn identified(kind: &str, name: &str, imported: Option<&str>) -> Map<String, Val
 
 fn extras_mrid(extras: &Extras) -> Option<&str> {
     extras.get(MRID_KEY).and_then(Value::as_str)
+}
+
+/// Older CMF exports put instrument ratios directly on the changer as
+/// strings. The native TapChangerRatio object carries the same measurements.
+fn normalize_tap_ratios(rtc: &mut Map<String, Value>, name: &str) {
+    let key = "TapChanger.TapChangerRatio";
+    let mut ratios = match rtc.get(key) {
+        None => identified("TapChangerRatio", &format!("{name}_Ratios"), None),
+        Some(Value::Object(row)) => row.clone(),
+        _ => return,
+    };
+    let mut changed = false;
+    for field in ["ctRating", "ctRatio", "ptRatio"] {
+        let old = format!("TapChanger.{field}");
+        let new = format!("TapChangerRatio.{field}");
+        let Some(value) = rtc
+            .get(&old)
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()))
+            .filter(|v| v.is_finite())
+        else {
+            continue;
+        };
+        if ratios.get(&new).is_some_and(|v| v.as_f64() != Some(value)) {
+            continue;
+        }
+        ratios.insert(new, value.into());
+        rtc.remove(&old);
+        changed = true;
+    }
+    if changed {
+        rtc.insert(key.into(), ratios.into());
+    }
 }
 
 /// The imported mRID of an element other than a transformer: its own
@@ -320,6 +383,8 @@ struct Writer {
     responses: BTreeMap<String, Value>,
     /// `EnergyConnectionProfile` rows keyed by name.
     profiles: BTreeMap<String, Value>,
+    tap_changers: Map<String, Value>,
+    tap_names: BTreeSet<String>,
     /// Propagated nominal line-to-line volts per bus id (lowercased).
     bases: BTreeMap<String, f64>,
     /// Equipment reference voltages may differ from the voltage of their bus.
@@ -634,6 +699,11 @@ impl Writer {
             root.insert("EnergyConnectionProfile".into(), Value::Object(table));
         }
 
+        if !self.tap_changers.is_empty() {
+            root.entry("PowerSystemResource")
+                .or_insert_with(|| serde_json::json!({}))["TapChanger"] =
+                serde_json::json!({"RatioTapChanger": std::mem::take(&mut self.tap_changers)});
+        }
         self.restore_untyped(net, &mut root);
         Value::Object(root)
     }
@@ -1009,6 +1079,7 @@ impl Writer {
     #[allow(clippy::too_many_lines)] // one load emits in one pass: powers, phases, response, profile
     fn write_loads(&mut self, net: &MulticonductorNetwork) -> Map<String, Value> {
         let mut table = Map::new();
+        let mut load_profiles = Vec::new();
         for load in net.loads() {
             let what = format!("load {}", load.name);
             if !self.representable_map(&what, &load.terminal_map) {
@@ -1082,7 +1153,6 @@ impl Writer {
                     pointer("LoadResponseCharacteristic", &response),
                 );
             }
-            self.attach_profile(load, &mut obj, net);
 
             let mut hot: Vec<&'static str> = load
                 .terminal_map
@@ -1190,13 +1260,27 @@ impl Writer {
                     ),
                 );
             }
+            let mut extras = load.extras.clone();
+            if let Some(token) = extras.get("conn").and_then(Value::as_str)
+                && (delta && matches!(token.to_ascii_lowercase().as_str(), "d" | "delta")
+                    || !delta
+                        && matches!(
+                            token.to_ascii_lowercase().as_str(),
+                            "wye" | "y" | "ln" | "star"
+                        ))
+            {
+                extras.remove("conn");
+            }
             self.warn_extras(
                 &what,
-                &load.extras,
+                &extras,
                 &[
                     "kv",
                     "phases",
                     "daily",
+                    "duty",
+                    "growth",
+                    "cvrcurve",
                     "yearly",
                     "spectrum",
                     "pf",
@@ -1207,8 +1291,12 @@ impl Writer {
                     CIM_MRID_KEY,
                 ],
             );
+            if let Some(profile) = self.register_profile(load) {
+                load_profiles.push((&load.name, profile));
+            }
             table.insert(load.name.clone(), Value::Object(obj));
         }
+        self.link_load_profiles(net, &mut table, load_profiles);
         table
     }
 
@@ -1329,16 +1417,8 @@ impl Writer {
         }
     }
 
-    /// `daily`/`yearly`/`spectrum` extras → an `EnergyConnectionProfile` row
-    /// (the upstream name convention joins the dss profile slots) plus the
-    /// `LoadProfile` pointer when the schedule object itself survived a
-    /// RAVENS parse untyped.
-    fn attach_profile(
-        &mut self,
-        load: &crate::model::DistLoad,
-        obj: &mut Map<String, Value>,
-        net: &MulticonductorNetwork,
-    ) {
+    /// Register one shared row for loads with the same OpenDSS profile settings.
+    fn register_profile(&mut self, load: &crate::model::DistLoad) -> Option<String> {
         let text = |key: &str| {
             load.extras.get(key).and_then(|v| {
                 v.as_str()
@@ -1346,21 +1426,31 @@ impl Writer {
                     .or_else(|| v.as_f64().map(|f| format!("{f}")))
             })
         };
-        let (daily, yearly, spectrum) = (text("daily"), text("yearly"), text("spectrum"));
-        if daily.is_none() && yearly.is_none() && spectrum.is_none() {
-            return;
+        let daily = text("daily");
+        let duty = text("duty");
+        let growth = text("growth");
+        let yearly = text("yearly");
+        let cvr = text("cvrcurve");
+        let spectrum = text("spectrum");
+        let values = [&daily, &duty, &growth, &yearly, &cvr, &spectrum];
+        if values.iter().all(|v| v.is_none()) {
+            return None;
         }
-        let blank = String::new();
         let name = format!(
-            "Load:{}:::{}::{}",
-            daily.as_ref().unwrap_or(&blank),
-            yearly.as_ref().unwrap_or(&blank),
-            spectrum.as_ref().unwrap_or(&blank),
+            "Load:{}",
+            values
+                .iter()
+                .map(|v| v.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(":")
         );
         self.profiles.entry(name.clone()).or_insert_with(|| {
             let mut profile = identified("EnergyConnectionProfile", &name, None);
             for (key, value) in [
                 ("EnergyConnectionProfile.dssDaily", &daily),
+                ("EnergyConnectionProfile.dssDuty", &duty),
+                ("EnergyConnectionProfile.dssLoadGrowth", &growth),
+                ("EnergyConnectionProfile.dssLoadCvrCurve", &cvr),
                 ("EnergyConnectionProfile.dssYearly", &yearly),
                 ("EnergyConnectionProfile.dssSpectrum", &spectrum),
             ] {
@@ -1370,25 +1460,43 @@ impl Writer {
             }
             Value::Object(profile)
         });
-        if let Some(schedule) = daily.or(yearly) {
-            let preserved = net
-                .untyped_objects()
-                .iter()
-                .any(|u| u.class == "EnergyConsumerSchedule" && u.name == schedule);
-            if preserved {
-                obj.insert(
-                    "EnergyConsumer.LoadProfile".into(),
-                    pointer("EnergyConsumerSchedule", &schedule),
-                );
-            } else {
-                self.warn(
-                    &C::EMIT_RAVENS_DIST_FIELD_DROPPED,
-                    format!(
-                        "load {}: shape `{schedule}` names a schedule this model does not carry; \
-                     the profile row is emitted without a LoadProfile pointer",
-                        load.name
-                    ),
-                );
+        Some(name)
+    }
+
+    fn link_load_profiles(
+        &mut self,
+        net: &MulticonductorNetwork,
+        loads: &mut Map<String, Value>,
+        load_profiles: Vec<(&String, String)>,
+    ) {
+        let schedules: BTreeSet<_> = net
+            .untyped_objects()
+            .iter()
+            .filter(|u| u.class == "EnergyConsumerSchedule")
+            .map(|u| u.name.as_str())
+            .collect();
+        let mut counts = BTreeMap::new();
+        for profile in self.profiles.values().filter_map(Value::as_object) {
+            for schedule in super::profile_schedules(profile).collect::<BTreeSet<_>>() {
+                *counts.entry(schedule).or_insert(0usize) += 1;
+            }
+        }
+        for (load, name) in load_profiles {
+            let profile = self.profiles[&name]
+                .as_object()
+                .expect("registered profile");
+            let mut available = super::profile_schedules(profile).filter(|s| schedules.contains(s));
+            let unique = available.clone().find(|s| counts[s] == 1);
+            if let Some(schedule) = unique.or_else(|| available.next()) {
+                loads[load]["EnergyConsumer.LoadProfile"] =
+                    pointer("EnergyConsumerSchedule", schedule);
+                if unique.is_none() {
+                    self.warnings.push(&C::EMIT_RAVENS_DIST_FIELD_DROPPED,
+                        format!("load {load}: schedule `{schedule}` belongs to multiple profile rows; only their shared settings can be recovered"));
+                }
+            } else if let Some(schedule) = super::profile_schedules(profile).next() {
+                self.warnings.push(&C::EMIT_RAVENS_DIST_FIELD_DROPPED,
+                    format!("load {load}: shape `{schedule}` names a schedule this model does not carry; the profile row is emitted without a LoadProfile pointer"));
             }
         }
     }
@@ -1396,7 +1504,49 @@ impl Writer {
     #[allow(clippy::too_many_lines)] // one bank writes in one pass: admittance, connection kind, terminal
     fn write_shunts(&mut self, net: &MulticonductorNetwork) -> Map<String, Value> {
         let mut table = Map::new();
-        for shunt in net.shunts() {
+        let mut banks = Vec::new();
+        let mut occupied: BTreeSet<_> = net
+            .shunts()
+            .iter()
+            .map(|s| s.name.to_ascii_lowercase())
+            .collect();
+        for cap in net.capacitors() {
+            let b = match crate::calc_capacitor_susceptance(net, cap) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    self.warn(
+                        &C::EMIT_RAVENS_DIST_RECORD_DROPPED,
+                        format!("capacitor {}: unsupported connection", cap.name),
+                    );
+                    continue;
+                }
+                Err(reason) => {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, reason);
+                    continue;
+                }
+            };
+            let mut name = cap.name.clone();
+            while !occupied.insert(name.to_ascii_lowercase()) {
+                name.push_str("_bank");
+            }
+            let n = b.len();
+            let mut bank = crate::DistShunt::new(
+                name,
+                cap.bus.clone(),
+                cap.terminal_map.clone(),
+                vec![vec![0.0; n]; n],
+                b,
+            );
+            bank.extras = cap.extras.clone();
+            bank.extras.insert("kv".into(), (cap.v_nom / 1e3).into());
+            bank.extras
+                .insert("kvar".into(), (cap.q_rated / 1e3).into());
+            if cap.configuration == Configuration::Delta {
+                bank.extras.insert("conn".into(), "delta".into());
+            }
+            banks.push(bank);
+        }
+        for shunt in net.shunts().iter().chain(&banks) {
             let what = format!("shunt {}", shunt.name);
             if !self.representable_map(&what, &shunt.terminal_map) {
                 continue;
@@ -1410,41 +1560,120 @@ impl Writer {
             let diag = |m: &ConductorMatrix, k: usize| {
                 m.get(k).and_then(|r| r.get(k)).copied().unwrap_or(0.0)
             };
-            let b = diag(&shunt.b, 0);
-            let g = diag(&shunt.g, 0);
-            let uneven = (1..n).any(|k| {
-                (diag(&shunt.b, k) - b).abs() > f64::EPSILON * b.abs().max(1.0)
-                    || (diag(&shunt.g, k) - g).abs() > f64::EPSILON * g.abs().max(1.0)
+            let sequence = shunt
+                .sequence_admittances()
+                .filter(|_| n == 3 && shunt.terminal_map.iter().all(|t| is_hot(t)));
+            let [(g, b), (g0, b0)] = sequence.unwrap_or_else(|| {
+                let first = (diag(&shunt.g, 0), diag(&shunt.b, 0));
+                [first, first]
             });
-            if uneven {
-                self.warn(
-                    &C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,
-                    format!(
-                        "{what}: per-phase susceptances differ; MG-RAVENS carries one per-section \
-                     value, so the first phase represents the bank"
-                    ),
-                );
-            }
-            let off_diagonal = shunt
-                .b
-                .iter()
-                .enumerate()
-                .any(|(i, row)| row.iter().enumerate().any(|(j, v)| i != j && v.abs() > 0.0));
-            if off_diagonal {
-                self.warn(
-                    &C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,
-                    format!(
-                        "{what}: off-diagonal susceptance (a delta bank's geometry) has no \
-                     MG-RAVENS slot; only the diagonal is carried"
-                    ),
-                );
-            }
-
-            let delta = shunt
+            let mut delta = shunt
                 .extras
                 .get("conn")
                 .and_then(Value::as_str)
                 .is_some_and(|c| c.eq_ignore_ascii_case("delta"));
+            let mut phase_values = Vec::new();
+            if sequence.is_none() {
+                let values = |i: usize, j: usize| {
+                    shunt
+                        .g
+                        .get(i)?
+                        .get(j)
+                        .copied()
+                        .zip(shunt.b.get(i)?.get(j).copied())
+                };
+                let diagonal =
+                    (0..n).all(|i| (0..n).all(|j| i == j || values(i, j) == Some((0.0, 0.0))));
+                let neutral = shunt.terminal_map.iter().position(|t| !is_hot(t));
+                let phases = n.saturating_sub(usize::from(neutral.is_some()));
+                let connection = if n == 2 {
+                    Configuration::SinglePhase
+                } else if neutral.is_some() {
+                    Configuration::Wye
+                } else {
+                    Configuration::Delta
+                };
+                let channels = if n == 2 { 1 } else { phases };
+                let bank = crate::calc_connection_channels(connection, n, channels, neutral)
+                    .ok()
+                    .and_then(|coils| {
+                        let conductances = coils
+                            .iter()
+                            .map(|c| Some(-values(c.from, c.to?)?.0))
+                            .collect::<Option<Vec<_>>>()?;
+                        let susceptances = coils
+                            .iter()
+                            .map(|c| Some(-values(c.from, c.to?)?.1))
+                            .collect::<Option<Vec<_>>>()?;
+                        let matches = |a: &ConductorMatrix, b: &ConductorMatrix| {
+                            a.len() == b.len()
+                                && a.iter().zip(b).all(|(a, b)| {
+                                    a.len() == b.len()
+                                        && a.iter().zip(b).all(|(a, b)| {
+                                            (a - b).abs() <= 1e-13 * a.abs().max(b.abs())
+                                        })
+                                })
+                        };
+                        if !matches(
+                            &crate::calc_coil_susceptance_matrix(n, &coils, &conductances),
+                            &shunt.g,
+                        ) || !matches(
+                            &crate::calc_coil_susceptance_matrix(n, &coils, &susceptances),
+                            &shunt.b,
+                        ) {
+                            return None;
+                        }
+                        let labels =
+                            super::channel_labels(connection, &shunt.terminal_map, channels)?;
+                        Some(
+                            labels
+                                .into_iter()
+                                .zip(conductances)
+                                .zip(susceptances)
+                                .map(|((label, g), b)| (label, g, b))
+                                .collect(),
+                        )
+                    });
+                if let Some(rows) = bank.filter(|_| !diagonal) {
+                    delta = neutral.is_none();
+                    phase_values = rows;
+                } else if diagonal && (1..n).any(|k| values(k, k) != Some((g, b))) && !delta {
+                    for (k, terminal) in shunt.terminal_map.iter().enumerate() {
+                        if let Some(label) = terminal_phase(terminal) {
+                            phase_values.push((label, diag(&shunt.g, k), diag(&shunt.b, k)));
+                        }
+                    }
+                } else if !diagonal || (1..n).any(|k| values(k, k) != Some((g, b))) {
+                    self.warn(&C::EMIT_RAVENS_DIST_VALUE_COLLAPSED, format!("{what}: the admittance matrix cannot be represented by sequence or per-phase shunt values; the first diagonal is retained"));
+                }
+            }
+            if !phase_values.is_empty() {
+                let mut rows = Vec::new();
+                for (label, g, b) in phase_values {
+                    let mut row = identified(
+                        "LinearShuntCompensatorPhase",
+                        &format!("{}_{label}", shunt.name),
+                        None,
+                    );
+                    row.insert(
+                        "ShuntCompensatorPhase.phase".into(),
+                        format!("SinglePhaseKind.{label}").into(),
+                    );
+                    row.insert(
+                        "LinearShuntCompensatorPhase.bPerSection".into(),
+                        self.num(b, &what),
+                    );
+                    row.insert(
+                        "LinearShuntCompensatorPhase.gPerSection".into(),
+                        self.num(g, &what),
+                    );
+                    rows.push(Value::Object(row));
+                }
+                obj.insert(
+                    "ShuntCompensator.ShuntCompensatorPhase".into(),
+                    Value::Array(rows),
+                );
+            }
             // nomU = cap.kV * 1000 (opendss2xml), i.e. the dss `kv` directly:
             // line-to-line for a multi-phase bank, line-to-neutral for a
             // single-phase one. No √3 — the reader inverts with nomU/1000.
@@ -1467,8 +1696,8 @@ impl Writer {
             }
             let bv = self.num(b, &what);
             let gv = self.num(g, &what);
-            obj.insert("LinearShuntCompensator.bPerSection".into(), bv.clone());
-            obj.insert("LinearShuntCompensator.gPerSection".into(), gv.clone());
+            obj.insert("LinearShuntCompensator.bPerSection".into(), bv);
+            obj.insert("LinearShuntCompensator.gPerSection".into(), gv);
             // `Yn` is a wye bank whose neutral is grounded at the bus, `Y` one
             // on an ungrounded neutral conductor; the reader grounds the node
             // for `Yn` only.
@@ -1485,8 +1714,14 @@ impl Writer {
                     }
                 )),
             );
-            obj.insert("LinearShuntCompensator.b0PerSection".into(), bv);
-            obj.insert("LinearShuntCompensator.g0PerSection".into(), gv);
+            obj.insert(
+                "LinearShuntCompensator.b0PerSection".into(),
+                self.num(b0, &what),
+            );
+            obj.insert(
+                "LinearShuntCompensator.g0PerSection".into(),
+                self.num(g0, &what),
+            );
             obj.insert("ShuntCompensator.normalSections".into(), Value::from(1));
             obj.insert("ShuntCompensator.maximumSections".into(), Value::from(1));
             obj.insert("Equipment.inService".into(), Value::Bool(true));
@@ -1520,8 +1755,6 @@ impl Writer {
         let mut table = Map::new();
         for machine in net.generators() {
             let what = format!("generator {}", machine.name);
-            self.warn_nonuniform(&what, "active power", &machine.p_nom);
-            self.warn_nonuniform(&what, "reactive power", &machine.q_nom);
             for (field, values) in [
                 ("p_min", &machine.p_min),
                 ("p_max", &machine.p_max),
@@ -1535,19 +1768,37 @@ impl Writer {
             if !self.representable_map(&what, &machine.terminal_map) {
                 continue;
             }
-            if machine.configuration == Configuration::Delta
+            let delta = machine.configuration == Configuration::Delta
                 || (machine.configuration == Configuration::SinglePhase
-                    && machine.terminal_map.last().is_none_or(|t| is_hot(t)))
-            {
-                self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, format!(
-                    "{what}: delta generator connection has no distribution-profile field; record dropped"
-                ));
-                continue;
+                    && machine.terminal_map.len() == 2
+                    && machine.terminal_map.iter().all(|t| is_hot(t)));
+            if delta {
+                let phase_count = machine.terminal_map.len();
+                if !machine.terminal_map.iter().all(|terminal| is_hot(terminal))
+                    || !matches!(phase_count, 2 | 3)
+                    || (phase_count == 2 && machine.p_nom.len().max(machine.q_nom.len()) > 1)
+                {
+                    self.warn(
+                        &C::EMIT_RAVENS_DIST_RECORD_DROPPED,
+                        format!("{what}: delta generator terminals do not identify a single pair or a three-phase bank; record dropped"),
+                    );
+                    continue;
+                }
             }
             let mut obj = identified(
                 "SynchronousMachine",
                 &machine.name,
                 imported_mrid(&machine.extras),
+            );
+            obj.insert(
+                "EnergyConnection.PhaseConnectionDetail".into(),
+                serde_json::json!({
+                    "PhaseConnectionDetail.phaseConnection": if delta {
+                        "PhaseShuntConnectionKind.D"
+                    } else {
+                        "PhaseShuntConnectionKind.Y"
+                    }
+                }),
             );
             // CIM load convention (the upstream opendss2xml converter emits
             // `-gen.kW`): a machine's active/reactive power is injection
@@ -1555,12 +1806,60 @@ impl Writer {
             // The maxQ/minQ and GeneratingUnit bounds below are NOT negated —
             // they are symmetric limits / positive operating ranges, matching
             // upstream.
-            let p: f64 = machine.p_nom.iter().sum();
-            let q: f64 = machine.q_nom.iter().sum();
-            let p = self.num(-p, &what);
-            let q = self.num(-q, &what);
-            obj.insert("RotatingMachine.p".into(), p);
-            obj.insert("RotatingMachine.q".into(), q);
+            let channels = machine.stated_power_channels();
+            let open_delta = delta && machine.terminal_map.len() == 3 && channels == Some(2);
+            let dispatch = [("p", &machine.p_nom), ("q", &machine.q_nom)];
+            let uneven = dispatch
+                .iter()
+                .any(|(_, v)| v.windows(2).any(|p| p[0].total_cmp(&p[1]).is_ne()));
+            let mut by_phase = Vec::new();
+            if open_delta || uneven {
+                let Some(labels) = super::channel_labels(
+                    machine.configuration,
+                    &machine.terminal_map,
+                    channels.expect("per-phase dispatch states a channel count"),
+                ) else {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED,format!("{what}: phase dispatch has no unambiguous branch mapping; record dropped"));
+                    continue;
+                };
+                for label in labels {
+                    let mut row = identified(
+                        "SynchronousMachinePhase",
+                        &format!("{}_{label}", machine.name),
+                        None,
+                    );
+                    row.insert(
+                        "SynchronousMachinePhase.phase".into(),
+                        format!("SinglePhaseKind.{label}").into(),
+                    );
+                    by_phase.push(row);
+                }
+            }
+            for (field, values) in dispatch {
+                if values.is_empty() {
+                    continue;
+                }
+                obj.insert(
+                    format!("RotatingMachine.{field}"),
+                    self.num(-values.iter().sum::<f64>(), &what),
+                );
+                if !by_phase.is_empty() && by_phase.len() != values.len() {
+                    self.warn(&C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,format!("{what}: {field} has a different channel count; only the total is stated"));
+                    continue;
+                }
+                for (row, value) in by_phase.iter_mut().zip(values) {
+                    row.insert(
+                        format!("SynchronousMachinePhase.{field}"),
+                        self.num(-value, &what),
+                    );
+                }
+            }
+            if !by_phase.is_empty() {
+                obj.insert(
+                    "SynchronousMachine.SynchronousMachinePhase".into(),
+                    Value::Array(by_phase.into_iter().map(Value::Object).collect()),
+                );
+            }
             if let Some(kva) = xf64(&machine.extras, "kva") {
                 let s = stable_fixed(kva * 1e3, |v| (v / 1e3) * 1e3);
                 let s = self.num(s, &what);
@@ -1650,17 +1949,18 @@ impl Writer {
             if !self.representable_map(&what, &ibr.terminal_map) {
                 continue;
             }
-            if ibr.terminal_map.last().is_none_or(|t| is_hot(t)) {
-                self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, format!(
-                    "{what}: inverter connection without a neutral return has no distribution-profile field; record dropped"
-                ));
-                continue;
-            }
             let mut obj = identified(
                 "PowerElectronicsConnection",
                 &ibr.name,
                 imported_mrid(&ibr.extras),
             );
+            let delta = ibr.topology == crate::IbrTopology::ThreeLeg
+                || (ibr.topology == crate::IbrTopology::SinglePhase
+                    && ibr.terminal_map.len() == 2
+                    && ibr.terminal_map.iter().all(|t| is_hot(t)));
+            obj.insert("EnergyConnection.PhaseConnectionDetail".into(), serde_json::json!({
+                "PhaseConnectionDetail.phaseConnection": if delta { "PhaseShuntConnectionKind.D" } else { "PhaseShuntConnectionKind.Y" }
+            }));
             let rated_s: f64 = ibr.s_max.iter().sum();
             // Injection-negative CIM load convention, consistent with the
             // SynchronousMachine path and the upstream opendss2xml PV export
@@ -2093,6 +2393,45 @@ impl Writer {
                     "ConductingEquipment.Terminals".into(),
                     Value::Array(vec![terminal]),
                 );
+                let retained = xf
+                    .extras
+                    .get("ravens_tap_changers")
+                    .and_then(|v| v.get(num.to_string()))
+                    .and_then(Value::as_object);
+                if w.tap.total_cmp(&1.0).is_ne() || retained.is_some() {
+                    let name = retained
+                        .and_then(|record| record.get("IdentifiedObject.name"))
+                        .and_then(Value::as_str)
+                        .map_or_else(
+                            || {
+                                let mut name = format!("{}_tap_{num}", xf.name);
+                                while !self.tap_names.insert(name.clone()) {
+                                    name.push('_');
+                                }
+                                name
+                            },
+                            str::to_owned,
+                        );
+                    let mut rtc = retained
+                        .cloned()
+                        .unwrap_or_else(|| identified("RatioTapChanger", &name, None));
+                    if retained.is_none_or(|row| super::tap_ratio(row).total_cmp(&w.tap).is_ne()) {
+                        rtc.insert("TapChanger.step".into(), self.num(w.tap, &what));
+                        rtc.insert(
+                            "RatioTapChanger.stepVoltageIncrement".into(),
+                            self.num(100.0 * w.tap, &what),
+                        );
+                    }
+                    if retained.is_none() {
+                        rtc.insert("TapChanger.controlEnabled".into(), false.into());
+                    }
+                    normalize_tap_ratios(&mut rtc, &name);
+                    self.tap_changers.insert(name.clone(), rtc.into());
+                    end.insert(
+                        "TransformerEnd.RatioTapChanger".into(),
+                        pointer("RatioTapChanger", &name),
+                    );
+                }
                 ends.push(Value::Object(end));
 
                 // The catalog record: rated values verbatim, resistance in
@@ -2123,15 +2462,25 @@ impl Writer {
                     let r = self.num(written_r_ohm(w.r_pct, z_base), &what);
                     info.insert("TransformerEndInfo.r".into(), r);
                 }
-                if (w.tap - 1.0).abs() > 0.0 {
-                    self.warn(
-                        &C::EMIT_RAVENS_DIST_FIELD_DROPPED,
-                        format!(
-                            "{what}: winding {num} tap {} is dropped (tap changers are read from \
-                         RAVENS documents but not synthesized into them)",
-                            w.tap
-                        ),
-                    );
+                for (key, prop) in [
+                    ("normhkva", "TransformerEndInfo.shortTermS"),
+                    ("emerghkva", "TransformerEndInfo.emergencyS"),
+                ] {
+                    let rating = if let Some(per_end) = xf
+                        .extras
+                        .get("ravens_winding_ratings")
+                        .and_then(|r| r.get(key))
+                        .and_then(Value::as_array)
+                    {
+                        per_end.get(k).and_then(Value::as_f64)
+                    } else {
+                        xf64(&xf.extras, key)
+                            .filter(|_| xf.windings[0].s_rating > 0.0)
+                            .map(|kva| kva * 1e3 * (w.s_rating / xf.windings[0].s_rating))
+                    };
+                    if let Some(value) = rating {
+                        info.insert(prop.into(), self.num(value, &what));
+                    }
                 }
                 end_infos.push(info);
             }
@@ -2144,43 +2493,37 @@ impl Writer {
                 Value::Array(vec![Value::Object(tank)]),
             );
 
-            // Tests ride on winding 1: the pair (1,2) short-circuit
-            // reactance, and the no-load record when the extras carry one.
-            // The leakage impedance follows the MG-RAVENS tools, not plain
-            // CIM ohms: `opendss2xml` writes the pair's percent impedance
-            // magnitude, sqrt((%r1 + %r2)^2 + %x^2), times the end's base
-            // ohms, and PowerModelsDistribution's RAVENS reader inverts
-            // exactly that. Ohms here would read back as an impedance below
-            // the winding resistance.
             let w1 = &xf.windings[0];
-            if let Some(z_base) = crate::electrical::calc_impedance_base(w1.v_ref, w1.s_rating) {
-                let xhl = xf.xsc_pct.first().copied().unwrap_or(0.0);
-                // The pair resistance as the reader recovers it from the
-                // written `TransformerEndInfo.r`, so the cycle below is the
-                // read exactly and write, read, write stays byte stable.
-                let read_back: Vec<_> = xf
-                    .windings
-                    .iter()
-                    .map(|w| {
-                        let mut w = w.clone();
-                        if let Some(z_base) =
-                            crate::electrical::calc_impedance_base(w.v_ref, w.s_rating)
-                        {
-                            w.r_pct = written_r_ohm(w.r_pct, z_base) / z_base * 100.0;
-                        }
-                        w
-                    })
-                    .collect();
-                let r_pair = pair_resistance_pct(&read_back);
-                // The square root in the read can leave a one ULP two cycle
-                // that plain iteration does not settle; search the
-                // neighbourhood for a true fixed point.
-                let z = stable_fixed_near(xhl.hypot(r_pair) * z_base, |v| {
+            let read_back: Vec<_> = xf
+                .windings
+                .iter()
+                .map(|w| {
+                    let mut w = w.clone();
+                    if let Some(z_base) =
+                        crate::electrical::calc_impedance_base(w.v_ref, w.s_rating)
+                    {
+                        w.r_pct = written_r_ohm(w.r_pct, z_base) / z_base * 100.0;
+                    }
+                    w
+                })
+                .collect();
+            for (index, (i, j)) in crate::model::pair_keys(xf.windings.len())
+                .into_iter()
+                .enumerate()
+            {
+                let Some(z_base) =
+                    crate::electrical::calc_impedance_base(xf.windings[i].v_ref, w1.s_rating)
+                else {
+                    continue;
+                };
+                let x = xf.xsc_pct.get(index).copied().unwrap_or(0.0);
+                let r_pair = pair_resistance_pct(&read_back, (i, j), w1.s_rating);
+                let z = stable_fixed_near(x.hypot(r_pair) * z_base, |v| {
                     leakage_reactance_pct(v / z_base, r_pair).hypot(r_pair) * z_base
                 });
                 let mut test = identified(
                     "ShortCircuitTest",
-                    &format!("{info_name}_1_shortcircuit"),
+                    &format!("{info_name}_{}_shortcircuit", index + 1),
                     None,
                 );
                 test.insert("ShortCircuitTest.energisedEndStep".into(), Value::from(1));
@@ -2190,20 +2533,11 @@ impl Writer {
                 test.insert("ShortCircuitTest.leakageImpedanceZero".into(), z);
                 let base_power = self.num(w1.s_rating, &what);
                 test.insert("TransformerTest.basePower".into(), base_power);
-                if let Some(info) = end_infos.first_mut() {
-                    info.insert(
-                        "TransformerEndInfo.EnergisedEndShortCircuitTests".into(),
-                        Value::Array(vec![Value::Object(test)]),
-                    );
-                }
-                if xf.xsc_pct.len() > 1 {
-                    self.warn(
-                        &C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,
-                        format!(
-                            "{what}: only the first winding pair's short-circuit reactance is \
-                         carried; the document format does not encode the remaining pairs"
-                        ),
-                    );
+                let tests = end_infos[i]
+                    .entry("TransformerEndInfo.EnergisedEndShortCircuitTests")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(rows) = tests.as_array_mut() {
+                    rows.push(Value::Object(test));
                 }
             }
             // A zero no-load figure states the default, and the reader keeps
@@ -2253,7 +2587,11 @@ impl Writer {
             assets.insert(info_name, Value::Object(wrapper));
 
             // `leadlag` rides in the clocks.
-            self.warn_extras(&what, &xf.extras, &["%noloadloss", "%imag", "leadlag"]);
+            self.warn_extras(
+                &what,
+                &xf.extras,
+                &["%noloadloss", "%imag", "leadlag", "normhkva", "emerghkva"],
+            );
             table.insert(xf.name.clone(), Value::Object(obj));
         }
         (table, assets)
@@ -2509,7 +2847,25 @@ fn insert_at(
             None => return Err("a document path segment is not an object"),
         }
     }
-    if cursor.contains_key(&name) {
+    if let Some(generated) = cursor.get_mut(&name) {
+        if *generated == value {
+            return Ok(());
+        }
+        // Preserved line records refer to these voltages and limit types. Where
+        // their electrical fields agree, keep the source identifier and its
+        // annotations instead of losing identity to a generated mRID.
+        if let (Some(old), Some(new)) = (value.as_object(), generated.as_object())
+            && matches!(
+                old.get("Ravens.cimObjectType").and_then(Value::as_str),
+                Some("BaseVoltage" | "OperationalLimitType")
+            )
+            && new
+                .iter()
+                .all(|(k, v)| k.starts_with("IdentifiedObject.") || old.get(k) == Some(v))
+        {
+            *generated = value;
+            return Ok(());
+        }
         return Err("its document slot is already taken");
     }
     cursor.insert(name, value);
