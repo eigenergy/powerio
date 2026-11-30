@@ -2397,6 +2397,7 @@ dependencies = [
  "powerio-dist",
  "powerio-matrix",
  "powerio-prob",
+ "powerio-study",
  "powerio-tnd",
  "powerio-tx",
  "rusqlite",
@@ -2550,6 +2551,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sprs",
+]
+
+[[package]]
+name = "powerio-study"
+version = "0.12.5"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
