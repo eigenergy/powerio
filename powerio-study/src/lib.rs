@@ -134,7 +134,6 @@ impl StudyPlan {
         Ok(())
     }
 
-    #[must_use]
     pub fn steps(&self) -> impl Iterator<Item = &StudyStep> {
         self.steps.values()
     }
