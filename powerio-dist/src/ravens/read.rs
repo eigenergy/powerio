@@ -1038,74 +1038,67 @@ impl Mapper<'_> {
         Ok(())
     }
 
-    /// A single phase wye load stating `grounded` false whose neutral no
-    /// equipment but such loads reaches hangs from a floating node: alone it
-    /// draws no current, and with its neighbours it forms a star the source
-    /// never states, so the stated power is not what it draws. The reader
-    /// keeps the document's statement, as a PowerIO round trip needs, and
-    /// says so for every such load. (The CIM reader instead grounds every
-    /// ungrounded wye load, with its own warning.) A neutral other equipment
-    /// carries, a four wire feeder, is not reported.
+    /// Report single-phase wye loads whose neutral connects only to other
+    /// such loads. A single load has an open circuit. Several loads can
+    /// share a floating neutral and see different voltages from the source.
     fn report_isolated_load_neutrals(&mut self) {
         let pending = std::mem::take(&mut self.ungrounded_single_phase);
+        if pending.is_empty() {
+            return;
+        }
         let single_phase: BTreeSet<usize> = pending.iter().map(|(index, _)| *index).collect();
+        let net = &self.net;
+        let connected_neutrals: BTreeSet<_> = net
+            .lines()
+            .iter()
+            .flat_map(|l| {
+                [
+                    (&l.bus_from, &l.terminal_map_from),
+                    (&l.bus_to, &l.terminal_map_to),
+                ]
+            })
+            .chain(net.switches().iter().flat_map(|s| {
+                [
+                    (&s.bus_from, &s.terminal_map_from),
+                    (&s.bus_to, &s.terminal_map_to),
+                ]
+            }))
+            .chain(
+                net.transformers()
+                    .iter()
+                    .flat_map(|t| t.windings.iter().map(|w| (&w.bus, &w.terminal_map))),
+            )
+            .chain(
+                net.loads()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !single_phase.contains(i))
+                    .map(|(_, l)| (&l.bus, &l.terminal_map)),
+            )
+            .chain(net.generators().iter().map(|g| (&g.bus, &g.terminal_map)))
+            .chain(net.ibrs().iter().map(|g| (&g.bus, &g.terminal_map)))
+            .chain(net.shunts().iter().map(|g| (&g.bus, &g.terminal_map)))
+            .chain(net.capacitors().iter().map(|g| (&g.bus, &g.terminal_map)))
+            .chain(net.sources().iter().map(|g| (&g.bus, &g.terminal_map)))
+            .filter(|(_, map)| map.iter().any(|t| crate::cim::is_wire_neutral(t)))
+            .map(|(bus, _)| bus.to_ascii_lowercase())
+            .collect();
         for (index, node) in pending {
-            if self
-                .grounded_terminals(&node)
-                .iter()
-                .any(|t| crate::cim::is_wire_neutral(t))
+            if connected_neutrals.contains(&node.to_ascii_lowercase())
+                || self
+                    .grounded_terminals(&node)
+                    .iter()
+                    .any(|t| crate::cim::is_wire_neutral(t))
             {
                 continue;
             }
-            let net = &self.net;
-            let reaches = |bus: &str, map: &[String]| {
-                bus.eq_ignore_ascii_case(&node)
-                    && map.iter().any(|t| crate::cim::is_wire_neutral(t))
-            };
-            let others = net
-                .lines()
-                .iter()
-                .flat_map(|l| {
-                    [
-                        (&l.bus_from, &l.terminal_map_from),
-                        (&l.bus_to, &l.terminal_map_to),
-                    ]
-                })
-                .chain(net.switches().iter().flat_map(|s| {
-                    [
-                        (&s.bus_from, &s.terminal_map_from),
-                        (&s.bus_to, &s.terminal_map_to),
-                    ]
-                }))
-                .chain(
-                    net.transformers()
-                        .iter()
-                        .flat_map(|t| t.windings.iter().map(|w| (&w.bus, &w.terminal_map))),
-                )
-                .chain(
-                    net.loads()
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !single_phase.contains(i))
-                        .map(|(_, l)| (&l.bus, &l.terminal_map)),
-                )
-                .chain(net.generators().iter().map(|g| (&g.bus, &g.terminal_map)))
-                .chain(net.ibrs().iter().map(|g| (&g.bus, &g.terminal_map)))
-                .chain(net.shunts().iter().map(|g| (&g.bus, &g.terminal_map)))
-                .chain(net.capacitors().iter().map(|g| (&g.bus, &g.terminal_map)))
-                .chain(net.sources().iter().map(|g| (&g.bus, &g.terminal_map)))
-                .any(|(bus, map)| reaches(bus, map));
-            if others {
-                continue;
-            }
-            let name = net.loads()[index].name.clone();
+            let name = &self.net.loads()[index].name;
             self.warn(
                 &C::READ_RAVENS_DIST_VALUE_CONFLICT,
                 format!(
-                    "load {name}: a single phase wye load states grounded false, and no \
-                     equipment other than such loads reaches its neutral at node {node}; the \
-                     neutral floats, so the load does not draw its stated power (kept as \
-                     stated; the CIM reader grounds an ungrounded wye load instead)"
+                    "load {name}: the input sets grounded=false. At bus {node}, only \
+                     single-phase loads connect to this neutral. There is no ground connection \
+                     or neutral wire here, so the voltage across the load can differ from its rating."
                 ),
             );
         }

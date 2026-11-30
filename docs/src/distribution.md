@@ -186,7 +186,7 @@ is refused.
 | `ConnectivityNode`, `Terminal.phases` | buses, with the terminals the equipment uses; a `Ground` at a node grounds the conductors its phase code names |
 | `ACLineSegment` with `ACLineSegmentPhase` | lines, every conductor in `sequenceNumber` order, the neutral included; each end's `Terminal.phases` is its own map, so a lateral landing on another phase keeps both |
 | `PerLengthPhaseImpedance` | line codes in ohm/m and S/m |
-| `EnergyConsumer` with `EnergyConsumerPhase` | loads; a wye load returns on the neutral terminal, and `grounded` says whether that neutral is grounded at the bus; a single phase load stating `grounded` false whose neutral nothing but such loads reaches is kept as stated with a `READ.RAVENS_DIST.VALUE_CONFLICT` finding, since its neutral floats (the CIM reader grounds it) |
+| `EnergyConsumer` with `EnergyConsumerPhase` | Loads. A single-phase wye load connects between one phase and a neutral. PowerIO preserves the stated grounding and reports `READ.RAVENS_DIST.VALUE_CONFLICT` if the neutral connects only to other single-phase loads or ends at the load itself. |
 | `LinearShuntCompensator` | shunt banks; `Yn` is a wye bank whose neutral is grounded, `Y` one on an ungrounded neutral |
 | the `Switch` classes with `SwitchPhase` | switches with their state |
 | `PowerTransformer`, `TransformerTank`, `TransformerTankEnd`, `TransformerEndInfo` with its tests | transformers, one tank per unit; each end's `phaseAngleClock` is the vector group shift, as in distribution CIM below (clock 11 on a delta–wye unit reads as `leadlag` euro), or the tank stays untyped with the represented clock named; the writer states each end's clock and the vector group (`Dyn1`, `Dyn11`) |
@@ -420,6 +420,13 @@ The reader matches the line name, both endpoints and their phase order, length,
 spacing and conductor positions before using a missing neutral. It reports the
 line, position and OpenDSS conductor name for each assignment. The phase
 conductor properties still come from the JSON.
+
+LANL’s IEEE13 example also marks twelve single-phase loads as ungrounded.
+For example, OpenDSS connects load `645` between phase 2 and ground when it
+reads `Bus1=645.2 Phases=1 Conn=Wye`. The MG-RAVENS exporter tests the bus
+name for a literal `.0` and writes `EnergyConsumer.grounded = false` for
+that load. PowerIO preserves this field. Use the original OpenDSS file as
+input when you need to solve the published feeder. [LANL’s exporter](https://github.com/lanl-ansi/MG-RAVENS/blob/a71aa2d02f51bbd999d30ce5047c0e7ebc52e4ed/ravens/xml/opendss2xml.py#L356-L364)
 
 Without a `BaseFrequency`, distribution CIM reads at 60 Hz in both CIM16 and
 CIM100, with a `READ.CIM_DIST.VALUE_DEFAULTED` finding. The namespace identifies

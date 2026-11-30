@@ -481,9 +481,8 @@ fn ansi_lag_transformer_round_trips() {
     );
 }
 
-/// A line with inline impedance (the dss2eng output for rmatrix defined
-/// lines) keeps its matrices: the reader materializes a linecode and the
-/// writer re-inlines it without a linecode key.
+/// PMD can store impedance and ratings directly on a line. The reader gives
+/// those values a shared name and the writer puts them back on the line.
 #[test]
 fn inline_line_impedance_round_trips() {
     let text = r#"{
@@ -503,13 +502,17 @@ fn inline_line_impedance_round_trips() {
     let l = &net.lines()[0];
     assert_eq!(l.linecode, "ln1_z");
     assert_eq!(l.extras.get("pmd_inline"), Some(&serde_json::json!(true)));
-    // Inline ratings belong to the materialized linecode, not the line.
+    // The named line code holds both ratings.
     assert!(l.i_max.is_none() && l.s_max.is_none());
     let c = net.linecode("ln1_z").unwrap();
     assert!((c.r_series[0][1] - 0.02).abs() < 1e-15);
     assert_eq!(c.i_max.as_deref(), Some(&[400.0, 400.0][..]));
     assert_eq!(c.s_max.as_deref(), Some(&[600.0, 600.0][..]));
-    assert!(net.warnings.iter().any(|w| w.contains("materialized")));
+    assert!(net.diagnostics.iter().any(|d| {
+        d.code() == "READ.PMD.VALUE_INLINED"
+            && d.message().contains("line ln1")
+            && d.message().contains("line code ln1_z")
+    }));
 
     let input: serde_json::Value = serde_json::from_str(text).unwrap();
     let out = rewrite(text);
@@ -518,7 +521,7 @@ fn inline_line_impedance_round_trips() {
         assert_eq!(line[key], input["line"]["ln1"][key], "{key}");
     }
     assert!(line.get("linecode").is_none());
-    // The materialized linecode does not leak into the linecode section.
+    // PMD writes these values only on the line.
     assert!(out.get("linecode").is_none());
 
     // Sharing a code, including ASCII case aliases, must retain the named
