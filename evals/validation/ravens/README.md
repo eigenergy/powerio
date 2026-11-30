@@ -58,7 +58,7 @@ python3 evals/validation/ravens/check_interchange.py \
 
 The report records diagnostics for each leg and checks the resulting IR type.
 The IEEE13 asset JSON lacks wire assignments at several conductor positions.
-It can be rewritten as RAVENS with its original line catalog. OpenDSS and
-BMOPF exports need an electrical model for those lines. The separate schema
-check and Rust conversion matrix check the native document shape and electrical
-quantities, respectively.
+MG-RAVENS output preserves the line, conductor and spacing records. OpenDSS
+and BMOPF need the missing conductor assignments to calculate line impedance.
+The schema check validates the exported document structure. The Rust conversion
+matrix compares electrical quantities.

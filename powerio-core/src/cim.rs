@@ -112,7 +112,7 @@ pub mod ravens {
     ];
 
     /// Classes only the multiconductor profile uses: per-phase equipment,
-    /// transformer tanks, per-length impedance matrices, and wire catalogs.
+    /// transformer tanks, per-length impedance matrices, and conductor specifications.
     pub const MULTICONDUCTOR_MARKERS: [&str; 21] = [
         "ACLineSegmentPhase",
         "EnergyConsumerPhase",
@@ -305,9 +305,10 @@ mod tests {
     fn native_generator_connection_selects_the_multiconductor_reader() {
         use ravens::{Profile, detect_profile};
         assert_eq!(
-            detect_profile(include_str!(
-                "../../tests/data/dist/ravens/GeneratorPhaseConnections.json"
-            )),
+            detect_profile(
+                r#"{"Ravens.cimObjectType":"SynchronousMachine",
+                "EnergyConnection.PhaseConnectionDetail":{"PhaseConnectionDetail.phaseConnection":"PhaseShuntConnectionKind.D"}}"#
+            ),
             Profile::Multiconductor
         );
         assert_eq!(

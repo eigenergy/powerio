@@ -2191,7 +2191,7 @@ fn a_cim16_feeder_maps_text_enumerations_ratings_and_defaults() {
     }
 
     // The segment: its sequence impedance as a line code, and the ampacity
-    // of its wire catalog entry.
+    // of its conductor specification.
     let line = &net.lines()[0];
     assert_eq!(line.linecode, "LV_cable_4x70");
     assert_eq!(line.i_max, Some(vec![140.0; 3]));

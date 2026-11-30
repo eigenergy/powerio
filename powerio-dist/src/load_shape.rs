@@ -1,6 +1,6 @@
 //! Fixed-interval, dimensionless P/Q multipliers shared by the distribution formats.
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use serde_json::{Value, json};
 
@@ -268,15 +268,15 @@ fn from_bmopf<'a>(
         {
             continue;
         }
-        let Some(shape) = from_axes(
-            p.and_then(|id| profiles.get(id).copied()),
-            q.and_then(|id| profiles.get(id).copied()),
-        ) else {
-            continue;
-        };
-        let name = generated
-            .entry((p, q))
-            .or_insert_with(|| {
+        let name = match generated.entry((p, q)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let Some(shape) = from_axes(
+                    p.and_then(|id| profiles.get(id).copied()),
+                    q.and_then(|id| profiles.get(id).copied()),
+                ) else {
+                    continue;
+                };
                 let mut name = format!("{}_shape", load.name);
                 while !occupied.insert(name.to_ascii_lowercase()) {
                     name.push('_');
@@ -284,12 +284,12 @@ fn from_bmopf<'a>(
                 held.to_mut()
                     .untyped_objects_mut()
                     .push(shape.schedule(&name));
-                name
-            })
-            .clone();
+                entry.insert(name)
+            }
+        };
         let extra = &mut held.to_mut().loads_mut()[index].extras;
         extra.remove("time_series");
-        extra.insert("daily".into(), name.into());
+        extra.insert("daily".into(), name.as_str().into());
         consumed.extend([p, q].into_iter().flatten());
     }
     if !consumed.is_empty() {
@@ -331,9 +331,14 @@ fn profile_tables<'a>(
         .collect();
     let mut references = BTreeMap::new();
     for (idx, obj) in objects.iter().enumerate() {
-        if duplicates.contains(&obj.name.to_ascii_lowercase())
-            || (target == DistTargetFormat::RavensJson && obj.class == "EnergyConsumerSchedule")
-        {
+        if duplicates.contains(&obj.name.to_ascii_lowercase()) {
+            continue;
+        }
+        if target == DistTargetFormat::RavensJson && obj.class == "EnergyConsumerSchedule" {
+            references.insert(
+                obj.name.to_ascii_lowercase(),
+                (obj.name.clone(), obj.name.clone()),
+            );
             continue;
         }
         let Some(shape) = obj.regular_load_shape() else {
@@ -346,6 +351,9 @@ fn profile_tables<'a>(
                 (obj.name.clone(), obj.name.clone()),
             );
         } else {
+            if !(shape.interval_seconds * shape.p.len() as f64).is_finite() {
+                continue;
+            }
             let mut free = |base: String| {
                 let mut n = base;
                 while !used.insert(n.clone()) {
@@ -388,56 +396,57 @@ pub(crate) fn for_target(
     ) {
         return (held, notes);
     }
-    if target != DistTargetFormat::BmopfJson
-        && *net.source_format() == Some(crate::DistSourceFormat::BmopfJson)
-    {
-        from_bmopf(net, &mut held, &mut notes);
-    }
-    if target == DistTargetFormat::Dss {
-        return (held, notes);
-    }
-    let references = profile_tables(net, target, &mut held);
-    let mut periodic = false;
-    for (idx, load) in net.loads().iter().enumerate() {
+    if target != DistTargetFormat::Dss {
+        let references = profile_tables(net, target, &mut held);
         let modes = ["daily", "yearly", "duty"];
-        let mut names = load
-            .extras
-            .iter()
-            .filter(|(k, _)| modes.contains(&k.as_str()))
-            .filter_map(|(_, v)| v.as_str());
-        let Some(first) = names.next() else {
-            continue;
-        };
-        if target == DistTargetFormat::BmopfJson
-            && names.any(|other| !other.eq_ignore_ascii_case(first))
-        {
-            continue;
-        }
-        let Some((p, q)) = references.get(&first.to_ascii_lowercase()) else {
-            continue;
-        };
-        let extras = &mut held.to_mut().loads_mut()[idx].extras;
-        if target == DistTargetFormat::BmopfJson {
-            if extras.contains_key("time_series") {
+        let mut periodic = false;
+        for (idx, load) in net.loads().iter().enumerate() {
+            if target == DistTargetFormat::RavensJson {
+                for key in modes {
+                    if let Some(name) = load.extras.get(key).and_then(Value::as_str)
+                        && let Some((canonical, _)) = references.get(&name.to_ascii_lowercase())
+                        && name != canonical
+                    {
+                        held.to_mut().loads_mut()[idx]
+                            .extras
+                            .insert(key.into(), canonical.as_str().into());
+                    }
+                }
                 continue;
             }
+            if load.extras.contains_key("time_series") {
+                continue;
+            }
+            let mut modes_present = modes.iter().filter_map(|key| load.extras.get(*key));
+            let Some(first) = modes_present.next().and_then(Value::as_str) else {
+                continue;
+            };
+            if modes_present.any(|v| {
+                v.as_str()
+                    .is_none_or(|name| !name.eq_ignore_ascii_case(first))
+            }) {
+                continue;
+            }
+            let Some((p, q)) = references.get(&first.to_ascii_lowercase()) else {
+                continue;
+            };
+            let extras = &mut held.to_mut().loads_mut()[idx].extras;
             for key in modes {
                 extras.remove(key);
             }
             extras.insert("time_series".into(), json!({"p_nom":p,"q_nom":q}));
             periodic = true;
-        } else {
-            for key in modes {
-                if let Some(v) = extras.get_mut(key)
-                    && v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(first))
-                {
-                    *v = p.as_str().into();
-                }
-            }
+        }
+        if periodic {
+            notes.push("BMOPF records one cycle of the load shape; repetition beyond its last sample is not specified".into());
         }
     }
-    if periodic {
-        notes.push("BMOPF records one cycle of the load shape; repetition beyond its last sample is not specified".into());
+    // Converting native time series removes consumed rows. Do that after all
+    // in-place replacements indexed by the original object table.
+    if target != DistTargetFormat::BmopfJson
+        && *net.source_format() == Some(crate::DistSourceFormat::BmopfJson)
+    {
+        from_bmopf(net, &mut held, &mut notes);
     }
     (held, notes)
 }

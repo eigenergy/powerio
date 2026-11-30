@@ -1291,7 +1291,10 @@ impl Writer {
         }
         let mut gens = Map::new();
         for g in net.generators() {
-            gens.insert(g.name.clone(), self.generator(g));
+            gens.insert(
+                g.name.clone(),
+                self.generator(g, doc.get("terminal_conventions")),
+            );
         }
         if !loads.is_empty() {
             doc.insert("load".into(), Value::Object(loads));
@@ -1709,7 +1712,7 @@ impl Writer {
         }
     }
 
-    fn generator(&mut self, g: &DistGenerator) -> Value {
+    fn generator(&mut self, g: &DistGenerator, conventions: Option<&Value>) -> Value {
         let mut o = Map::new();
         // BMOPF generators carry bounds and cost, no dispatch setpoint: a
         // fixed injection becomes pinned bounds. Explicit source bounds win
@@ -1753,7 +1756,20 @@ impl Writer {
         // BMOPF generation cost is per phase conductor. The model stores the
         // stated array exactly; a one-entry statement broadcasts to the
         // phase count, and an absent cost defaults to zero with a warning.
-        let n_phase = g.power_channels();
+        let n_phase = g.stated_power_channels().unwrap_or_else(|| {
+            if g.configuration == Configuration::SinglePhase {
+                1
+            } else {
+                g.terminal_map
+                    .iter()
+                    .filter(|t| {
+                        crate::calc_terminal_role(&g.terminal_map, t, conventions)
+                            == crate::TerminalRole::Phase
+                    })
+                    .count()
+                    .max(1)
+            }
+        });
         let cost = match &g.cost {
             Some(stated) if stated.len() == 1 => vec![stated[0]; n_phase],
             Some(stated) => {

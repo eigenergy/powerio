@@ -97,6 +97,16 @@ pub(crate) fn emit_ravens_json_text(
 /// an arbitrary rating here would change their physical ohms.
 fn validate_transformer_bases(net: &MulticonductorNetwork) -> Result<(), powerio_core::Error> {
     for transformer in net.transformers() {
+        if transformer.windings.len() > super::MAX_MATRIX_DIM {
+            return Err(powerio_core::Error::new(
+                &C::BUILD_DIST_ELECTRICAL_INCOMPLETE,
+                format!(
+                    "transformer {} exceeds the MG-RAVENS limit of {} windings",
+                    transformer.name,
+                    super::MAX_MATRIX_DIM
+                ),
+            ));
+        }
         let needs_base = transformer.windings.iter().any(|w| w.r_pct != 0.0)
             || transformer.xsc_pct.iter().any(|x| *x != 0.0)
             || ["%noloadloss", "%imag"]
@@ -1069,6 +1079,7 @@ impl Writer {
     #[allow(clippy::too_many_lines)] // one load emits in one pass: powers, phases, response, profile
     fn write_loads(&mut self, net: &MulticonductorNetwork) -> Map<String, Value> {
         let mut table = Map::new();
+        let mut load_profiles = Vec::new();
         for load in net.loads() {
             let what = format!("load {}", load.name);
             if !self.representable_map(&what, &load.terminal_map) {
@@ -1142,7 +1153,6 @@ impl Writer {
                     pointer("LoadResponseCharacteristic", &response),
                 );
             }
-            self.attach_profile(load, &mut obj, net);
 
             let mut hot: Vec<&'static str> = load
                 .terminal_map
@@ -1281,8 +1291,12 @@ impl Writer {
                     CIM_MRID_KEY,
                 ],
             );
+            if let Some(profile) = self.register_profile(load) {
+                load_profiles.push((&load.name, profile));
+            }
             table.insert(load.name.clone(), Value::Object(obj));
         }
+        self.link_load_profiles(net, &mut table, load_profiles);
         table
     }
 
@@ -1403,16 +1417,8 @@ impl Writer {
         }
     }
 
-    /// `daily`/`yearly`/`spectrum` extras → an `EnergyConnectionProfile` row
-    /// (the upstream name convention joins the dss profile slots) plus the
-    /// `LoadProfile` pointer when the schedule object itself survived a
-    /// RAVENS parse untyped.
-    fn attach_profile(
-        &mut self,
-        load: &crate::model::DistLoad,
-        obj: &mut Map<String, Value>,
-        net: &MulticonductorNetwork,
-    ) {
+    /// Register one shared row for loads with the same OpenDSS profile settings.
+    fn register_profile(&mut self, load: &crate::model::DistLoad) -> Option<String> {
         let text = |key: &str| {
             load.extras.get(key).and_then(|v| {
                 v.as_str()
@@ -1428,7 +1434,7 @@ impl Writer {
         let spectrum = text("spectrum");
         let values = [&daily, &duty, &growth, &yearly, &cvr, &spectrum];
         if values.iter().all(|v| v.is_none()) {
-            return;
+            return None;
         }
         let name = format!(
             "Load:{}",
@@ -1454,25 +1460,43 @@ impl Writer {
             }
             Value::Object(profile)
         });
-        if let Some(schedule) = daily.or(yearly).or(duty) {
-            let preserved = net
-                .untyped_objects()
-                .iter()
-                .any(|u| u.class == "EnergyConsumerSchedule" && u.name == schedule);
-            if preserved {
-                obj.insert(
-                    "EnergyConsumer.LoadProfile".into(),
-                    pointer("EnergyConsumerSchedule", &schedule),
-                );
-            } else {
-                self.warn(
-                    &C::EMIT_RAVENS_DIST_FIELD_DROPPED,
-                    format!(
-                        "load {}: shape `{schedule}` names a schedule this model does not carry; \
-                     the profile row is emitted without a LoadProfile pointer",
-                        load.name
-                    ),
-                );
+        Some(name)
+    }
+
+    fn link_load_profiles(
+        &mut self,
+        net: &MulticonductorNetwork,
+        loads: &mut Map<String, Value>,
+        load_profiles: Vec<(&String, String)>,
+    ) {
+        let schedules: BTreeSet<_> = net
+            .untyped_objects()
+            .iter()
+            .filter(|u| u.class == "EnergyConsumerSchedule")
+            .map(|u| u.name.as_str())
+            .collect();
+        let mut counts = BTreeMap::new();
+        for profile in self.profiles.values().filter_map(Value::as_object) {
+            for schedule in super::profile_schedules(profile).collect::<BTreeSet<_>>() {
+                *counts.entry(schedule).or_insert(0usize) += 1;
+            }
+        }
+        for (load, name) in load_profiles {
+            let profile = self.profiles[&name]
+                .as_object()
+                .expect("registered profile");
+            let mut available = super::profile_schedules(profile).filter(|s| schedules.contains(s));
+            let unique = available.clone().find(|s| counts[s] == 1);
+            if let Some(schedule) = unique.or_else(|| available.next()) {
+                loads[load]["EnergyConsumer.LoadProfile"] =
+                    pointer("EnergyConsumerSchedule", schedule);
+                if unique.is_none() {
+                    self.warnings.push(&C::EMIT_RAVENS_DIST_FIELD_DROPPED,
+                        format!("load {load}: schedule `{schedule}` belongs to multiple profile rows; only their shared settings can be recovered"));
+                }
+            } else if let Some(schedule) = super::profile_schedules(profile).next() {
+                self.warnings.push(&C::EMIT_RAVENS_DIST_FIELD_DROPPED,
+                    format!("load {load}: shape `{schedule}` names a schedule this model does not carry; the profile row is emitted without a LoadProfile pointer"));
             }
         }
     }
@@ -1487,20 +1511,40 @@ impl Writer {
             .map(|s| s.name.to_ascii_lowercase())
             .collect();
         for cap in net.capacitors() {
-            match crate::calc_capacitor_susceptance(net,cap) {
-                Ok(Some(b)) => {
-                    let mut name = cap.name.clone();
-                    while !occupied.insert(name.to_ascii_lowercase()) {name.push_str("_bank");}
-                    let n = b.len();
-                    let mut bank = crate::DistShunt::new(name,cap.bus.clone(),cap.terminal_map.clone(),vec![vec![0.0;n];n],b);
-                    bank.extras=cap.extras.clone();
-                    bank.extras.insert("kv".into(),(cap.v_nom/1e3).into());
-                    bank.extras.insert("kvar".into(),(cap.q_rated/1e3).into());
-                    if cap.configuration==Configuration::Delta { bank.extras.insert("conn".into(),"delta".into()); }
-                    banks.push(bank);
+            let b = match crate::calc_capacitor_susceptance(net, cap) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    self.warn(
+                        &C::EMIT_RAVENS_DIST_RECORD_DROPPED,
+                        format!("capacitor {}: unsupported connection", cap.name),
+                    );
+                    continue;
                 }
-                _ => self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED,format!("capacitor {}: connection or nameplate cannot produce a finite shunt admittance",cap.name)),
+                Err(reason) => {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, reason);
+                    continue;
+                }
+            };
+            let mut name = cap.name.clone();
+            while !occupied.insert(name.to_ascii_lowercase()) {
+                name.push_str("_bank");
             }
+            let n = b.len();
+            let mut bank = crate::DistShunt::new(
+                name,
+                cap.bus.clone(),
+                cap.terminal_map.clone(),
+                vec![vec![0.0; n]; n],
+                b,
+            );
+            bank.extras = cap.extras.clone();
+            bank.extras.insert("kv".into(), (cap.v_nom / 1e3).into());
+            bank.extras
+                .insert("kvar".into(), (cap.q_rated / 1e3).into());
+            if cap.configuration == Configuration::Delta {
+                bank.extras.insert("conn".into(), "delta".into());
+            }
+            banks.push(bank);
         }
         for shunt in net.shunts().iter().chain(&banks) {
             let what = format!("shunt {}", shunt.name);
@@ -1762,8 +1806,8 @@ impl Writer {
             // The maxQ/minQ and GeneratingUnit bounds below are NOT negated —
             // they are symmetric limits / positive operating ranges, matching
             // upstream.
-            let open_delta =
-                delta && machine.terminal_map.len() == 3 && machine.power_channels() == 2;
+            let channels = machine.stated_power_channels();
+            let open_delta = delta && machine.terminal_map.len() == 3 && channels == Some(2);
             let dispatch = [("p", &machine.p_nom), ("q", &machine.q_nom)];
             let uneven = dispatch
                 .iter()
@@ -1773,7 +1817,7 @@ impl Writer {
                 let Some(labels) = super::channel_labels(
                     machine.configuration,
                     &machine.terminal_map,
-                    machine.power_channels(),
+                    channels.expect("per-phase dispatch states a channel count"),
                 ) else {
                     self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED,format!("{what}: phase dispatch has no unambiguous branch mapping; record dropped"));
                     continue;
@@ -2807,7 +2851,7 @@ fn insert_at(
         if *generated == value {
             return Ok(());
         }
-        // A retained wire catalog refers to these shared definitions. Where
+        // Preserved line records refer to these voltages and limit types. Where
         // their electrical fields agree, keep the source identifier and its
         // annotations instead of losing identity to a generated mRID.
         if let (Some(old), Some(new)) = (value.as_object(), generated.as_object())

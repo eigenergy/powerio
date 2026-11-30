@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::{Error, Result};
 
-use super::{MRID_KEY, NORMAL_OPEN_KEY, natural_key, phase_terminal};
+use super::{MAX_MATRIX_DIM, MRID_KEY, NORMAL_OPEN_KEY, natural_key, phase_terminal};
 
 const FMT: &str = "MG-RAVENS";
 
@@ -80,10 +80,6 @@ pub(crate) fn parse_ravens_collecting(
 // ---------------------------------------------------------------------------
 // Document walk
 // ---------------------------------------------------------------------------
-
-// The other distribution readers use the same ceiling for conductor
-// matrices and winding counts. Check before any dense matrix allocation.
-const MAX_MATRIX_DIM: usize = 64;
 
 fn validate_phase_code(field: &str, value: &Value) -> Result<()> {
     let malformed = |message| Error::Json {
@@ -222,7 +218,7 @@ struct Obj {
 }
 
 /// Check the native representation of every unresolved line before returning a
-/// canonical document. A stale raw object or missing catalog must fail closed.
+/// canonical document. Each line and the records it references must exist in the output.
 pub(super) fn check_restored_lines(
     net: &MulticonductorNetwork,
     root: &Value,
@@ -233,7 +229,12 @@ pub(super) fn check_restored_lines(
                 .iter()
                 .any(|(k, _)| k.as_deref() == Some(crate::readiness::UNRESOLVED_RAVENS_KEY))
     });
-    let mut index = None;
+    let mut lines = lines.peekable();
+    if lines.peek().is_none() {
+        return Ok(());
+    }
+    let doc = Doc::collect(root.as_object().expect("the emitted root is an object"));
+    let mut seen = BTreeSet::new();
     for u in lines {
         let fail = |why: &str| {
             powerio_core::Error::new(
@@ -258,22 +259,18 @@ pub(super) fn check_restored_lines(
                 "the native line could not be restored to its equipment table",
             ));
         }
-        let doc = index.get_or_insert_with(|| {
-            Doc::collect(root.as_object().expect("the emitted root is an object"))
-        });
         let mut todo = vec![&native];
-        let mut seen = BTreeSet::new();
         while let Some(value) = todo.pop() {
             match value {
                 Value::Object(map) => todo.extend(map.values()),
                 Value::Array(items) => todo.extend(items),
-                Value::String(reference)
-                    if pointer_parts(value).is_some() && seen.insert(reference.as_str()) =>
-                {
+                Value::String(reference) if pointer_parts(value).is_some() => {
                     let target = doc
                         .resolve(value)
                         .ok_or_else(|| fail(&format!("missing native dependency {reference}")))?;
-                    todo.extend(target.props.values());
+                    if seen.insert((&target.kind, &target.name)) {
+                        todo.extend(target.props.values());
+                    }
                 }
                 _ => {}
             }
@@ -285,6 +282,7 @@ pub(super) fn check_restored_lines(
 /// Name-keyed object index, walked out of the class-hierarchy nesting.
 struct Doc {
     objects: Vec<Obj>,
+    by_name: BTreeMap<String, Vec<usize>>,
 }
 
 impl Doc {
@@ -294,7 +292,11 @@ impl Doc {
         for (key, value) in root {
             walk(Some(key), value, &mut path, false, &mut objects);
         }
-        Doc { objects }
+        let mut by_name = BTreeMap::<_, Vec<_>>::new();
+        for (index, obj) in objects.iter().enumerate() {
+            by_name.entry(obj.name.clone()).or_default().push(index);
+        }
+        Doc { objects, by_name }
     }
 
     fn of_kind<'s>(&'s self, kind: &str) -> impl Iterator<Item = &'s Obj> {
@@ -315,13 +317,13 @@ impl Doc {
 
     /// Resolve a `Class::'name'` pointer. RAVENS pointers name the target's
     /// hash key; the class in the pointer may be an ancestor of the object's
-    /// concrete type, so matching is by name with the class as a tiebreaker.
+    /// concrete type when the target lives under that class in the document.
     fn resolve(&self, pointer: &Value) -> Option<&Obj> {
         let (class, name) = pointer_parts(pointer)?;
-        self.objects
-            .iter()
-            .find(|o| o.name == name && o.kind == class)
-            .or_else(|| self.objects.iter().find(|o| o.name == name))
+        let mut candidates = self.by_name.get(name)?.iter().map(|&i| &self.objects[i]);
+        candidates.clone().find(|o| o.kind == class).or_else(|| {
+            candidates.find(|o| !o.nested && o.path.iter().any(|ancestor| ancestor == class))
+        })
     }
 }
 
@@ -526,10 +528,10 @@ fn shunt_matrix(
             }
         }
     } else {
-        let zero = fnum(obj, &format!("LinearShuntCompensator.{axis}0PerSection"))
-            .map_or(positive, |v| v * sections);
+        let stated_zero = fnum(obj, &format!("LinearShuntCompensator.{axis}0PerSection"));
+        let zero = stated_zero.map_or(positive, |v| v * sections);
         let hot_only = map.iter().all(|t| !crate::cim::is_wire_neutral(t));
-        if delta && n == 2 && hot_only && zero == 0.0 {
+        if delta && n == 2 && hot_only && (stated_zero.is_none() || zero == 0.0) {
             // MG-RAVENS supplies the branch admittance for one line-to-line capacitor.
             return Some(vec![vec![positive, -positive], vec![-positive, positive]]);
         }
@@ -1165,8 +1167,8 @@ impl Mapper<'_> {
                 })
                 .unwrap_or_default();
             phase_rows.sort_by_key(|(seq, ..)| *seq);
-            // A neutral the terminals connect stays a conductor of its own;
-            // a wire catalog line reduces any other.
+            // Keep a connected neutral in the line impedance matrix. Kron-reduce
+            // any other neutral when computing impedance from the conductor positions.
             let terminal_neutral = from.phases.iter().any(|p| p == "N");
             let code_name = match obj
                 .props
@@ -1174,7 +1176,7 @@ impl Mapper<'_> {
                 .and_then(pointer_name)
             {
                 Some(code) => code.to_owned(),
-                None => match self.wire_catalog_code(obj, &phase_rows, terminal_neutral) {
+                None => match self.line_code_from_conductors(obj, &phase_rows, terminal_neutral) {
                     Ok(code) => {
                         computed += 1;
                         if !terminal_neutral {
@@ -1264,7 +1266,7 @@ impl Mapper<'_> {
             self.warn(
                 &C::READ_RAVENS_DIST_VALUE_DEFAULTED,
                 format!(
-                    "{computed} ACLineSegment(s) take their impedance from wire catalog entries; \
+                    "{computed} ACLineSegment(s) use impedance calculated from conductor properties and spacing; \
                      MG-RAVENS states no earth model, so OpenDSS's default (Deri, 100 ohm-m) \
                      applies"
                 ),
@@ -1273,12 +1275,12 @@ impl Mapper<'_> {
     }
 
     /// The line code of a segment with no `PerLengthImpedance`, computed from
-    /// its `WireSpacingInfo` and the wire catalog entries its phases name by
+    /// its `WireSpacingInfo` and the conductor specification for each phase by
     /// [`crate::cim::wire_info::segment_impedance`]. `phases` are the
     /// segment's phase records in conductor order; a neutral is Kron reduced
     /// unless `terminal_neutral`. The error says why the impedance is
     /// unknown.
-    fn wire_catalog_code(
+    fn line_code_from_conductors(
         &mut self,
         obj: &Obj,
         phases: &[(u64, String, &Map<String, Value>)],
@@ -1474,6 +1476,12 @@ impl Mapper<'_> {
             "LoadResponseCharacteristic",
             "EnergyConnectionProfile",
         ]);
+        let mut profiles: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for profile in self.doc.of_kind("EnergyConnectionProfile") {
+            for schedule in super::profile_schedules(&profile.props).collect::<BTreeSet<_>>() {
+                profiles.entry(schedule).or_default().push(profile);
+            }
+        }
         for obj in self.doc.sorted_of_kind("EnergyConsumer") {
             if self.inactive(obj) {
                 continue;
@@ -1641,7 +1649,7 @@ impl Mapper<'_> {
                 extras.insert("phases".into(), (phases as u64).into());
                 self.defaulted("load", &name, "kv");
             }
-            self.attach_profiles(obj, &mut extras);
+            self.attach_profiles(obj, &profiles, &mut extras);
 
             self.use_terminals(&at.node, &map);
             let mut load = DistLoad::new(
@@ -1714,22 +1722,27 @@ impl Mapper<'_> {
     /// `EnergyConnectionProfile.dssDaily`/`dssYearly`/`dssSpectrum` back onto
     /// the load's dss-property extras, matched through the `LoadProfile`
     /// schedule name (the upstream converter links them by name).
-    fn attach_profiles(&mut self, obj: &Obj, extras: &mut Extras) {
-        let schedule = obj
+    fn attach_profiles(
+        &mut self,
+        obj: &Obj,
+        profiles: &BTreeMap<&str, Vec<&Obj>>,
+        extras: &mut Extras,
+    ) {
+        let Some(schedule) = obj
             .props
             .get("EnergyConsumer.LoadProfile")
             .and_then(pointer_name)
-            .map(str::to_owned);
-        let Some(schedule) = schedule else { return };
-        let profile = self.doc.of_kind("EnergyConnectionProfile").find(|p| {
-            fstr(p, "EnergyConnectionProfile.dssDaily") == Some(schedule.as_str())
-                || fstr(p, "EnergyConnectionProfile.dssYearly") == Some(schedule.as_str())
-                || fstr(p, "EnergyConnectionProfile.dssDuty") == Some(schedule.as_str())
-        });
-        let Some(profile) = profile else {
+        else {
+            return;
+        };
+        let Some(matches) = profiles.get(schedule) else {
             extras.insert("daily".into(), schedule.into());
             return;
         };
+        if matches.len() > 1 {
+            self.warn(&C::READ_RAVENS_DIST_FIELD_UNMAPPED,
+                format!("load {}: schedule `{schedule}` matches multiple profile rows; only settings shared by all matches are applied", obj.name));
+        }
         for (prop, key) in [
             ("EnergyConnectionProfile.dssDaily", "daily"),
             ("EnergyConnectionProfile.dssDuty", "duty"),
@@ -1738,7 +1751,11 @@ impl Mapper<'_> {
             ("EnergyConnectionProfile.dssYearly", "yearly"),
             ("EnergyConnectionProfile.dssSpectrum", "spectrum"),
         ] {
-            if let Some(v) = fstr(profile, prop) {
+            if let Some(v) = fstr(matches[0], prop)
+                && matches[1..]
+                    .iter()
+                    .all(|profile| fstr(profile, prop) == Some(v))
+            {
                 extras.insert(key.into(), v.into());
             }
         }
@@ -2505,14 +2522,7 @@ impl Mapper<'_> {
                     continue;
                 };
                 for test in tests {
-                    let grounded = test
-                        .get("ShortCircuitTest.GroundedEnds")
-                        .and_then(|v| {
-                            v.as_array()
-                                .and_then(|a| (a.len() == 1).then(|| &a[0]))
-                                .or(Some(v))
-                        })
-                        .and_then(pointer_name);
+                    let grounded = test.get("ShortCircuitTest.GroundedEnds");
                     let ordinal = test
                         .get("IdentifiedObject.name")
                         .and_then(Value::as_str)
@@ -2528,19 +2538,26 @@ impl Mapper<'_> {
                         })
                         .and_then(|(_, s)| s.parse::<usize>().ok())
                         .and_then(|v| v.checked_sub(1));
-                    let pair = if let Some(name) = grounded {
-                        ends.iter()
-                            .position(|(n, _)| {
+                    let pair = if let Some(grounded) = grounded {
+                        // A test with multiple grounded ends is not a pairwise measurement.
+                        let name = match grounded.as_array().map(Vec::as_slice) {
+                            Some([end]) => pointer_name(end),
+                            None => pointer_name(grounded),
+                            _ => None,
+                        };
+                        name.and_then(|name| {
+                            ends.iter().position(|(n, _)| {
                                 end_infos[n]
                                     .get("IdentifiedObject.name")
                                     .and_then(Value::as_str)
                                     == Some(name)
                             })
-                            .and_then(|j| {
-                                pairs
-                                    .iter()
-                                    .position(|pair| *pair == (index.min(j), index.max(j)))
-                            })
+                        })
+                        .and_then(|j| {
+                            pairs
+                                .iter()
+                                .position(|pair| *pair == (index.min(j), index.max(j)))
+                        })
                     } else if pairs.len() == 1 {
                         Some(0)
                     } else {
@@ -2880,7 +2897,7 @@ impl Mapper<'_> {
     }
 
     fn push_untyped(&mut self, obj: &Obj) {
-        let raw = serde_json::to_string(&Value::Object(obj.props.clone())).unwrap_or_default();
+        let raw = serde_json::to_string(&obj.props).expect("a JSON object is serializable");
         self.net.untyped_objects_mut().push(UntypedObject::new(
             obj.kind.clone(),
             obj.name.clone(),
@@ -2907,14 +2924,15 @@ impl Mapper<'_> {
             })
             .map(|(i, _)| i)
             .collect();
+        let mut retained: BTreeSet<_> = self
+            .net
+            .untyped_objects()
+            .iter()
+            .map(|u| (u.class.clone(), u.name.clone()))
+            .collect();
         for i in unclaimed {
             let obj = &self.doc.objects[i];
-            if self
-                .net
-                .untyped_objects()
-                .iter()
-                .any(|u| u.class == obj.kind && u.name == obj.name)
-            {
+            if !retained.insert((obj.kind.clone(), obj.name.clone())) {
                 continue;
             }
             self.push_untyped(obj);
