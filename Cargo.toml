@@ -31,6 +31,7 @@ default-members = [
     "powerio-matrix",
     "powerio-synth",
     "powerio-prob",
+    "powerio-study",
     "powerio-cli",
     "powerio-dist",
     "tests/facade-only",
