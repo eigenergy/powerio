@@ -976,17 +976,36 @@ pub fn write_inp(net: &WaterNetwork) -> String {
 
     w.push_str("\n[OPTIONS]\n");
     if net.options_raw.is_empty() {
-        // A network built in code: state the typed options.
+        // No stated lines (a network built in code, or a source without the
+        // section): state the typed options that differ from EPANET's
+        // defaults, so a source that relied on the defaults reads back
+        // unchanged.
         let o = &net.options;
-        writeln!(w, "Units\t{}", o.flow_units.keyword()).unwrap();
-        writeln!(w, "Headloss\t{}", o.headloss.keyword()).unwrap();
-        writeln!(w, "Specific Gravity\t{}", o.specific_gravity).unwrap();
-        writeln!(w, "Viscosity\t{}", o.viscosity).unwrap();
+        let d = crate::model::HydraulicOptions::default();
+        if o.flow_units != d.flow_units {
+            writeln!(w, "Units\t{}", o.flow_units.keyword()).unwrap();
+        }
+        if o.headloss != d.headloss {
+            writeln!(w, "Headloss\t{}", o.headloss.keyword()).unwrap();
+        }
+        #[allow(clippy::float_cmp)] // a default is stated exactly or not at all
+        {
+            if o.specific_gravity != d.specific_gravity {
+                writeln!(w, "Specific Gravity\t{}", o.specific_gravity).unwrap();
+            }
+            if o.viscosity != d.viscosity {
+                writeln!(w, "Viscosity\t{}", o.viscosity).unwrap();
+            }
+            if o.demand_multiplier != d.demand_multiplier {
+                writeln!(w, "Demand Multiplier\t{}", o.demand_multiplier).unwrap();
+            }
+            if o.emitter_exponent != d.emitter_exponent {
+                writeln!(w, "Emitter Exponent\t{}", o.emitter_exponent).unwrap();
+            }
+        }
         if let Some(p) = &o.default_pattern {
             writeln!(w, "Pattern\t{}", id(p)).unwrap();
         }
-        writeln!(w, "Demand Multiplier\t{}", o.demand_multiplier).unwrap();
-        writeln!(w, "Emitter Exponent\t{}", o.emitter_exponent).unwrap();
     } else {
         for (k, v) in &net.options_raw {
             writeln!(w, "{k}\t{v}").unwrap();
@@ -996,10 +1015,19 @@ pub fn write_inp(net: &WaterNetwork) -> String {
     w.push_str("\n[TIMES]\n");
     if net.times_raw.is_empty() {
         let t = &net.times;
-        writeln!(w, "Duration\t{}", hms(t.duration)).unwrap();
-        writeln!(w, "Hydraulic Timestep\t{}", hms(t.hydraulic_timestep)).unwrap();
-        writeln!(w, "Pattern Timestep\t{}", hms(t.pattern_timestep)).unwrap();
-        writeln!(w, "Pattern Start\t{}", hms(t.pattern_start)).unwrap();
+        let d = crate::model::TimeOptions::default();
+        if t.duration != d.duration {
+            writeln!(w, "Duration\t{}", hms(t.duration)).unwrap();
+        }
+        if t.hydraulic_timestep != d.hydraulic_timestep {
+            writeln!(w, "Hydraulic Timestep\t{}", hms(t.hydraulic_timestep)).unwrap();
+        }
+        if t.pattern_timestep != d.pattern_timestep {
+            writeln!(w, "Pattern Timestep\t{}", hms(t.pattern_timestep)).unwrap();
+        }
+        if t.pattern_start != d.pattern_start {
+            writeln!(w, "Pattern Start\t{}", hms(t.pattern_start)).unwrap();
+        }
     } else {
         for (k, v) in &net.times_raw {
             writeln!(w, "{k}\t{v}").unwrap();
