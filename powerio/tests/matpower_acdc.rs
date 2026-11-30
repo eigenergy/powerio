@@ -1,5 +1,5 @@
 use powerio::{Destination, EmittedOutput, PioModule, PioValue, Source};
-use powerio_tx::acdc::CAPABILITY;
+const TAG: &str = "powerio.BalancedAcDcNetwork";
 const CASE: &str = include_str!("../../tests/data/pglib-hvdc/case5_3_he.m");
 fn source(name: &str, text: &str) -> Source {
     Source::from_memory(name, text.as_bytes().to_vec()).unwrap()
@@ -43,19 +43,19 @@ fn case5_typed_import_echo_ir_and_fresh_export() {
         CASE.as_bytes()
     );
     let document = stored(&m);
-    assert_eq!(
-        document["required_capabilities"],
-        serde_json::json!([CAPABILITY])
-    );
+    assert_eq!(document["value"]["data"]["type"], TAG);
+    assert_eq!(network(&m).source_format().name(), "matpower-acdc");
     let restored = read_json(&document).unwrap();
-    let fresh = bytes(
-        powerio::emit(
-            &restored,
-            "matpower-acdc",
-            Destination::memory("fresh.m").unwrap(),
-        )
-        .unwrap(),
-    );
+    let output = powerio::emit(
+        &restored,
+        "matpower-acdc",
+        Destination::memory("fresh.m").unwrap(),
+    )
+    .unwrap();
+    let map = output.element_map().unwrap();
+    assert_eq!(map.format(), "matpower-acdc");
+    assert_eq!(map.bus().count(), network(&m).buses().len());
+    let fresh = bytes(output);
     let fresh = String::from_utf8(fresh).unwrap();
     assert!(fresh.contains("mpc.convdc = ["));
     assert_eq!(network(&parse(&fresh)).ac_dc_equivalent(), Some(e));
@@ -70,7 +70,41 @@ fn case5_typed_import_echo_ir_and_fresh_export() {
 }
 
 #[test]
-fn required_capability_is_checked_in_every_nested_container() {
+fn committed_station_edit_reaches_fresh_matpower_output() {
+    let mut module = parse(CASE);
+    let producer = module.producer().clone();
+    let mut edit = module.stage_edit();
+    let PioValue::BalancedNetwork(net) = edit.value_mut() else {
+        unreachable!()
+    };
+    let mut equipment = net.ac_dc_equivalent().unwrap().clone();
+    equipment.stations[0].settings.pcc_withdrawal_mw = -12.5;
+    net.set_ac_dc_equivalent(Some(equipment)).unwrap();
+    let history = powerio_core::HistoryEntry::new(
+        powerio_core::HistoryId::new("setpoint").unwrap(),
+        powerio_core::HistoryKind::Edit,
+        "change converter setpoint",
+    )
+    .unwrap();
+    edit.commit(producer, history).unwrap();
+    let fresh = bytes(
+        powerio::emit(
+            &module,
+            "matpower-acdc",
+            Destination::memory("fresh.m").unwrap(),
+        )
+        .unwrap(),
+    );
+    let result = parse(std::str::from_utf8(&fresh).unwrap());
+    assert_eq!(
+        network(&result).ac_dc_equivalent(),
+        network(&module).ac_dc_equivalent()
+    );
+    assert_ne!(fresh, CASE.as_bytes());
+}
+
+#[test]
+fn acdc_record_is_checked_in_every_nested_container() {
     let document = stored(&parse(CASE));
     let net = document["value"]["data"].clone();
     let times = serde_json::json!([{"label":"t0"}]);
@@ -108,24 +142,23 @@ fn required_capability_is_checked_in_every_nested_container() {
         candidate["value"] = serde_json::json!({"type":kind,"data":data});
         candidate.as_object_mut().unwrap().remove("source_map");
         let module = read_json(&candidate).unwrap_or_else(|e| panic!("{kind}: {e}"));
-        assert_eq!(
-            stored(&module)["required_capabilities"],
-            serde_json::json!([CAPABILITY])
-        );
-        candidate
-            .as_object_mut()
+        assert_eq!(stored(&module)["value"], candidate["value"], "{kind}");
+        let mistagged = serde_json::to_string(&candidate)
             .unwrap()
-            .remove("required_capabilities");
-        assert!(read_json(&candidate).is_err(), "{kind}");
-        candidate["required_capabilities"] = serde_json::json!(["unknown-model"]);
-        assert!(read_json(&candidate).is_err());
+            .replace(TAG, "powerio.UnknownNetwork");
+        assert!(
+            read_json(&serde_json::from_str(&mistagged).unwrap()).is_err(),
+            "{kind}"
+        );
     }
     let ordinary = powerio::parse(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../tests/data/case9.m"
     ))
     .unwrap();
-    assert!(stored(&ordinary).get("required_capabilities").is_none());
+    let body = &stored(&ordinary)["value"]["data"];
+    assert!(body.get("buses").is_some());
+    assert!(body.get("type").is_none());
 }
 
 #[test]
@@ -175,6 +208,76 @@ fn malformed_extensions_never_fall_back_to_ac_only() {
     ] {
         assert!(powerio::parse(source("bad.m", &bad)).is_err());
     }
+}
+
+#[test]
+fn nonliteral_assignments_and_unsupported_electrical_tables_are_located() {
+    let start = CASE.find("mpc.dcbranch = [").unwrap();
+    let end = start + CASE[start..].find("];").unwrap() + 2;
+    let rows = &CASE[start + "mpc.dcbranch = ".len()..end];
+    let case = format!(
+        "{}branch_rows = {rows}\nmpc.dcbranch = branch_rows;{}",
+        &CASE[..start],
+        &CASE[end..]
+    );
+    for (input, field) in [
+        (case, "dcbranch"),
+        (CASE.replace("mpc.dcpol=2;", "mpc.dcpol = [1 2];"), "dcpol"),
+        (CASE.replace("mpc.dcpol=2;", "mpc.dcpol = 1+1;"), "dcpol"),
+        (format!("{CASE}\nmpc.pst = [1 2 3];"), "pst"),
+        (format!("{CASE}\nmpc.ne_branch = [1 2 3];"), "ne_branch"),
+    ] {
+        let error = powerio::parse(source("bad.m", &input)).unwrap_err();
+        assert_eq!(
+            error.diagnostics()[0].code(),
+            "PARSE.MATPOWER_ACDC.MALFORMED"
+        );
+        assert!(error.to_string().contains(field));
+        let span = &error.diagnostics()[0].spans()[0];
+        assert!(
+            input[usize::try_from(span.byte_start()).unwrap()
+                ..usize::try_from(span.byte_end()).unwrap()]
+                .contains(field)
+        );
+    }
+    let ordinary = include_str!("../../tests/data/case9.m");
+    let hidden = format!("{ordinary}\nx = 1; mpc.dcbranch = make_dc_branches();");
+    assert!(powerio::parse(source("hidden.m", &hidden)).is_err());
+    let commented = format!("{ordinary}\n%{{\nmpc.dcpol = nonsense;\n%}}");
+    assert!(network(&parse(&commented)).ac_dc_equivalent().is_none());
+    let module = parse(&format!("{ordinary}\nmpc.vendor_notes_ne = [];"));
+    assert!(network(&module).ac_dc_equivalent().is_none());
+}
+
+#[test]
+fn untagged_and_mixed_ir_refuse_equipment() {
+    let original = stored(&parse(CASE));
+    let extended = &original["value"]["data"]["value"];
+    let mut bare = extended["network"].clone();
+    bare["ac_dc_equivalent"] = extended["equipment"].clone();
+    let mut standalone = original.clone();
+    standalone["value"]["data"] = bare.clone();
+    assert!(read_json(&standalone).is_err());
+    let mut mixed = original;
+    mixed["value"]["data"]["value"]["network"] = bare;
+    assert!(read_json(&mixed).is_err());
+}
+
+#[test]
+fn egret_series_refuses_a_later_acdc_point_before_creating_the_destination() {
+    let plain = network(&parse(include_str!("../../tests/data/case9.m"))).clone();
+    let extended = network(&parse(CASE)).clone();
+    let points = vec![
+        powerio_core::TimePoint::new("a", None).unwrap(),
+        powerio_core::TimePoint::new("b", None).unwrap(),
+    ];
+    let module =
+        PioModule::new(powerio_core::TimeSeries::new(points, vec![plain, extended]).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("series.json");
+    let error = powerio::emit(&module, "egret-json", &path).unwrap_err();
+    assert_eq!(error.diagnostics()[0].code(), "REQUEST.ACDC.UNSUPPORTED");
+    assert!(!path.exists());
 }
 
 fn change_first_row(text: &str, table: &str, changes: &[(usize, &str)]) -> String {
@@ -314,23 +417,23 @@ fn explicit_subsets_and_bus_remaps_preserve_dc_records_and_references() {
 }
 
 #[test]
-fn ir_rejects_invalid_electrical_data_even_with_the_capability() {
+fn ir_rejects_invalid_electrical_data_in_a_tagged_record() {
     let d = stored(&parse(CASE));
     for (pointer, value) in [
         (
-            "/value/data/ac_dc_equivalent/stations/0/ac_bus",
+            "/value/data/value/equipment/stations/0/ac_bus",
             serde_json::json!(999),
         ),
         (
-            "/value/data/ac_dc_equivalent/pole_count",
+            "/value/data/value/equipment/pole_count",
             serde_json::json!(3),
         ),
         (
-            "/value/data/ac_dc_equivalent/branches/0/resistance_pu",
+            "/value/data/value/equipment/branches/0/resistance_pu",
             serde_json::json!("NaN"),
         ),
         (
-            "/value/data/ac_dc_equivalent/stations/0/losses/constant_mw",
+            "/value/data/value/equipment/stations/0/losses/constant_mw",
             serde_json::json!(-1),
         ),
     ] {

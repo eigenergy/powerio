@@ -49,11 +49,24 @@ impl Assignment<'_> {
 pub(crate) fn locate_assignments(content: &str) -> Vec<Assignment<'_>> {
     let mut out = Vec::new();
     let mut off = 0usize;
+    let mut block_comments = 0usize;
     let mut lines = content.split_inclusive('\n');
     while let Some(piece) = lines.next() {
         let start = off;
         off += piece.len();
         let line = trim_eol(piece);
+        match line.trim() {
+            "%{" => {
+                block_comments += 1;
+                continue;
+            }
+            "%}" if block_comments > 0 => {
+                block_comments -= 1;
+                continue;
+            }
+            _ if block_comments > 0 => continue,
+            _ => {}
+        }
         let mut end = start + line.len();
         let (code, _comment) = tokens::comment_split(line);
         if let Some((field, rhs)) = parse_assignment_start(code) {

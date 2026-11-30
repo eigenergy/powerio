@@ -23,6 +23,7 @@ def run(command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--julia", default="julia", help="Julia executable (qualification uses the version in Manifest.toml)")
     parser.add_argument("--pglib-dir", type=Path, help="directory containing the three external pinned cases")
     args = parser.parse_args()
     output = args.output.resolve()
@@ -37,7 +38,7 @@ def main():
             raise ValueError(f"{source}: expected pinned SHA-256 {digest}, got {actual}")
         inputs.append((name, source, modes))
     output.mkdir(parents=True, exist_ok=True)
-    julia = ["julia", f"--project={HERE}"]
+    julia = [args.julia, "--startup-file=no", f"--project={HERE}"]
     run([*julia, HERE / "test_checks.jl"])
     run([*julia, HERE / "test_solve_checks.jl"])
     summary = {}

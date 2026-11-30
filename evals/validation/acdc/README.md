@@ -16,6 +16,7 @@ julia --project=evals/validation/acdc -e 'using Pkg; Pkg.instantiate()'
 python3 evals/validation/acdc/run.py /tmp/powerio-acdc-validation
 ```
 
+Use `--julia /path/to/julia` to select the reference runtime (Julia 1.12.6).
 For all four cases, supply a directory containing `case24_7_jb.m`,
 `case39_10_he.m` and `case67.m` from
 [PGLib-HVDC commit f928f95c](https://github.com/power-grid-lib/pglib-opf-hvdc/tree/f928f95cde06d035554d92854f03950e074850e0).
@@ -74,17 +75,14 @@ recorded run and [FOLLOW_UP.md](FOLLOW_UP.md) for native-model validation work.
 
 ## Frozen-reader compatibility
 
-Run independently of the current extension:
+Use the regenerated case5 IR with each published reader:
 
 ```sh
-python3 -m venv /tmp/powerio-acdc-legacy
-/tmp/powerio-acdc-legacy/bin/pip install powerio==0.11.0
-/tmp/powerio-acdc-legacy/bin/python evals/validation/acdc/check_legacy_ir.py
-# Repeat in a separate environment with powerio==0.11.9.
+for version in 0.11.0 0.11.9 0.12.0 0.12.5; do
+  uv run --no-project --with "powerio==$version" python evals/validation/acdc/check_legacy_ir.py /tmp/powerio-acdc-validation/case5_3_he/source.pio.json
+done
 ```
 
-Eight historical raw/nested network shapes must load. The proof reproduces loss
-of an unguarded network field and verifies that `required_capabilities` forces
-rejection on each shape. Current Rust tests exercise actual equipment, capability
-mismatches, malformed declarations, COW edits, explicit subsets and unsupported
-calculation paths.
+Each historical reader accepts eight ordinary shapes and refuses the matching
+shapes containing the regenerated AC/DC record. Each pair uses the historical
+reader's own version header to isolate rejection of the electrical record.

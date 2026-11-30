@@ -30,7 +30,11 @@ pub fn write_matpower(net: &BalancedNetwork) -> String {
 /// everything the neutral model holds, so it itemizes what it leaves out, the
 /// cross-format leg of the fidelity behavior (see [`TextEmission`]).
 pub(crate) fn write_matpower_conversion(net: &BalancedNetwork) -> TextEmission {
-    let mut map = element_map::builder(net, TargetFormat::Matpower);
+    write_matpower_target(net, TargetFormat::Matpower)
+}
+
+pub(super) fn write_matpower_target(net: &BalancedNetwork, target: TargetFormat) -> TextEmission {
+    let mut map = element_map::builder(net, target);
     let text = canonical(net, Some(&mut map));
     TextEmission::new(text, canonical_warnings(net)).with_element_map(map)
 }

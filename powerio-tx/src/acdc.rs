@@ -9,9 +9,6 @@ use powerio_core::ComponentId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// IR readers must implement this capability before accepting this equipment.
-pub const CAPABILITY: &str = "balanced-acdc-equivalent-v1";
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

@@ -16,7 +16,8 @@ for table in ["busdc", "branchdc", "convdc"]
 end
 @assert raw["dcpol"] == fresh["dcpol"]
 document = JSON.parsefile(joinpath(directory,"source.pio.json"))
-e = document["value"]["data"]["ac_dc_equivalent"]
+@assert document["value"]["data"]["type"] == "powerio.BalancedAcDcNetwork"
+e = document["value"]["data"]["value"]["equipment"]
 @assert e["pole_count"] == raw["dcpol"]
 @assert e["base_mva"] == raw["baseMVA"]
 dcids = Dict(b["component"]["local_id"] => b["external_id"] for b in e["buses"])

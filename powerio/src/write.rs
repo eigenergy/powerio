@@ -266,14 +266,9 @@ where
     T: Clone + Into<PioValue>,
 {
     let module = module.clone().map_value(Into::into);
-    let extended = match module.value() {
-        PioValue::BalancedNetwork(n) => n.ac_dc_equivalent().is_some(),
-        PioValue::BalancedOperatingPoint(p) => p.network().ac_dc_equivalent().is_some(),
-        _ => false,
-    };
-    if extended
-        && powerio_tx::format::parse_target_format(format)
-            != Some(powerio_tx::TargetFormat::MatpowerAcDc)
+    if powerio_tx::format::parse_target_format(format)
+        != Some(powerio_tx::TargetFormat::MatpowerAcDc)
+        && contains_ac_dc_equipment(module.value())
     {
         let e = powerio_tx::Error::UnsupportedAcDc;
         return Err(Error::new(e.code(), e.to_string()));
@@ -904,6 +899,29 @@ fn emit_contingency_file(
         vec![artifact],
         Vec::new(),
     )
+}
+
+fn contains_ac_dc_equipment(value: &PioValue) -> bool {
+    let network = match value {
+        PioValue::BalancedNetwork(n) => Some(n),
+        PioValue::BalancedOperatingPoint(p) => Some(p.network()),
+        PioValue::TimeSeries(s) => return s.iter().any(|(_, v)| contains_ac_dc_equipment(v)),
+        PioValue::ScenarioSet(s) => {
+            return s
+                .iter()
+                .any(|entry| contains_ac_dc_equipment(entry.value()));
+        }
+        PioValue::AcOtsInstance(i) => Some(i.network()),
+        PioValue::DcPfSolution(s) => Some(s.network()),
+        PioValue::AcPfSolution(s) => Some(s.network()),
+        PioValue::DcOpfSolution(s) => Some(s.network()),
+        PioValue::AcOpfSolution(s) => Some(s.network()),
+        PioValue::SocwrOpfSolution(s) => Some(s.network()),
+        PioValue::AcScucSolution(s) => Some(s.instance().network()),
+        PioValue::AcOtsSolution(s) => Some(s.network()),
+        _ => balanced_calculation_network(value),
+    };
+    network.is_some_and(|n| n.ac_dc_equivalent().is_some())
 }
 
 fn balanced_calculation_network(value: &PioValue) -> Option<&BalancedNetwork> {

@@ -66,14 +66,12 @@ feasibility. Explicit de-energization disables affected stations. Automatic
 pass-through reduction preserves station buses. Fresh export refuses different
 AC/equivalent MVA bases until a qualified rebasing operation is available.
 
-IR stays version 2. Extended values carry the top-level requirement
-`balanced-acdc-equivalent-v1`, including disabled equipment and nested
-operating points, time series and scenario sets. The reader checks the actual
-value against the requirement, and refuses missing, extra or unknown
-capabilities. Ordinary documents keep their historical shape. Published
-0.11.0 and 0.11.9 readers reject this top-level field; without it they silently
-discard new electrical fields. Published schemas are preserved; the development
-schema is under `pio-ir/2/unreleased` pending release selection.
+IR 0.12.6 wraps every network that declares this equivalent in a
+`"powerio.BalancedAcDcNetwork"` record. Its `value.network` holds the ordinary
+balanced network and `value.equipment` holds the DC declarations. The same
+record appears inside operating points, time series and scenarios. Readers
+that predate the tag reject the record because it has no bare network fields.
+Ordinary networks retain their published representation.
 
 No new C ABI symbols or Julia wrapper release is included. Existing parse/IR
 transport surfaces retain the value, but typed C/Python/Julia equipment access

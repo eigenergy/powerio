@@ -8,6 +8,7 @@ use crate::acdc::{
 use crate::collect::Diagnostics;
 use crate::{BalancedNetwork, BusId, Result};
 use powerio_core::ComponentId;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 const BUS: &str = "busdc_i grid Pdc Vdc basekVdc Vdcmax Vdcmin Cdc";
@@ -36,175 +37,235 @@ fn flag(v: f64) -> Result<bool> {
 fn limits(min: f64, max: f64) -> AcDcLimits {
     AcDcLimits { min, max }
 }
-fn rows(
-    source: &str,
-    assignments: &[Assignment<'_>],
-    names: &[&'static str],
-    columns: &str,
-    optional_area: bool,
+/// DC-specific fields also identify cases whose electrical extensions are unsupported.
+pub(super) fn dc_field(field: &str) -> bool {
+    matches!(
+        field,
+        "dcpol"
+            | "busdc"
+            | "dcbus"
+            | "branchdc"
+            | "dcbranch"
+            | "convdc"
+            | "dcconv"
+            | "gendc"
+            | "pfc"
+            | "dcr"
+            | "Pacset"
+            | "busdc_ne"
+            | "branchdc_ne"
+            | "convdc_ne"
+            | "switchdc"
+            | "dcswitch"
+    )
+}
+
+fn unique<'a>(
+    assignments: &[Assignment<'a>],
+    names: &[&str],
     warnings: &mut Diagnostics,
-) -> Result<Option<Vec<Vec<f64>>>> {
-    let found: Vec<_> = assignments
+) -> Result<Option<Assignment<'a>>> {
+    let mut matches = assignments
         .iter()
-        .filter(|a| names.contains(&a.field))
-        .collect();
-    if found.len() > 1 {
+        .copied()
+        .filter(|a| names.contains(&a.field));
+    let first = matches.next();
+    if let Some(duplicate) = matches.next() {
+        warnings.enter_record(duplicate.start, duplicate.range().1);
         return Err(invalid(format!(
             "duplicate or conflicting aliases for {}",
             names[0]
         )));
     }
-    let Some(a) = found.first() else {
-        return Ok(None);
+    Ok(first)
+}
+
+fn rhs(a: Assignment<'_>) -> &str {
+    let first = a.text.lines().next().unwrap_or_default();
+    super::tokens::comment_split(first)
+        .0
+        .split_once('=')
+        .expect("located assignment")
+        .1
+        .trim()
+}
+
+fn table<T>(
+    source: &str,
+    assignment: Option<Assignment<'_>>,
+    columns: &str,
+    optional_area: bool,
+    warnings: &mut Diagnostics,
+    decode: impl Fn(&[f64], usize) -> Result<T>,
+) -> Result<Vec<T>> {
+    let Some(a) = assignment else {
+        return Ok(Vec::new());
     };
-    // Headers describe a fixed electrical layout; they cannot redefine it.
+    warnings.enter_record(a.start, a.range().1);
+    let last = super::tokens::comment_split(a.text.lines().next_back().unwrap_or_default()).0;
+    if !rhs(a).starts_with('[')
+        || !last
+            .split_once(']')
+            .is_some_and(|(_, tail)| matches!(tail.trim(), "" | ";"))
+    {
+        return Err(invalid(format!(
+            "mpc.{} requires a complete literal matrix",
+            a.field
+        )));
+    }
     let header = source[..a.start]
         .lines()
         .rev()
         .take_while(|l| l.trim().is_empty() || l.trim().starts_with('%'))
-        .find_map(|l| {
-            l.split_once("%column_names%")
-                .map(|(_, h)| h.split_whitespace().collect::<Vec<_>>())
-        });
-    let expected: Vec<_> = columns.split_whitespace().collect();
-    let mut width = expected.len();
-    if let Some(h) = header {
-        if optional_area && h.last() == Some(&"area") && h[..h.len() - 1] == expected {
+        .find_map(|l| l.split_once("%column_names%").map(|(_, h)| h));
+    let mut width = columns.split_whitespace().count();
+    if let Some(header) = header {
+        if header.split_whitespace().eq(columns.split_whitespace()) {
+            // The baseline layout.
+        } else if optional_area
+            && header
+                .split_whitespace()
+                .eq(columns.split_whitespace().chain(["area"]))
+        {
             width += 1;
-        } else if h != expected {
+        } else {
             return Err(invalid(format!("unsupported {} column header", a.field)));
         }
     }
     let mut result = Vec::new();
-    matlab::for_each_matrix_row(a.text, a.start, names[0], warnings, |row, _| {
+    matlab::for_each_matrix_row(a.text, a.start, a.field, warnings, |row, i| {
         if row.len() != width || row.iter().any(|v| !v.is_finite()) {
             return Err(invalid(format!(
-                "{} requires {width} finite columns (area requires a header), got {}",
+                "{} requires {width} finite columns, got {}",
                 a.field,
                 row.len()
             )));
         }
-        result.push(row.to_vec());
+        result.push(decode(row, i)?);
         Ok(())
     })?;
-    Ok(Some(result))
+    Ok(result)
 }
 
 pub(super) fn read(
     source: &str,
     assignments: &[Assignment<'_>],
     net: &mut BalancedNetwork,
+    explicit: bool,
     warnings: &mut Diagnostics,
 ) -> Result<()> {
+    if !explicit && !assignments.iter().any(|a| dc_field(a.field)) {
+        return Ok(());
+    }
+    // A fresh export can reproduce only the electrical tables of this profile.
     for a in assignments {
-        if a.field.ends_with("_ne") || matches!(a.field, "gendc" | "pfc" | "dcr" | "Pacset") {
+        if !matches!(
+            a.field,
+            "busdc"
+                | "dcbus"
+                | "branchdc"
+                | "dcbranch"
+                | "convdc"
+                | "dcconv"
+                | "dcpol"
+                | "version"
+                | "baseMVA"
+                | "bus"
+                | "gen"
+                | "branch"
+                | "gencost"
+                | "dcline"
+                | "dclinecost"
+                | "storage"
+                | "areas"
+                | "bus_name"
+                | "gentype"
+                | "genfuel"
+        ) {
+            warnings.enter_record(a.start, a.range().1);
             return Err(invalid(format!(
-                "unsupported electrical extension {}",
+                "unsupported MATPOWER AC/DC extension {}",
                 a.field
             )));
         }
     }
-    let buses = rows(
-        source,
-        assignments,
-        &["busdc", "dcbus"],
-        BUS,
-        true,
-        warnings,
-    )?;
-    let branches = rows(
-        source,
-        assignments,
-        &["branchdc", "dcbranch"],
-        BRANCH,
-        false,
-        warnings,
-    )?;
-    let converters = rows(
-        source,
-        assignments,
-        &["convdc", "dcconv"],
-        CONVERTER,
-        false,
-        warnings,
-    )?;
-    let poles: Vec<_> = assignments.iter().filter(|a| a.field == "dcpol").collect();
-    if poles.len() > 1 {
-        return Err(invalid("duplicate dcpol"));
-    }
-    if buses.is_none() && branches.is_none() && converters.is_none() && poles.is_empty() {
+    let bus = unique(assignments, &["busdc", "dcbus"], warnings)?;
+    let branch = unique(assignments, &["branchdc", "dcbranch"], warnings)?;
+    let station = unique(assignments, &["convdc", "dcconv"], warnings)?;
+    let poles = unique(assignments, &["dcpol"], warnings)?;
+    let buses = table(source, bus, BUS, true, warnings, |r, _| dc_bus(r))?;
+    let branches = table(source, branch, BRANCH, false, warnings, dc_branch)?;
+    let stations = table(source, station, CONVERTER, false, warnings, converter)?;
+    let nonempty = !(buses.is_empty() && branches.is_empty() && stations.is_empty());
+    if !nonempty && poles.is_none() {
         return Ok(());
     }
-    let pole_count = poles
-        .first()
-        .map(|a| matlab::scalar_from_assignment(a.text, "dcpol"))
-        .transpose()?
-        .flatten();
-    let nonempty = [&buses, &branches, &converters]
-        .iter()
-        .any(|t| t.as_ref().is_some_and(|r| !r.is_empty()));
-    if !nonempty && pole_count.is_none() {
-        return Ok(());
-    }
-    let pole_count = match pole_count {
-        Some(1.0) => 1,
-        Some(2.0) => 2,
-        _ => return Err(invalid("matpower-acdc requires explicit dcpol = 1 or 2")),
-    };
-    if nonempty && (buses.is_none() || converters.is_none() || branches.is_none()) {
+    if nonempty && (bus.is_none() || station.is_none() || branch.is_none()) {
         return Err(invalid(
             "nonempty AC/DC profile requires busdc, convdc and branchdc (possibly empty)",
         ));
     }
-    let mut equipment = BalancedAcDcEquipment {
+    let poles = poles.ok_or_else(|| invalid("matpower-acdc requires explicit dcpol = 1 or 2"))?;
+    warnings.enter_record(poles.start, poles.range().1);
+    let scalar = rhs(poles);
+    let pole_count = match scalar
+        .strip_suffix(';')
+        .unwrap_or(scalar)
+        .trim()
+        .parse::<f64>()
+    {
+        Ok(1.0) => 1,
+        Ok(2.0) => 2,
+        _ => return Err(invalid("matpower-acdc requires literal dcpol = 1 or 2")),
+    };
+    warnings.leave_record();
+    net.set_ac_dc_equivalent(Some(BalancedAcDcEquipment {
         base_mva: net.base_mva(),
         pole_count,
-        buses: Vec::new(),
-        branches: Vec::new(),
-        stations: Vec::new(),
-    };
-    for r in buses.unwrap_or_default() {
-        let external_id = integer(r[0])?;
-        equipment.buses.push(DcEquivalentBus {
-            component: id("dc_equivalent_bus", external_id),
-            external_id,
-            source_grid: integer(r[1])?,
-            withdrawal_mw: r[2],
-            initial_voltage_pu: r[3],
-            base_kv: r[4],
-            voltage_limits_pu: limits(r[6], r[5]),
-            capacitance_pu: r[7],
-            area: r.get(8).copied().map(integer).transpose()?,
-        });
-    }
-    for (i, r) in branches.unwrap_or_default().iter().enumerate() {
-        equipment.branches.push(DcEquivalentBranch {
-            component: id("dc_equivalent_branch", i + 1),
-            from: id("dc_equivalent_bus", integer(r[0])?),
-            to: id("dc_equivalent_bus", integer(r[1])?),
-            resistance_pu: r[2],
-            inductance_pu_per_second: r[3],
-            capacitance_pu_seconds: r[4],
-            ratings_mw: [r[5], r[6], r[7]],
-            in_service: flag(r[8])?,
-        });
-    }
-    for (i, r) in converters.unwrap_or_default().iter().enumerate() {
-        equipment.stations.push(converter(r, i)?);
-    }
-    net.set_ac_dc_equivalent(Some(equipment))?;
+        buses,
+        branches,
+        stations,
+    }))?;
+    *net.source_format_mut() = crate::SourceFormat::MatpowerAcDc;
     Ok(())
+}
+
+fn dc_bus(r: &[f64]) -> Result<DcEquivalentBus> {
+    let external_id = integer(r[0])?;
+    Ok(DcEquivalentBus {
+        component: id("dc_equivalent_bus", external_id),
+        external_id,
+        source_grid: integer(r[1])?,
+        withdrawal_mw: r[2],
+        initial_voltage_pu: r[3],
+        base_kv: r[4],
+        voltage_limits_pu: limits(r[6], r[5]),
+        capacitance_pu: r[7],
+        area: r.get(8).copied().map(integer).transpose()?,
+    })
+}
+
+fn dc_branch(r: &[f64], i: usize) -> Result<DcEquivalentBranch> {
+    Ok(DcEquivalentBranch {
+        component: id("dc_equivalent_branch", i + 1),
+        from: id("dc_equivalent_bus", integer(r[0])?),
+        to: id("dc_equivalent_bus", integer(r[1])?),
+        resistance_pu: r[2],
+        inductance_pu_per_second: r[3],
+        capacitance_pu_seconds: r[4],
+        ratings_mw: [r[5], r[6], r[7]],
+        in_service: flag(r[8])?,
+    })
 }
 
 // Bases are declaration identities, not computed approximate quantities.
 #[allow(clippy::float_cmp)]
 pub(crate) fn write(net: &BalancedNetwork) -> Result<super::super::TextEmission> {
-    let mut result = super::writer::write_matpower_conversion(net);
+    let target = super::super::TargetFormat::MatpowerAcDc;
     let Some(e) = net.ac_dc_equivalent() else {
-        return Ok(result);
+        return Ok(super::writer::write_matpower_target(net, target));
     };
     e.validate(net)?;
-    writeln!(result.text, "\nmpc.dcpol = {};", e.pole_count).unwrap();
     if e.base_mva != net.base_mva() {
         return Err(invalid(
             "fresh MATPOWER AC/DC output requires equal source and network MVA bases",
@@ -216,6 +277,8 @@ pub(crate) fn write(net: &BalancedNetwork) -> Result<super::super::TextEmission>
             "DC area column cannot represent a mix of absent and present areas",
         ));
     }
+    let mut result = super::writer::write_matpower_target(net, target);
+    writeln!(result.text, "\nmpc.dcpol = {};", e.pole_count).unwrap();
     writeln!(
         result.text,
         "%column_names% {BUS}{}\nmpc.busdc = [",
@@ -242,19 +305,17 @@ pub(crate) fn write(net: &BalancedNetwork) -> Result<super::super::TextEmission>
         result.text.push_str(";\n");
     }
     writeln!(result.text, "];\n%column_names% {BRANCH}\nmpc.branchdc = [").unwrap();
-    let bus_id = |id: &ComponentId| {
-        e.buses
-            .iter()
-            .find(|b| &b.component == id)
-            .expect("validated reference")
-            .external_id
-    };
+    let bus_ids: HashMap<_, _> = e
+        .buses
+        .iter()
+        .map(|b| (&b.component, b.external_id))
+        .collect();
     for b in &e.branches {
         writeln!(
             result.text,
             "{} {} {} {} {} {} {} {} {};",
-            bus_id(&b.from),
-            bus_id(&b.to),
+            bus_ids[&b.from],
+            bus_ids[&b.to],
             b.resistance_pu,
             b.inductance_pu_per_second,
             b.capacitance_pu_seconds,
@@ -271,7 +332,7 @@ pub(crate) fn write(net: &BalancedNetwork) -> Result<super::super::TextEmission>
     )
     .unwrap();
     for c in &e.stations {
-        write_converter(&mut result.text, c, bus_id(&c.dc_bus))?;
+        write_converter(&mut result.text, c, bus_ids[&c.dc_bus])?;
     }
     result.text.push_str("];\n");
     Ok(result)

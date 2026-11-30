@@ -25,6 +25,9 @@ tests/data/dist/** linguist-vendored
 # intentionally CRLF (the format's native DOS line ending) and stay CRLF. #72.
 tests/data/** -text
 
+# Preserve the verbatim upstream PGLib-HVDC license notice.
+tests/data/pglib-hvdc/LICENSE -whitespace
+
 # UCTE-DEF uses fixed columns and meaningful trailing padding.
 tests/data/ucte/*.uct -whitespace
 

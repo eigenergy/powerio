@@ -4,7 +4,7 @@
 use std::path::Path;
 
 const SCHEMA_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/schema");
-const CURRENT_SCHEMA: &str = "pio-ir/0.12.5/schema.json";
+const CURRENT_SCHEMA: &str = "pio-ir/0.12.6/schema.json";
 
 /// The schema files 0.11 releases published, all for documents stating the
 /// integer version 2. This build reads those documents.
@@ -663,6 +663,27 @@ fn assert_reads_documents_of(earlier: &str) {
             );
         } else if name == "DistLoadVoltageModel" {
             assert_additive_load_laws(earlier, definition, &current_defs[name]);
+        } else if name == "BalancedNetwork" {
+            let alternatives = current_defs[name]["anyOf"].as_array().unwrap();
+            assert_eq!(alternatives.len(), 2);
+            assert_eq!(
+                &alternatives[0], definition,
+                "{earlier}: historical AC body"
+            );
+            assert_eq!(&current_defs["BalancedNetworkBody"], definition);
+            assert_eq!(alternatives[1]["$ref"], "#/$defs/AcDcNetworkWire");
+            assert_eq!(
+                current_defs["AcDcNetworkTag"]["enum"],
+                serde_json::json!(["powerio.BalancedAcDcNetwork"])
+            );
+            assert_eq!(
+                current_defs["AcDcNetworkWire"]["required"],
+                serde_json::json!(["type", "value"])
+            );
+            assert_eq!(
+                current_defs["AcDcNetworkFields"]["required"],
+                serde_json::json!(["network", "equipment"])
+            );
         } else if name == "MulticonductorNetwork" {
             assert_located_network_schema_preserved(earlier, definition, &current_defs);
         } else if name == "VoltageSource" {

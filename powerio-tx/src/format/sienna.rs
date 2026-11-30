@@ -748,6 +748,7 @@ pub(super) fn read(
     let frequency = optional(root, "frequency", 60.0)?;
     positive(frequency, "frequency")?;
     let net = BalancedNetwork::from_tables(BalancedNetworkTables {
+        ac_dc_equivalent: None,
         name: root
             .get("name")
             .and_then(Value::as_str)

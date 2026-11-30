@@ -21,6 +21,7 @@ mod output;
 mod records;
 mod scenario;
 mod source;
+mod tagged;
 mod time_series;
 pub mod union_find;
 mod validation;
@@ -83,7 +84,8 @@ pub mod limits {
 /// commit goes through [`Destination`]. `ElementMapBuilder` records the rows
 /// a writer writes; the balanced writers in `powerio-tx` and the facade's IR
 /// serializer build one, and only the finished [`ElementMap`] reaches users,
-/// so its signature may change. All three stay a single hidden seam:
+/// so its signature may change. `tagged_record` streams tagged network bodies.
+/// These helpers stay a single hidden seam:
 /// unstable, never re-exported by the facade, and not accepted or returned
 /// by any public PowerIO operation.
 #[doc(hidden)]
@@ -96,6 +98,8 @@ pub mod __implementation {
     /// Commit an already staged file onto its destination without
     /// materializing the artifact in memory first.
     pub use crate::output::__commit_staged_file;
+
+    pub use crate::tagged::tagged_record;
 
     /// Record the rows a writer writes into an element map.
     pub use crate::element_map::ElementMapBuilder;
@@ -137,7 +141,7 @@ mod tests {
     /// `__implementation` the comment does not name, would go unnoticed
     /// without this: `__implementation` must be the crate's only top level
     /// `#[doc(hidden)]` item, and its own direct items must be exactly the
-    /// three the comment names.
+    /// four the comment names.
     #[test]
     fn hidden_root_items_match_the_implementation_module_note() {
         let source = include_str!("lib.rs");
@@ -180,6 +184,7 @@ mod tests {
             vec![
                 "pub mod nonfinite {".to_owned(),
                 "pub use crate::output::__commit_staged_file;".to_owned(),
+                "pub use crate::tagged::tagged_record;".to_owned(),
                 "pub use crate::element_map::ElementMapBuilder;".to_owned(),
             ],
             "__implementation's direct items no longer match the audit note above it"

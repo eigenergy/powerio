@@ -217,6 +217,12 @@ fn parse_float(tok: &[u8]) -> Option<f64> {
 fn leak_field(field: &str) -> &'static str {
     match field {
         "baseMVA" => "baseMVA",
+        "busdc" => "busdc",
+        "dcbus" => "dcbus",
+        "branchdc" => "branchdc",
+        "dcbranch" => "dcbranch",
+        "convdc" => "convdc",
+        "dcconv" => "dcconv",
         "bus" => "bus",
         "branch" => "branch",
         "dcline" => "dcline",

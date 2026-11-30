@@ -484,37 +484,27 @@ pub fn parse_with_json_class(
             // Record the detected format on the retained source before the
             // common constructor builds descriptors and the coarse root
             // source map. RAWX aliases normalize to the one public token.
-            let source = if network.ac_dc_equivalent().is_some() {
-                source.with_format(
-                    powerio_core::FormatId::new("matpower-acdc").expect("static format"),
-                )
+            let canonical = if network.source_format() == SourceFormat::MatpowerAcDc {
+                Some("matpower-acdc")
             } else if is_rawx {
-                source.with_format(
-                    powerio_core::FormatId::new("psse-rawx")
-                        .expect("the canonical RAWX token is valid"),
-                )
+                Some("psse-rawx")
             } else if is_jiidm {
-                source.with_format(
-                    powerio_core::FormatId::new("jiidm")
-                        .expect("the canonical JIIDM token is valid"),
-                )
+                Some("jiidm")
             } else if is_xiidm {
-                source.with_format(
-                    powerio_core::FormatId::new("xiidm")
-                        .expect("the canonical XIIDM token is valid"),
-                )
+                Some("xiidm")
             } else if is_cgmes {
-                source.with_format(
-                    powerio_core::FormatId::new("cgmes")
-                        .expect("the canonical CGMES token is valid"),
-                )
-            } else if source.format().is_some() {
-                source
+                Some("cgmes")
             } else {
-                match powerio_core::FormatId::new(network.source_format().name()) {
-                    Ok(format) => source.with_format(format),
-                    Err(_) => source,
-                }
+                source
+                    .format()
+                    .is_none()
+                    .then(|| network.source_format().name())
+            };
+            let source = match canonical {
+                Some(token) => source.with_format(
+                    powerio_core::FormatId::new(token).expect("canonical format token"),
+                ),
+                None => source,
             };
             let mut module = PioModule::parsed(network, source, warnings.into_records())?;
             if let Some((namespace, document)) = extension {
@@ -754,7 +744,7 @@ fn parse_to_network(
     let net = read_source(text, fmt, stem, warnings)?;
     if from.is_some_and(|f| {
         routing::parse_transmission_format(f) == Some(TransmissionFormat::Matpower)
-    }) && net.require_no_ac_dc_equivalent().is_err()
+    }) && net.network.ac_dc_equivalent().is_some()
     {
         return Err(crate::acdc::invalid(
             "extended MATPOWER input requires matpower-acdc or automatic detection",
@@ -794,9 +784,12 @@ fn read_source(
 ) -> Result<ParsedNetwork> {
     let mut extension = None;
     let net = match fmt {
-        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => {
-            matpower::parse_matpower_source(text, name_hint, warnings)
-        }
+        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => matpower::parse_matpower_source(
+            text,
+            name_hint,
+            fmt == TargetFormat::MatpowerAcDc,
+            warnings,
+        ),
         TargetFormat::PowerModelsJson => {
             powermodels::parse_powermodels_json_source(text, name_hint, warnings)
         }
@@ -1010,7 +1003,7 @@ pub(crate) fn reject_empty_case(net: &BalancedNetwork, format: &'static str) -> 
 /// every alias through [`routing::parse_transmission_format`] so it
 /// cannot drift from the matcher. `pypsa-csv` names a directory source and
 /// `pwb` a binary one; every other name reads file and memory sources alike.
-pub const SOURCE_FORMAT_NAMES: &str = "matpower/m, powermodels-json/powermodels/pm, \
+pub const SOURCE_FORMAT_NAMES: &str = "matpower/m, matpower-acdc, powermodels-json/powermodels/pm, \
      egret-json/egret, psse/raw, psse34, psse35, psse-rawx/rawx, powerworld/aux, \
      pandapower-json/pandapower/pp, pslf/epc, pypsa-csv/pypsa, pwb, goc3-json/goc3, \
      surge-json/surge, ravens-json/ravens/mg-ravens, opfdata-json/opfdata/gridopt, xiidm/iidm, \
@@ -1290,14 +1283,17 @@ fn sincal_source_omitted(net: &BalancedNetwork) -> Option<Diagnostic> {
     ))
 }
 
+fn check_acdc_target(net: &BalancedNetwork, format: TargetFormat) -> Result<()> {
+    if net.ac_dc_equivalent().is_some() && format != TargetFormat::MatpowerAcDc {
+        return Err(Error::UnsupportedAcDc);
+    }
+    Ok(())
+}
+
 /// Serialize a typed network to `format` with no source echo.
 pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Result<TextEmission> {
     net.check_thermal_limits()?;
-    if net.ac_dc_equivalent().is_some() && format != TargetFormat::MatpowerAcDc {
-        return Err(crate::acdc::invalid(
-            "target cannot represent AC/DC equipment; an explicit qualified projection is required",
-        ));
-    }
+    check_acdc_target(net, format)?;
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
         TargetFormat::EgretJson => write_egret_json(net),
@@ -1353,7 +1349,7 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
 /// Shared post-writer checks for scalar and time-series canonical emission.
 fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
     let legacy_family = match format {
-        TargetFormat::Matpower => Some(&codes::EMIT_MATPOWER),
+        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
         TargetFormat::PowerModelsJson => Some(&codes::EMIT_POWERMODELS),
         TargetFormat::Psse { .. } | TargetFormat::PsseRawx => Some(&codes::EMIT_PSSE),
         TargetFormat::PowerWorld => Some(&codes::EMIT_POWERWORLD),
@@ -1453,9 +1449,7 @@ pub fn emit_with_options(
     options: &EmitOptions,
     destination: powerio_core::Destination,
 ) -> std::result::Result<powerio_core::EmitResult, powerio_core::Error> {
-    if module.value().ac_dc_equivalent().is_some() && format != TargetFormat::MatpowerAcDc {
-        return Err(core_error(Error::UnsupportedAcDc));
-    }
+    check_acdc_target(module.value(), format).map_err(core_error)?;
     if format == TargetFormat::Cgmes
         && options.is_default()
         && let Some(source) = module.source()
@@ -2712,6 +2706,7 @@ mod tests {
         // with no parse_file arm (datasets go through the read_dir surface).
         for format in [
             TF::Matpower,
+            TF::MatpowerAcDc,
             TF::PowerModelsJson,
             TF::EgretJson,
             TF::Psse,
@@ -2944,6 +2939,7 @@ mpc.branch = [
         // Every writable source format must resolve.
         for (sf, want) in [
             (SourceFormat::Matpower, TargetFormat::Matpower),
+            (SourceFormat::MatpowerAcDc, TargetFormat::MatpowerAcDc),
             (SourceFormat::PowerModelsJson, TargetFormat::PowerModelsJson),
             (SourceFormat::EgretJson, TargetFormat::EgretJson),
             (SourceFormat::Psse, TargetFormat::Psse { rev: 33 }),
