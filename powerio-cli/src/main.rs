@@ -71,6 +71,9 @@ struct SincalCliOptions {
     /// retain across all its objects [default: 4194304].
     #[arg(long, value_name = "COUNT")]
     dss_max_properties: Option<usize>,
+    /// OpenDSS feeder supplying neutral conductors missing from a matching MG-RAVENS file.
+    #[arg(long = "neutral-conductors-from", value_name = "OPENDSS_FILE")]
+    ravens_opendss: Option<PathBuf>,
 }
 
 impl SincalCliOptions {
@@ -82,11 +85,13 @@ impl SincalCliOptions {
             && !self.sincal_assume_inactive_source_controls
             && self.dss_max_include_bytes.is_none()
             && self.dss_max_properties.is_none()
+            && self.ravens_opendss.is_none()
     }
 
     fn options(&self, from: Option<FormatArg>) -> anyhow::Result<powerio::ParseOptions> {
         let mut options = parse_options(from.map(FormatArg::name))?;
         options.acquisition_root.clone_from(&self.acquisition_root);
+        options.ravens_opendss.clone_from(&self.ravens_opendss);
         if self.dss_max_include_bytes.is_some() || self.dss_max_properties.is_some() {
             let mut limits = powerio::dist::DssReadLimits::default();
             if let Some(bytes) = self.dss_max_include_bytes {

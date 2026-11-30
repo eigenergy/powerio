@@ -113,7 +113,7 @@ fn cell(
         })).collect::<Vec<_>>(),
         "verification": {
             "byte_echo_exact": cell.echo_exact,
-            "limitations": cell.verification_notes.iter().map(|(case, note)| json!({"case": case, "note": sanitize_report_text(note)})).collect::<Vec<_>>(),
+            "limitations": cell.verification_notes.iter().map(|note| json!({"case": note.case, "note": sanitize_report_text(&note.detail)})).collect::<Vec<_>>(),
             "independent_consumer": "not_run_by_this_suite"
         }
     })

@@ -409,6 +409,18 @@ the difference of the exporter's 1609.3 m mile; the same conductors stated
 completely, neutral included, match OpenDSS to 1e-13 of each matrix's
 largest entry.
 
+For an MG-RAVENS JSON file with a matching OpenDSS feeder, supply the original
+conductor assignments with the conversion command.
+
+```sh
+powerio convert IEEE13_Assets.json --neutral-conductors-from IEEE13_Assets.dss --to bmopf-json -o feeder.json
+```
+
+The reader matches the line name, both endpoints and their phase order, length,
+spacing and conductor positions before using a missing neutral. It reports the
+line, position and OpenDSS conductor name for each assignment. The phase
+conductor properties still come from the JSON.
+
 Without a `BaseFrequency`, distribution CIM reads at 60 Hz in both CIM16 and
 CIM100, with a `READ.CIM_DIST.VALUE_DEFAULTED` finding. The namespace identifies
 the schema, not the grid's operating frequency; state `BaseFrequency` for 50 Hz

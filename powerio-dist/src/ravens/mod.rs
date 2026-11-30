@@ -43,6 +43,28 @@ pub(crate) mod read;
 mod source;
 mod write;
 
+/// Parse a distribution MG-RAVENS file using the explicitly supplied OpenDSS
+/// feeder to identify missing neutrals. Only matching lines and positions
+/// supply conductors. The module retains the original RAVENS source.
+///
+/// # Errors
+/// Either input cannot be read or the RAVENS input has an invalid profile.
+pub fn parse_with_opendss(
+    source: powerio_core::Source,
+    opendss: &powerio_core::Source,
+    limits: crate::DssReadLimits,
+) -> Result<powerio_core::PioModule<crate::MulticonductorNetwork>, powerio_core::Error> {
+    let companion =
+        crate::dss::geometry::companion::Companion::read(opendss, limits).map_err(|err| {
+            powerio_core::Error::new(err.code(), err.to_string()).with_source(opendss.clone())
+        })?;
+    crate::convert::parse_configured(
+        source.with_format(powerio_core::FormatId::new("ravens-json")?),
+        limits,
+        Some(&companion),
+    )
+}
+
 pub(crate) use write::emit_ravens_json_text;
 
 /// Extras key carrying an imported `IdentifiedObject.mRID`. Prefixed like

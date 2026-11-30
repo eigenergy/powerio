@@ -530,6 +530,61 @@ fn ravens_line_impedances_match_opendss() {
 /// That neutral's effect on the phase impedance is unknown, so the segment
 /// is refused with the position named, never computed without it.
 #[test]
+fn an_explicit_opendss_companion_supplies_only_matching_missing_neutrals() {
+    let text = ravens(true).replace("s601", "601").replace("s607", "607");
+    let read = |dss: &str| {
+        let source =
+            powerio_core::Source::from_memory("grid.json", text.as_bytes().to_vec()).unwrap();
+        let companion =
+            powerio_core::Source::from_memory("feeder.dss", dss.as_bytes().to_vec()).unwrap();
+        powerio_dist::ravens::parse_with_opendss(
+            source,
+            &companion,
+            powerio_dist::DssReadLimits::default(),
+        )
+        .unwrap()
+    };
+    let module = read(DSS);
+    let assignments: Vec<_> = module
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code() == "READ.RAVENS_DIST.NEUTRAL_FROM_OPENDSS")
+        .map(powerio_core::Diagnostic::message)
+        .collect();
+    assert_eq!(assignments.len(), 2);
+    assert!(
+        assignments
+            .iter()
+            .any(|d| d.contains("position 2 = CU_1/0"))
+    );
+    assert!(
+        assignments
+            .iter()
+            .any(|d| d.contains("position 4 = ACSR_4/0"))
+    );
+    assert_matches(module.value(), "oh", &OVERHEAD);
+    assert_matches(module.value(), "ts", &TAPE_SHIELD);
+    assert_matches(module.value(), "cn", &CONCENTRIC_NEUTRAL);
+
+    for (wrong, expected) in [
+        (DSS.replace("Bus2=a.1.2.3", "Bus2=c.1.2.3"), "endpoints"),
+        (DSS.replace("Bus2=a.1.2.3", "Bus2=a.2.1.3"), "phase order"),
+        (DSS.replace("28 28 28 24", "28 28 28 22"), "coordinates"),
+        (DSS.replace("Length=1000", "Length=900"), "length"),
+    ] {
+        let module = read(&wrong);
+        assert!(!module.value().lines().iter().any(|line| line.name == "oh"));
+        assert!(
+            module
+                .diagnostics()
+                .iter()
+                .any(|d| d.message().contains(expected))
+        );
+        assert_matches(module.value(), "ts", &TAPE_SHIELD);
+    }
+}
+
+#[test]
 fn an_unstated_neutral_wire_is_refused_with_its_position() {
     let net = parse_str(&cim(true), "cim-dist").unwrap();
     let refused: Vec<&String> = net
