@@ -51,6 +51,7 @@ CRATES = (
     "powerio-dist",
     "powerio-tnd",
     "powerio-prob",
+    "powerio-study",
     "powerio-synth",
     "powerio-matrix",
     "powerio",

@@ -220,6 +220,12 @@ pub use powerio_prob::{
     evaluate_lindist3flow_pf_limits,
 };
 
+/// Typed study graph, deterministic plan compiler, and backend execution interface.
+pub use powerio_study::{
+    ArtifactKind, CompiledStudy, StudyBackend, StudyError, StudyExecutionError, StudyOperation,
+    StudyPlan, StudyResults, StudyStep, StudyStepId,
+};
+
 /// Matrix and graph data, re-exported from `powerio-matrix` under the
 /// `matrix` feature. Matrix construction is never a parse result, so the
 /// facade's automatic parsing and [`PioValue`] do not change with this
