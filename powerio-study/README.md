@@ -12,27 +12,27 @@ this crate defines the shared interface between study stages.
 use powerio_study::{StudyOperation, StudyPlan};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut plan = StudyPlan::new();
-plan.add_step("import", StudyOperation::ImportNetwork, vec![])?;
-plan.add_step(
-    "normalize",
-    StudyOperation::NormalizeNetwork,
-    vec!["import".into()],
-)?;
-plan.add_step(
-    "admittance",
-    StudyOperation::BuildAdmittance,
-    vec!["normalize".into()],
-)?;
-plan.add_step(
-    "power-flow",
-    StudyOperation::SolvePowerFlow,
-    vec!["admittance".into()],
-)?;
+    let mut plan = StudyPlan::new();
+    plan.add_step("import", StudyOperation::ImportNetwork, vec![])?;
+    plan.add_step(
+        "normalize",
+        StudyOperation::NormalizeNetwork,
+        vec!["import".into()],
+    )?;
+    plan.add_step(
+        "admittance",
+        StudyOperation::BuildAdmittance,
+        vec!["normalize".into()],
+    )?;
+    plan.add_step(
+        "power-flow",
+        StudyOperation::SolvePowerFlow,
+        vec!["admittance".into()],
+    )?;
 
-let compiled = plan.compile()?;
-assert_eq!(compiled.len(), 4);
-Ok(())
+    let compiled = plan.compile()?;
+    assert_eq!(compiled.len(), 4);
+    Ok(())
 }
 ```
 
