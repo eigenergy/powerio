@@ -5,7 +5,7 @@
  viewBox="0.00 0.00 1060.00 540.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 536)">
 <title>powerio_architecture</title>
-<polygon fill="#f4f6f8" stroke="none" points="-4,4 -4,-536 873.88,-536 873.88,4 -4,4"/>
+<polygon fill="#f4f6f8" stroke="none" points="-4,4 -4,-536 1056,-536 1056,4 -4,4"/>
 <g id="clust1" class="cluster">
 <title>cluster_consumers</title>
 <polygon fill="#f4f6f8" stroke="#a0aec0" points="8,-63 8,-142.25 286,-142.25 286,-63 8,-63"/>
