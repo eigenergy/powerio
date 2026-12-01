@@ -44,6 +44,7 @@ powerio-tnd.workspace = true
 powerio-dist = { workspace = true, default-features = false }
 powerio-matrix = { workspace = true, optional = true }
 powerio-prob = { workspace = true }
+powerio-study.workspace = true
 powerio-tx = { workspace = true, default-features = false }
 schemars = { workspace = true, optional = true }
 bytes = { version = "1.9", optional = true }

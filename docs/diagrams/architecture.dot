@@ -37,6 +37,7 @@ digraph powerio_architecture {
     "powerio-tnd" [label = "powerio-tnd\nIntegratedNetwork + transforms\nSINCAL adapters"];
 
     "powerio-archive" [label = "powerio-archive\nbounded ZIP transport"];
+    "powerio-study" [label = "powerio-study\nstudy DAG, validation,\nbackend orchestration"];
     "powerio-archive" -> "powerio-core";
 "powerio" -> "powerio-archive";
 "powerio-tx" -> "powerio-archive";

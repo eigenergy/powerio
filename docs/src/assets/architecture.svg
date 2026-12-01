@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
-<svg width="878pt" height="540pt"
- viewBox="0.00 0.00 878.00 540.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<svg width="1060pt" height="540pt"
+ viewBox="0.00 0.00 1060.00 540.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 536)">
 <title>powerio_architecture</title>
-<polygon fill="#f4f6f8" stroke="none" points="-4,4 -4,-536 873.88,-536 873.88,4 -4,4"/>
+<polygon fill="#f4f6f8" stroke="none" points="-4,4 -4,-536 1056,-536 1056,4 -4,4"/>
 <g id="clust1" class="cluster">
 <title>cluster_consumers</title>
 <polygon fill="#f4f6f8" stroke="#a0aec0" points="8,-63 8,-142.25 286,-142.25 286,-63 8,-63"/>
@@ -259,6 +259,13 @@
 <title>powerio&#45;archive&#45;&gt;powerio&#45;core</title>
 <path fill="none" stroke="#4a5568" d="M710.03,-451.36C697.05,-457.65 682.01,-464.54 668,-470 655.29,-474.95 641.67,-479.71 628.25,-484.09"/>
 <polygon fill="#4a5568" stroke="#4a5568" points="627.45,-480.68 619,-487.07 629.59,-487.34 627.45,-480.68"/>
+</g>
+<g id="node14" class="node">
+<title>powerio-study</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M1044,-342C1044,-342 904,-342 904,-342 898,-342 892,-336 892,-330 892,-330 892,-310 892,-310 892,-304 898,-298 904,-298 904,-298 1044,-298 1044,-298 1050,-298 1056,-304 1056,-310 1056,-310 1056,-330 1056,-330 1056,-336 1050,-342 1044,-342"/>
+<text xml:space="preserve" text-anchor="middle" x="974" y="-327.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio-study</text>
+<text xml:space="preserve" text-anchor="middle" x="974" y="-315.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">study DAG, validation,</text>
+<text xml:space="preserve" text-anchor="middle" x="974" y="-303.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">backend orchestration</text>
 </g>
 </g>
 </svg>
