@@ -187,17 +187,6 @@ impl StudyPlan {
                             step: step.id.clone(),
                             dependency: dependency.clone(),
                         })?;
-                if let Some(expected) = expected {
-                    let actual = producer.output_kind();
-                    if actual != expected {
-                        return Err(StudyError::ArtifactTypeMismatch {
-                            step: step.id.clone(),
-                            dependency: dependency.clone(),
-                            expected,
-                            actual,
-                        });
-                    }
-                }
                 dependents
                     .entry(dependency.clone())
                     .or_default()
@@ -230,6 +219,27 @@ impl StudyPlan {
                 .collect();
             return Err(StudyError::Cycle(cycle));
         }
+
+        // Check artifact compatibility only after graph validation. This
+        // ensures a cyclic graph is reported as a cycle even when its edges
+        // also cannot form a valid artifact pipeline.
+        for step in self.steps.values() {
+            if let Some(expected) = step.operation.input_kind() {
+                for dependency in &step.dependencies {
+                    let producer = &self.steps[dependency];
+                    let actual = producer.output_kind();
+                    if actual != expected {
+                        return Err(StudyError::ArtifactTypeMismatch {
+                            step: step.id.clone(),
+                            dependency: dependency.clone(),
+                            expected,
+                            actual,
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(CompiledStudy { steps: ordered })
     }
 }
