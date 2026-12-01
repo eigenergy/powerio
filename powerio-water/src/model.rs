@@ -458,6 +458,14 @@ pub struct HydraulicOptions {
     pub accuracy: f64,
     /// `UNBALANCED`: what EPANET does when `trials` run out.
     pub unbalanced: Unbalanced,
+    /// `CHECKFREQ`: EPANET checks pump, check valve and tank-link statuses
+    /// every this many trials.
+    pub check_freq: u32,
+    /// `MAXCHECK`: the trial after which those checks wait for convergence.
+    pub max_check: u32,
+    /// `DAMPLIMIT`: the relative flow change below which EPANET damps each
+    /// flow update to 0.6 of its step; `0` never damps.
+    pub damp_limit: f64,
     /// `PRESSURE`: the units pressures are stated in, when the file names
     /// them (see [`HydraulicOptions::pressure_to_m`]).
     pub pressure_units: Option<PressureUnits>,
@@ -521,6 +529,9 @@ impl Default for HydraulicOptions {
             trials: 200,
             accuracy: 0.001,
             unbalanced: Unbalanced::Stop,
+            check_freq: 2,
+            max_check: 10,
+            damp_limit: 0.0,
             pressure_units: None,
         }
     }

@@ -136,6 +136,10 @@ pub enum LinkLaw {
     /// speed, flows increasing and heads decreasing), extended along its
     /// end segments ([`curve_segment`]); `s` is the relative speed.
     PumpTable { points: Vec<(f64, f64)>, speed: f64 },
+    /// A constant-power pump (EPANET's `POWER`): `h_to - h_from = k / q`,
+    /// `q > 0`, with `k` (m⁴/s) from EPANET's own constant, its power, and
+    /// its speed cubed already applied.
+    PumpPower { k: f64 },
     /// No flow.
     Closed,
     /// An active pressure or flow control valve. Its setting is a pressure
@@ -516,8 +520,8 @@ impl HydraulicSnapshot {
     /// # Errors
     /// An undefined node, pattern, or curve; a pipe or valve without a
     /// positive size; a pump curve that is not a one- or three-point power
-    /// curve; a constant power pump, a general purpose valve, or a valve
-    /// whose setting is a curve.
+    /// curve or custom curve; a constant power pump without a positive
+    /// power; a general purpose valve, or a valve whose setting is a curve.
     #[allow(clippy::too_many_lines)] // one block per element table
     pub fn build_with(
         net: &WaterNetwork,
@@ -809,11 +813,27 @@ impl HydraulicSnapshot {
                             }
                         }
                     }
-                    PumpCharacteristic::Power(_) => {
-                        return Err(unsupported(format!(
-                            "pump `{}` is a constant power pump, which the hydraulic view does not yet represent",
-                            p.id
-                        )));
+                    PumpCharacteristic::Power(power) => {
+                        // EPANET: head (ft) = 8.814 P / q with P in hp and q
+                        // in cfs (550 ft·lbf/s per hp over 62.4 lbf/ft³);
+                        // SI powers are kW, 0.7457 kW per hp. The speed
+                        // enters cubed.
+                        const FT: f64 = 0.3048;
+                        const CFS: f64 = 0.028_316_846_592;
+                        let hp = if units.is_us_customary() {
+                            *power
+                        } else {
+                            power / 0.7457
+                        };
+                        if hp <= 0.0 {
+                            return Err(unsupported(format!(
+                                "pump `{}` states a power of {power}, which is not positive",
+                                p.id
+                            )));
+                        }
+                        LinkLaw::PumpPower {
+                            k: 8.814 * hp * FT * CFS * speed.powi(3),
+                        }
                     }
                 }
             };

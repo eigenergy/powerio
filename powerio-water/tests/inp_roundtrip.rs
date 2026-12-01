@@ -456,6 +456,23 @@ fn convergence_options_are_typed() {
     let back = read_inp(&write_inp(&net)).unwrap().network;
     assert_eq!(back.options.trials, 100);
     assert_eq!(back.options.unbalanced, Unbalanced::Stop);
+    // The status-check schedule and damping.
+    let src = fixture("two_loop.inp").replace(
+        "[OPTIONS]",
+        "[OPTIONS]\n CHECKFREQ 10\n MAXCHECK 20\n DAMPLIMIT 0.01",
+    );
+    let mut net = read_inp(&src).unwrap().network;
+    assert_eq!(
+        (
+            net.options.check_freq,
+            net.options.max_check,
+            net.options.damp_limit
+        ),
+        (10, 20, 0.01)
+    );
+    net.options.check_freq = 4;
+    let back = read_inp(&write_inp(&net)).unwrap().network;
+    assert_eq!((back.options.check_freq, back.options.max_check), (4, 20));
     // Defaults where the file is silent, and a refused value.
     let bare = fixture("two_loop.inp");
     let net = read_inp(&bare).unwrap().network;
@@ -604,4 +621,38 @@ fn epanet_input_rules() {
     assert_eq!(net.pumps[0].characteristic, PumpCharacteristic::Power(5.0));
     let snap = build(&fixture("feature_tour.inp").replace("SPEED 1.0  PATTERN day", "SPEED 1.2"));
     assert_eq!(snap.pump_energy[0].speed, 1.0);
+}
+
+/// A constant-power pump's law in SI: 8.814 ft·cfs per hp, kW in SI files,
+/// and the speed cubed.
+#[test]
+fn constant_power_pumps() {
+    let law = |src: &str| {
+        let net = read_inp(src).unwrap().network;
+        let snap = HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).unwrap();
+        let pump = snap.links.iter().find(|l| l.id == "9").unwrap();
+        match pump.law {
+            LinkLaw::PumpPower { k } => k,
+            ref other => panic!("{other:?}"),
+        }
+    };
+    let net1 = fixture("epanet-examples/Net1.inp");
+    let hp = net1.replace("HEAD 1\t;", "POWER 20\t;");
+    let ft_cfs = 0.3048 * 0.028_316_846_592;
+    assert!((law(&hp) - 8.814 * 20.0 * ft_cfs).abs() < 1e-12);
+    // 20 hp is 14.914 kW, in LPS.
+    let kw = hp
+        .replace("POWER 20\t;", "POWER 14.914\t;")
+        .replace("Units              \tGPM", "Units LPS");
+    assert!((law(&kw) - 8.814 * 20.0 * ft_cfs).abs() < 1e-12);
+    let slow = hp.replace("POWER 20\t;", "POWER 20 SPEED 0.5\t;");
+    assert!((law(&slow) - 8.814 * 20.0 * ft_cfs / 8.0).abs() < 1e-12);
+    assert!(
+        read_inp(&hp.replace("POWER 20", "POWER 0"))
+            .ok()
+            .and_then(
+                |r| HydraulicSnapshot::build(&r.network, 0, ResistanceOptions::default()).ok()
+            )
+            .is_none()
+    );
 }

@@ -526,6 +526,23 @@ impl Reader {
                 }
             }
             ("ACCURACY", _) => o.accuracy = option_number(self.line_no, value_at(0))?,
+            ("CHECKFREQ" | "MAXCHECK", _) => {
+                let n = option_number(self.line_no, value_at(0))?;
+                if n < 1.0 {
+                    return Err(malformed(
+                        self.line_no,
+                        format!("{upper} must be at least 1"),
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let n = n as u32;
+                if upper == "CHECKFREQ" {
+                    o.check_freq = n;
+                } else {
+                    o.max_check = n;
+                }
+            }
+            ("DAMPLIMIT", _) => o.damp_limit = option_number(self.line_no, value_at(0))?.max(0.0),
             ("PRESSURE", Some("PSI")) => o.pressure_units = Some(PressureUnits::Psi),
             ("PRESSURE", Some("KPA")) => o.pressure_units = Some(PressureUnits::Kpa),
             ("PRESSURE", Some("METERS")) => o.pressure_units = Some(PressureUnits::Meters),
@@ -929,11 +946,14 @@ enum OptionField {
     Trials,
     Accuracy,
     Unbalanced,
+    CheckFreq,
+    MaxCheck,
+    DampLimit,
     Pressure,
 }
 
 impl OptionField {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 14] = [
         Self::Units,
         Self::Headloss,
         Self::SpecificGravity,
@@ -944,6 +964,9 @@ impl OptionField {
         Self::Trials,
         Self::Accuracy,
         Self::Unbalanced,
+        Self::CheckFreq,
+        Self::MaxCheck,
+        Self::DampLimit,
         Self::Pressure,
     ];
 
@@ -965,6 +988,9 @@ impl OptionField {
             ("TRIALS", _) => Self::Trials,
             ("ACCURACY", _) => Self::Accuracy,
             ("UNBALANCED", _) => Self::Unbalanced,
+            ("CHECKFREQ", _) => Self::CheckFreq,
+            ("MAXCHECK", _) => Self::MaxCheck,
+            ("DAMPLIMIT", _) => Self::DampLimit,
             ("PRESSURE", "PSI" | "KPA" | "METERS") => Self::Pressure,
             _ => return None,
         })
@@ -986,6 +1012,9 @@ impl OptionField {
             Self::EmitterExponent => num(1) == Some(o.emitter_exponent),
             Self::Trials => num(0) == Some(f64::from(o.trials)),
             Self::Accuracy => num(0) == Some(o.accuracy),
+            Self::CheckFreq => num(0) == Some(f64::from(o.check_freq)),
+            Self::MaxCheck => num(0) == Some(f64::from(o.max_check)),
+            Self::DampLimit => num(0) == Some(o.damp_limit),
             Self::Pressure => o.pressure_units == pressure_units_of(&first.to_ascii_uppercase()),
             Self::Unbalanced => {
                 let word = first.to_ascii_uppercase();
@@ -1013,6 +1042,9 @@ impl OptionField {
             Self::Trials => o.trials != d.trials,
             Self::Accuracy => o.accuracy != d.accuracy,
             Self::Unbalanced => o.unbalanced != d.unbalanced,
+            Self::CheckFreq => o.check_freq != d.check_freq,
+            Self::MaxCheck => o.max_check != d.max_check,
+            Self::DampLimit => o.damp_limit != d.damp_limit,
             Self::Pressure => o.pressure_units.is_some(),
         }
     }
@@ -1029,6 +1061,9 @@ impl OptionField {
             Self::EmitterExponent => format!("Emitter Exponent\t{}", o.emitter_exponent),
             Self::Trials => format!("Trials\t{}", o.trials),
             Self::Accuracy => format!("Accuracy\t{}", o.accuracy),
+            Self::CheckFreq => format!("CheckFreq\t{}", o.check_freq),
+            Self::MaxCheck => format!("MaxCheck\t{}", o.max_check),
+            Self::DampLimit => format!("DampLimit\t{}", o.damp_limit),
             Self::Unbalanced => match o.unbalanced {
                 Unbalanced::Stop => "Unbalanced\tStop".to_owned(),
                 Unbalanced::Continue(n) => format!("Unbalanced\tContinue {n}"),

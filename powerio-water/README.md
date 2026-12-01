@@ -34,9 +34,9 @@ println!("{} nodes, {} links", snapshot.nodes.len(), snapshot.links.len());
 
 ## Coverage
 
-Constant-power pumps (EPANET's `POWER` keyword) parse and write, but a
-hydraulic snapshot reports them as unsupported. Water quality sections are
-retained, not typed. [tellegen](https://github.com/eigenergy/tellegen)'s
+General purpose valves and valves whose setting is a curve parse and
+write, but a hydraulic snapshot reports them as unsupported. Water quality
+sections are retained, not typed. [tellegen](https://github.com/eigenergy/tellegen)'s
 `tellegen-water` solves snapshots (EPANET's global gradient algorithm, a
 convex content model, and complementarity formulations) and simulates and
 schedules over them.
