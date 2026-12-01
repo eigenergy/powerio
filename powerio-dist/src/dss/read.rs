@@ -119,7 +119,10 @@ pub(crate) fn parse_dss_collecting(
                  and property limits",
                 limit.message()
             ),
-            None => powerio_core::render_diagnostic(cause),
+            None => format!(
+                "the static electrical snapshot could not be materialized ({})",
+                powerio_core::render_diagnostic(cause)
+            ),
         };
         Err(crate::error::Error::FormatRead {
             format: "OpenDSS",
