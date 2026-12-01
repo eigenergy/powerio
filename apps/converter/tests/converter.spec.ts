@@ -244,7 +244,9 @@ test('every applicable transmission writer runs in browser WASM', async ({ page 
   }
   const expectedOutputs = await checkboxes.evaluateAll(inputs =>
     inputs.filter(input =>
-      input.checked && !input.parentElement?.textContent?.includes('GO Challenge'),
+      input instanceof HTMLInputElement &&
+      input.checked &&
+      !input.parentElement?.textContent?.includes('GO Challenge'),
     ).length,
   );
   await page.getByRole('button', { name: 'Convert', exact: true }).click();
