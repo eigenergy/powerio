@@ -5,6 +5,8 @@
 - New crate `powerio-water`: a lossless EPANET `.inp` reader and writer
   (`epanet-inp`) and `HydraulicSnapshot`, the SI view a solver works on;
   `parse` and `emit` handle `.inp`, and `serialize` refuses water networks.
+  A `[COORDINATES]` comment naming an EPSG code sets the network's
+  `coordinate_system`.
 
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.

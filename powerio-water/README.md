@@ -12,6 +12,9 @@ or solver dependency.
   not type (rules, quality, reporting, and the rest) written back line for
   line.
 - `[CONTROLS]` and `[ENERGY]` read as typed data.
+- A comment in `[COORDINATES]` that starts with an EPSG code
+  (`;EPSG:7855 GDA2020 / MGA zone 55`) sets `coordinate_system`; EPANET has
+  no field for it. `powerio_core::crs` converts the common codes.
 - `hydraulics::HydraulicSnapshot` converts the network at one instant to SI
   units: junction demands from their patterns, Hazen–Williams,
   Darcy–Weisbach, or Chezy–Manning resistances, pump head curves at their

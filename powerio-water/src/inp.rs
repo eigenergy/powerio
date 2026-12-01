@@ -896,6 +896,14 @@ pub fn read_inp(text: &str) -> Result<InpRead, Error> {
             }
             continue;
         }
+        if section == Some(Section::Coordinates)
+            && trimmed.is_empty()
+            && reader.net.coordinate_system.is_none()
+            && let Some(code) = comment.and_then(epsg_code)
+        {
+            reader.net.coordinate_system = Some(code);
+            continue;
+        }
         let Some(current) = section else {
             if !trimmed.is_empty() {
                 reader.diagnostics.push(Diagnostic::of(
@@ -930,6 +938,21 @@ pub fn read_inp(text: &str) -> Result<InpRead, Error> {
         }
     }
     reader.finish()
+}
+
+/// The EPSG code a comment starts with (`EPSG:7855 GDA2020 / MGA zone 55`,
+/// case aside), written `EPSG:7855`.
+fn epsg_code(comment: &str) -> Option<String> {
+    let rest = comment.trim();
+    let digits = rest
+        .get(..5)
+        .filter(|head| head.eq_ignore_ascii_case("EPSG:"))
+        .map(|_| &rest[5..])?;
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let code: u32 = digits[..end].parse().ok()?;
+    Some(format!("EPSG:{code}"))
 }
 
 /// Quote an ID that holds whitespace or would read as a comment.
@@ -1404,7 +1427,11 @@ pub fn write_inp(net: &WaterNetwork) -> String {
         }
     }
 
-    w.push_str("\n[COORDINATES]\n;Node\tX-Coord\tY-Coord\n");
+    w.push_str("\n[COORDINATES]\n");
+    if let Some(code) = &net.coordinate_system {
+        writeln!(w, ";{code}").unwrap();
+    }
+    w.push_str(";Node\tX-Coord\tY-Coord\n");
     for (n, x, y) in &net.coordinates {
         writeln!(w, "{}\t{x}\t{y}", id(n)).unwrap();
     }
