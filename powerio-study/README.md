@@ -11,6 +11,7 @@ this crate defines the shared interface between study stages.
 ```rust
 use powerio_study::{StudyOperation, StudyPlan};
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut plan = StudyPlan::new();
 plan.add_step("import", StudyOperation::ImportNetwork, vec![])?;
 plan.add_step(
@@ -31,7 +32,8 @@ plan.add_step(
 
 let compiled = plan.compile()?;
 assert_eq!(compiled.len(), 4);
-# Ok::<(), Box<dyn std::error::Error>>(())
+Ok(())
+}
 ```
 
 ## Execute with a backend
