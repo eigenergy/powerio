@@ -87,6 +87,9 @@ fn the_dependency_graph_matches_the_settled_layout() {
         BTreeSet::from(["powerio-core", "powerio-tx", "powerio-dist"])
     );
 
+    // Study orchestration is solver-independent and has no workspace dependencies.
+    assert_eq!(workspace_deps_of(&graph, "powerio-study"), BTreeSet::new());
+
     // Topology-only generation stays in a small sibling crate over powerio-tx.
     assert_eq!(
         workspace_deps_of(&graph, "powerio-synth"),
@@ -109,7 +112,7 @@ fn the_dependency_graph_matches_the_settled_layout() {
     // optional feature and must stay optional so `cargo add powerio` does not
     // drag the sparse dependencies unconditionally.
     let facade = &graph["powerio"];
-    for required in ["powerio-core", "powerio-tx", "powerio-dist"] {
+    for required in ["powerio-core", "powerio-tx", "powerio-dist", "powerio-study"] {
         assert!(facade.contains(required), "facade misses {required}");
     }
     assert!(

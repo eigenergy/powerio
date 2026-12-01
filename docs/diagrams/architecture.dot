@@ -62,6 +62,7 @@ digraph powerio_architecture {
     powerio -> "powerio-dist";
     powerio -> "powerio-prob";
     powerio -> "powerio-matrix" [label = "matrix feature", style = dashed];
+    powerio -> "powerio-study" [label = "study API"];
     "powerio-cli" -> powerio;
     "powerio-capi" -> powerio;
     "powerio-py" -> powerio;

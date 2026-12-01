@@ -21,8 +21,11 @@ powerio-synth        deterministic topology-only network generators;
                       depends on tx
 powerio-matrix        sparse matrices and graph data for both network families;
                       depends on core, tx, dist, prob, and synth
+powerio-study         typed study DAG, validation, deterministic compilation,
+                      and backend execution; no workspace dependencies
 powerio               PioValue, parse, emit, serialize, deserialize, and the
-                      re-exports; depends on core, tx, dist, prob, tnd, and on matrix
+                      re-exports; depends on core, tx, dist, prob, tnd, study,
+                      and on matrix
                       behind the `matrix` feature
 powerio-cli, powerio-capi, powerio-py, powerio-wasm    over the facade
 ```
@@ -31,7 +34,8 @@ A change has to keep that shape. `powerio-core` owns no electrical type,
 parser, matrix, instance, or IR record layout. `powerio-tx` and `powerio-dist`
 stay usable on their own, so a distribution consumer pulls in neither the
 balanced model nor the matrix stack. `powerio-prob` does not depend on
-`powerio-matrix`. The facade re-exports the component crates, which is why
+`powerio-matrix`. The facade re-exports the component crates, including the solver-independent
+study orchestration layer, which is why
 `cargo add powerio` gets you everything, and its `matrix` feature adds the
 matrix crate without creating a cycle. CI checks these edges against
 `cargo metadata`, so the map below and the manifests cannot drift apart.
@@ -46,7 +50,7 @@ rules and planned extensions.
 
 ## Components
 
-![The PowerIO component map: powerio-core at the bottom; powerio-tx and powerio-dist as independent siblings above it; powerio-prob over both networks; powerio-matrix over the networks and prob; the powerio facade over the component crates with an optional matrix feature edge; powerio-cli, powerio-capi, powerio-py, and powerio-wasm over the facade; solvers consume instances from powerio-prob and the GridFM pipeline reads Parquet datasets from powerio-matrix.](assets/architecture.svg)
+![The PowerIO component map: powerio-core at the bottom; powerio-tx and powerio-dist as independent siblings above it; powerio-prob over both networks; powerio-matrix over the networks and prob; powerio-study provides solver-independent study orchestration and is re-exported by the powerio facade; powerio-cli, powerio-capi, powerio-py, and powerio-wasm over the facade; solvers consume instances from powerio-prob and the GridFM pipeline reads Parquet datasets from powerio-matrix.](assets/architecture.svg)
 
 The facade does not force a consumer to depend on every component crate, and
 the two network crates are siblings with no edge between them. Solvers consume
