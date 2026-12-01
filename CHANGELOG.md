@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `powerio-core` gains `crs`: common projected coordinate systems by EPSG
+  code, converted to and from longitude and latitude.
+
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.
 

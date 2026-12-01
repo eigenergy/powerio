@@ -16,7 +16,9 @@ check the current source, tests, and release notes.
   `Diagnostic`, `Error`, `PioModule<T>`, common module records,
   `TimeSeries<T>`, `ScenarioSet<T>`, output destination types, and the
   `cim` vocabulary the CIM derived formats share (deterministic mRIDs, the
-  phase letters, MG-RAVENS profile detection). It has no electrical network,
+  phase letters, MG-RAVENS profile detection), and `crs`, the projected
+  coordinate systems network files use, converted to longitude and latitude
+  for maps. It has no electrical network,
   matrix, or solver dependencies.
 - **`powerio-archive`**: bounded in-memory ZIP transport over core, with explicit
   limits, namespace validation, and lazy verified reads; no electrical types
