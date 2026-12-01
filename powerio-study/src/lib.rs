@@ -266,7 +266,7 @@ impl CompiledStudy {
     }
 }
 
-/// Backend contract for executing a compiled study. A backend owns the
+/// Backend interface for executing a compiled study. A backend owns the
 /// numerical implementations; the orchestration layer supplies validated
 /// steps and their dependency artifacts in deterministic order.
 pub trait StudyBackend {
