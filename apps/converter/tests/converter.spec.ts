@@ -416,9 +416,15 @@ test('cancelled work restarts offline and retains completed outputs', async ({ p
   await expect(page.getByRole('button', { name: 'Convert', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Convert', exact: true }).click();
   await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(1);
-  for (const checkbox of await page.getByRole('complementary', { name: 'Convert to' }).getByRole('checkbox').all()) {
+  const checkboxes = page.getByRole('complementary', { name: 'Convert to' }).getByRole('checkbox');
+  for (const checkbox of await checkboxes.all()) {
     if (await checkbox.isEnabled()) await checkbox.check();
   }
+  const expectedOutputs = await checkboxes.evaluateAll(inputs =>
+    inputs.filter(input =>
+      input instanceof HTMLInputElement && input.checked && !input.disabled,
+    ).length,
+  );
   await page.evaluate(() => { (window as any).pauseNextEmission = true; });
   const reconnect = await disconnect(context, browserName);
   await page.getByRole('button', { name: 'Convert again', exact: true }).click();
@@ -429,7 +435,7 @@ test('cancelled work restarts offline and retains completed outputs', async ({ p
   await expect(page.getByRole('button', { name: 'Convert again', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Convert again', exact: true }).click();
   await expect(page.getByText('Conversion finished. Review any warnings, then download your files.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(22);
+  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(expectedOutputs);
   await reconnect();
 });
 
