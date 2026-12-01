@@ -457,9 +457,8 @@ mod tests {
         .unwrap();
         p.add_step("import", StudyOperation::ImportNetwork, vec![])
             .unwrap();
-        let ids: Vec<_> = p
-            .compile()
-            .unwrap()
+        let compiled = p.compile().unwrap();
+        let ids: Vec<_> = compiled
             .steps()
             .iter()
             .map(StudyStep::id)
