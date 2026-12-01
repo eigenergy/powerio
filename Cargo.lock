@@ -2558,6 +2558,7 @@ name = "powerio-study"
 version = "0.12.5"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
