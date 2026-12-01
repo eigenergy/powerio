@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Study orchestration**
+
+- Add the `powerio-study` crate and facade exports for typed study plans.
+  The compiler validates dependency references, artifact types, input
+  cardinality and cycles, then produces a deterministic topological execution
+  order. A backend interface executes the compiled plan and routes dependency
+  artifacts between network import, normalization, admittance construction,
+  power flow, optimal power flow, contingency analysis and aggregation.
+
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.
 

@@ -1,0 +1,22 @@
+[package]
+name = "powerio-study"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Typed, deterministic orchestration of multi-stage power-system studies."
+readme = "README.md"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/powerio-study"
+keywords = ["power-systems", "study", "orchestration", "simulation"]
+categories = ["science", "simulation"]
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
