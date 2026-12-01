@@ -264,17 +264,20 @@ fn cycle_members(
         path.push(start.clone());
         let mut frames = vec![(start.clone(), 0_usize)];
 
-        while let Some((node, next_dependency)) = frames.last_mut() {
-            let dependencies = &steps[node].dependencies;
-            if *next_dependency == dependencies.len() {
-                state.insert(node.clone(), 2);
+        while !frames.is_empty() {
+            let frame_index = frames.len() - 1;
+            let node = frames[frame_index].0.clone();
+            let next_dependency = frames[frame_index].1;
+            let dependencies = &steps[&node].dependencies;
+            if next_dependency == dependencies.len() {
+                state.insert(node, 2);
                 frames.pop();
                 path.pop();
                 continue;
             }
 
-            let dependency = dependencies[*next_dependency].clone();
-            *next_dependency += 1;
+            let dependency = dependencies[next_dependency].clone();
+            frames[frame_index].1 += 1;
             if !candidates.contains(&dependency) {
                 continue;
             }
