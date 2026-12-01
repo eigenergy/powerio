@@ -458,11 +458,7 @@ mod tests {
         p.add_step("import", StudyOperation::ImportNetwork, vec![])
             .unwrap();
         let compiled = p.compile().unwrap();
-        let ids: Vec<_> = compiled
-            .steps()
-            .iter()
-            .map(StudyStep::id)
-            .collect();
+        let ids: Vec<_> = compiled.steps().iter().map(StudyStep::id).collect();
         assert_eq!(ids, ["import", "normalize", "matrix", "solve"]);
     }
     #[test]
