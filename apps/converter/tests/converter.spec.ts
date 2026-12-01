@@ -242,9 +242,14 @@ test('every applicable transmission writer runs in browser WASM', async ({ page 
     const label = await checkbox.evaluate(input => input.parentElement?.textContent ?? '');
     if (!label.includes('GO Challenge')) await checkbox.check();
   }
+  const expectedOutputs = await checkboxes.evaluateAll(inputs =>
+    inputs.filter(input =>
+      input.checked && !input.parentElement?.textContent?.includes('GO Challenge'),
+    ).length,
+  );
   await page.getByRole('button', { name: 'Convert', exact: true }).click();
   await expect(page.getByText('Conversion finished. Review any warnings, then download your files.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(22);
+  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(expectedOutputs);
   const finished = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Download all', exact: false }).click();
   const archive = await entries(await downloadBytes(await finished));
@@ -253,8 +258,8 @@ test('every applicable transmission writer runs in browser WASM', async ({ page 
   await page.getByRole('button', { name: 'Clear all', exact: true }).click();
   await page.getByLabel('Choose power system files', { exact: true }).setInputFiles({ name: 'converted.zip', mimeType: 'application/zip', buffer: Buffer.from(await zip.close()) });
   await inspectQueued(page);
-  await expect(page.getByRole('article')).toHaveCount(22);
-  await expect(page.getByText('Ready to convert', { exact: true })).toHaveCount(22);
+  await expect(page.getByRole('article')).toHaveCount(expectedOutputs);
+  await expect(page.getByText('Ready to convert', { exact: true })).toHaveCount(expectedOutputs);
   await expect(page.getByText("Couldn't convert", { exact: true })).toHaveCount(0);
 });
 
