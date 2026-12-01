@@ -236,10 +236,7 @@ impl StudyPlan {
                 .into_iter()
                 .filter_map(|(id, degree)| (degree > 0).then_some(id))
                 .collect();
-            return Err(StudyError::Cycle(cycle_members(
-                &self.steps,
-                &unresolved,
-            )));
+            return Err(StudyError::Cycle(cycle_members(&self.steps, &unresolved)));
         }
         Ok(ordered)
     }
