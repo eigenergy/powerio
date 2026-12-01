@@ -36,6 +36,14 @@ fn inp_parses_to_a_water_network_by_extension_and_by_token() {
         powerio::parse_with_options(Source::from_memory("network", text).unwrap(), &options)
             .unwrap();
     assert!(matches!(by_token.value(), PioValue::WaterNetwork(_)));
+
+    // `epanet` is an alias of the token, as `resolve_format` has it.
+    let text = std::fs::read(fixture("two_loop.inp")).unwrap();
+    let options = powerio::ParseOptions::default().format("epanet").unwrap();
+    let by_alias =
+        powerio::parse_with_options(Source::from_memory("network", text).unwrap(), &options)
+            .unwrap();
+    assert!(matches!(by_alias.value(), PioValue::WaterNetwork(_)));
 }
 
 #[test]

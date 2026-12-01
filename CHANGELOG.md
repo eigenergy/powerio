@@ -2,8 +2,26 @@
 
 ## Unreleased
 
-- `powerio-core` gains `crs`: common projected coordinate systems by EPSG
-  code, converted to and from longitude and latitude.
+- New crate `powerio-water`: water distribution networks with a lossless
+  EPANET `.inp` reader and writer (`epanet-inp`), typed `[CONTROLS]` and
+  `[ENERGY]`, and `HydraulicSnapshot`, the SI view of a network at one
+  instant (pattern demands, Hazen–Williams, Darcy–Weisbach and
+  Chezy–Manning resistances, pump curves at their speed, tank geometry, pump
+  efficiency and energy price, and an operating state on top of the file).
+  `powerio::parse` reads `.inp` files to `PioValue::WaterNetwork` and
+  `powerio::emit` writes them, returning the source bytes for an unedited
+  module. The PowerIO IR has no water layout yet: `serialize` refuses a
+  water network with `EMIT.MODULE.UNSUPPORTED_VALUE`. Constant-power pumps
+  parse and write, but a snapshot reports them as unsupported. The EPANET
+  example networks and WaterModels.jl's test networks are vendored as test
+  data under their licences and ship in the package; the `test-data`
+  feature's `test_data_dir()` points downstream solver tests at them.
+
+- `powerio-core` gains `crs`: the projected coordinate systems networks
+  commonly use, by EPSG code (UTM on WGS 84, ETRS89 and NAD83; MGA on GDA94
+  and GDA2020; NZTM2000; SWEREF99 TM; Web Mercator), with conversion to and
+  from longitude and latitude on the system's own datum. EPANET coordinates
+  and backdrops use it.
 
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.

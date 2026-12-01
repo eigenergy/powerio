@@ -42,6 +42,17 @@ pub use model::WaterNetwork;
 
 use powerio_core::{Error, FormatId, PioModule, Source};
 
+/// The directory of the networks this crate tests against, shipped in its
+/// package with their licences: EPANET's example networks
+/// (`epanet-examples/`), WaterModels.jl's test networks (`watermodels/`),
+/// and PowerIO's own (`two_loop.inp`, `feature_tour.inp`). For downstream
+/// solver tests; see the README in each directory for provenance.
+#[cfg(feature = "test-data")]
+#[must_use]
+pub fn test_data_dir() -> &'static std::path::Path {
+    std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data"))
+}
+
 /// The PowerIO format token for EPANET input files.
 pub const EPANET_INP: &str = "epanet-inp";
 

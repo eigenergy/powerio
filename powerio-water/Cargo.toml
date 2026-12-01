@@ -12,6 +12,11 @@ documentation = "https://docs.rs/powerio-water"
 keywords = ["epanet", "water", "hydraulics", "parser"]
 categories = ["science", "parsing"]
 
+[features]
+# `test_data_dir()`: the networks this crate tests against, for downstream
+# solver tests.
+test-data = []
+
 [dependencies]
 powerio-core = { workspace = true }
 serde.workspace = true

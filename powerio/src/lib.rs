@@ -1274,7 +1274,10 @@ fn family_of_token(token: &str) -> RoutedFamily {
     if let Some(kind) = contingency_file_of_token(token) {
         return RoutedFamily::Contingency(kind);
     }
-    if token.eq_ignore_ascii_case(powerio_water::EPANET_INP) {
+    if ["epanet-inp", "epanet", "inp"]
+        .iter()
+        .any(|t| token.eq_ignore_ascii_case(t))
+    {
         return RoutedFamily::Water;
     }
 
