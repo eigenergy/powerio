@@ -195,8 +195,9 @@ release on its own.
    its platform. Only then does it stage a **draft** GitHub release with the
    five assets.
 4. A human inspects and publishes the draft. Publishing starts `python.yml`
-   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-archive`,
-   `powerio-tx`, `powerio-dist`, `powerio-tnd`, `powerio-prob`, `powerio-matrix`, `powerio`, and
+   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-water`,
+   `powerio-archive`, `powerio-tx`, `powerio-dist`, `powerio-tnd`, `powerio-prob`,
+   `powerio-synth`, `powerio-matrix`, `powerio`, and
    `powerio-cli`, in dependency order), and `npm.yml` (npm: the
    `wasm-pack --target web` build of `powerio-wasm` as the `powerio-wasm`
    package, after `cargo test -p powerio-wasm` and a check that the package

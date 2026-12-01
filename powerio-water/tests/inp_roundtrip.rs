@@ -176,7 +176,7 @@ fn feature_tour_snapshot_applies_patterns_status_and_units() {
     assert!((node("J21").demand - (100.0 * 1.2 + 50.0) * 1.5 * gpm).abs() < 1e-15);
     assert!((node("T1").fixed_head.unwrap() - 970.0 * 0.3048).abs() < 1e-12);
     let (k, gamma) = node("J22").emitter.unwrap();
-    assert!((k - 0.5 * gpm / 0.703_069_6f64.powf(0.5)).abs() < 1e-15 && gamma == 0.5);
+    assert!((k - 0.5 * gpm / (0.3048_f64 / 0.4333).powf(0.5)).abs() < 1e-15 && gamma == 0.5);
 
     let link = |id: &str| &snap.links.iter().find(|l| l.id == id).unwrap().law;
     assert!(matches!(
@@ -300,4 +300,139 @@ fn energy_section_reaches_the_snapshot() {
         )
         .is_err()
     );
+}
+
+/// An edit to a typed option or time reaches the canonical write, whether
+/// the source stated that line or not; lines no edit touched stay verbatim.
+#[test]
+fn typed_option_and_time_edits_survive_the_canonical_write() {
+    let path = format!(
+        "{}/tests/data/epanet-examples/Net1.inp",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut net = read_inp(&std::fs::read_to_string(path).unwrap())
+        .unwrap()
+        .network;
+    assert_eq!(net.options.flow_units, FlowUnits::Gpm);
+    // Stated in the source: units and the pattern time step.
+    net.options.flow_units = FlowUnits::Lps;
+    net.times.pattern_timestep = 900;
+    // Not stated (Net1 relies on the defaults): a demand multiplier.
+    net.options.demand_multiplier = 1.25;
+    let text = write_inp(&net);
+    let back = read_inp(&text).unwrap().network;
+    assert_eq!(back.options.flow_units, FlowUnits::Lps);
+    assert_eq!(back.times.pattern_timestep, 900);
+    assert_eq!(back.options.demand_multiplier, 1.25);
+    // Untouched lines keep their stated text.
+    assert_eq!(back.times.duration, net.times.duration);
+    assert_eq!(back.times.hydraulic_timestep, 3_600);
+    assert!(text.contains("Hydraulic\tTimestep 1:00\n"), "{text}");
+    assert!(text.contains("Quality\tTimestep 0:05\n"), "{text}");
+    // A removed default pattern is not written back.
+    let mut net = back;
+    net.options.default_pattern = None;
+    let back = read_inp(&write_inp(&net)).unwrap().network;
+    assert_eq!(back.options.default_pattern, None);
+}
+
+/// A pump's speed pattern sets its speed at each period, as EPANET's does:
+/// it replaces `SPEED` and a `[STATUS]` setting rather than scaling them.
+#[test]
+fn a_speed_pattern_replaces_the_pump_speed() {
+    let text = fixture("feature_tour.inp")
+        .replace("SPEED 1.0  PATTERN day", "SPEED 2.0  PATTERN day")
+        .replace(" PU9   Open", " PU9   1.5");
+    let net = read_inp(&text).unwrap().network;
+    let step = net.times.pattern_timestep;
+    for (period, expected) in [(0, 1.0), (1, 1.2), (3, 1.6)] {
+        let snap =
+            HydraulicSnapshot::build(&net, period * step, ResistanceOptions::default()).unwrap();
+        assert_eq!(snap.pump_energy[0].speed, expected, "period {period}");
+    }
+    // Without a pattern, the `[STATUS]` setting replaces `SPEED`.
+    let net = read_inp(&text.replace("SPEED 2.0  PATTERN day", "SPEED 2.0"))
+        .unwrap()
+        .network;
+    let snap = HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).unwrap();
+    assert_eq!(snap.pump_energy[0].speed, 1.5);
+}
+
+/// EPANET's minimum volume is optional: a six-field tank reads it as zero.
+#[test]
+fn a_tank_without_a_minimum_volume_reads_it_as_zero() {
+    let text = fixture("feature_tour.inp").replace(
+        " T1    850    120      100     150     50.5  0       *         NO",
+        " T1    850    120      100     150     50.5",
+    );
+    let net = read_inp(&text).unwrap().network;
+    assert_eq!(net.tanks[0].min_volume, 0.0);
+    assert_eq!(net.tanks[0].volume_curve, None);
+}
+
+/// A non-ASCII token in `[ENERGY]` is an unknown keyword, not a panic.
+#[test]
+fn a_non_ascii_energy_token_does_not_panic() {
+    let text = fixture("feature_tour.inp").replace(
+        " Global Efficiency   75\n",
+        " Global Efficiency   75\n aÜÜ 1\n",
+    );
+    let net = read_inp(&text).unwrap().network;
+    let _ = net.energy();
+}
+
+/// Pressures become head as EPANET converts them: 0.3048/0.4333 m per psi,
+/// divided by the specific gravity.
+#[test]
+fn pressure_settings_follow_epanet_and_the_specific_gravity() {
+    let setting = |text: &str| {
+        let net = read_inp(text).unwrap().network;
+        let snap = HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).unwrap();
+        let v1 = snap.links.iter().find(|l| l.id == "V1").unwrap();
+        let LinkLaw::Control { setting, .. } = v1.law else {
+            panic!("{:?}", v1.law)
+        };
+        setting
+    };
+    let text = fixture("feature_tour.inp");
+    let water = setting(&text);
+    assert!((water - 40.0 * 0.3048 / 0.4333).abs() < 1e-12, "{water}");
+    let brine = setting(&text.replace("Specific Gravity   1.0", "Specific Gravity   1.25"));
+    assert!((brine - water / 1.25).abs() < 1e-12, "{brine}");
+}
+
+/// What the snapshot does not model is reported: pressure-driven demand,
+/// a volume-curve tank, and operating state entries naming nothing.
+#[test]
+fn unmodelled_inputs_are_reported() {
+    use powerio_water::hydraulics::OperatingState;
+    let text = fixture("feature_tour.inp")
+        .replace(
+            " Emitter Exponent   0.5\n",
+            " Emitter Exponent   0.5\n Demand Model PDA\n",
+        )
+        .replace(
+            " T1    850    120      100     150     50.5  0       *         NO",
+            " T1    850    120      100     150     50.5  0       C1        NO",
+        );
+    let net = read_inp(&text).unwrap().network;
+    let state = OperatingState::new(
+        vec![("NOPE".into(), StatusOverride::Status(LinkStatus::Closed))],
+        vec![("T9".into(), 900.0)],
+    );
+    let snap =
+        HydraulicSnapshot::build_with(&net, 0, ResistanceOptions::default(), &state).unwrap();
+    let messages: Vec<String> = snap
+        .diagnostics
+        .iter()
+        .map(|d| d.message().to_owned())
+        .collect();
+    let has = |needle: &str| messages.iter().any(|m| m.contains(needle));
+    assert!(has("Demand Model PDA"), "{messages:?}");
+    assert!(
+        has("tank `T1` states its volume by a curve"),
+        "{messages:?}"
+    );
+    assert!(has("link `NOPE`"), "{messages:?}");
+    assert!(has("tank `T9`"), "{messages:?}");
 }

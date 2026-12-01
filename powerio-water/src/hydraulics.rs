@@ -38,6 +38,7 @@ pub enum DarcyFriction {
 
 /// Options for [`HydraulicSnapshot::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ResistanceOptions {
     pub darcy_friction: DarcyFriction,
 }
@@ -54,6 +55,7 @@ impl Default for ResistanceOptions {
 /// statuses and settings (a control acting, a tank closing its inlets) and
 /// tank levels (a simulation carrying them between instants).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OperatingState {
     /// Status or setting by link ID, in source units as in `[STATUS]`; it
     /// replaces any `[STATUS]` entry for the link. A later entry for the
@@ -63,8 +65,17 @@ pub struct OperatingState {
     pub tank_heads: Vec<(String, f64)>,
 }
 
+impl OperatingState {
+    /// A state of link statuses and settings and tank heads (m).
+    #[must_use]
+    pub fn new(status: Vec<(String, StatusOverride)>, tank_heads: Vec<(String, f64)>) -> Self {
+        Self { status, tank_heads }
+    }
+}
+
 /// The role a node plays in a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum NodeKind {
     Junction,
     Reservoir,
@@ -74,6 +85,7 @@ pub enum NodeKind {
 
 /// A node in SI units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HydraulicNode {
     pub id: String,
     pub kind: NodeKind,
@@ -89,6 +101,7 @@ pub struct HydraulicNode {
 
 /// Which way a resistive link admits flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FlowDirection {
     Both,
     /// From `from` to `to` only (a check valve).
@@ -122,6 +135,7 @@ pub enum LinkLaw {
 
 /// The source table a link came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LinkKind {
     Pipe,
     Pump,
@@ -130,6 +144,7 @@ pub enum LinkKind {
 
 /// A link in SI units, between dense node indices.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HydraulicLink {
     pub id: String,
     pub kind: LinkKind,
@@ -140,6 +155,7 @@ pub struct HydraulicLink {
 
 /// The network at one instant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HydraulicSnapshot {
     /// Seconds since the start of the simulation.
     pub time: u64,
@@ -160,6 +176,7 @@ pub struct HydraulicSnapshot {
 
 /// A tank's storage in SI units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HydraulicTank {
     /// Dense index of the tank's node.
     pub node: usize,
@@ -225,6 +242,7 @@ impl PumpEfficiency {
 
 /// A pump's energy data at the snapshot's instant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HydraulicPumpEnergy {
     /// Dense index of the pump's link.
     pub link: usize,
@@ -237,6 +255,69 @@ pub struct HydraulicPumpEnergy {
     /// Energy price per kWh at this instant: the pump's price, else the
     /// global one, times its price pattern's multiplier.
     pub price: f64,
+}
+
+/// `[OPTIONS]` lines that change EPANET's hydraulics in ways the snapshot
+/// does not represent: pressure-driven demand and a pressure unit other
+/// than the flow units imply. Each is reported once, not dropped silently.
+fn unmodelled_options(net: &WaterNetwork) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (key, value) in &net.options_raw {
+        let key = key.to_ascii_uppercase();
+        let words: Vec<String> = value
+            .split_whitespace()
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let second = words.first().map_or("", String::as_str);
+        let note = match (key.as_str(), second) {
+            ("DEMAND", "MODEL") if words.get(1).is_some_and(|m| m != "DDA") => Some(format!(
+                "`Demand Model {}`: the snapshot is demand driven (DDA); junction demands are met in full whatever the pressure",
+                words.get(1).map_or("", String::as_str)
+            )),
+            ("PRESSURE", u) if !matches!(u, "EXPONENT" | "") => Some(format!(
+                "`Pressure {u}`: pressures are read in the units the flow units imply (psi for US customary, metres for SI)"
+            )),
+            _ => None,
+        };
+        if let Some(note) = note {
+            out.push(Diagnostic::of(&codes::BUILD_WATER_ASSUMPTION, note));
+        }
+    }
+    out
+}
+
+/// Operating state entries naming no link or tank of the network: a control
+/// or caller typo would otherwise not apply, silently.
+fn unknown_state_ids(net: &WaterNetwork, state: &OperatingState) -> Vec<Diagnostic> {
+    if state.status.is_empty() && state.tank_heads.is_empty() {
+        return Vec::new();
+    }
+    let links: std::collections::HashSet<&str> = net
+        .pipes
+        .iter()
+        .map(|p| p.id.as_str())
+        .chain(net.pumps.iter().map(|p| p.id.as_str()))
+        .chain(net.valves.iter().map(|v| v.id.as_str()))
+        .collect();
+    let tanks: std::collections::HashSet<&str> = net.tanks.iter().map(|t| t.id.as_str()).collect();
+    let mut out = Vec::new();
+    for (id, _) in &state.status {
+        if !links.contains(id.as_str()) {
+            out.push(Diagnostic::of(
+                &codes::VALIDATE_WATER_UNKNOWN_REFERENCE,
+                format!("the operating state sets link `{id}`, which the network does not define; it was ignored"),
+            ));
+        }
+    }
+    for (id, _) in &state.tank_heads {
+        if !tanks.contains(id.as_str()) {
+            out.push(Diagnostic::of(
+                &codes::VALIDATE_WATER_UNKNOWN_REFERENCE,
+                format!("the operating state sets the head of tank `{id}`, which the network does not define; it was ignored"),
+            ));
+        }
+    }
+    out
 }
 
 /// `8 / (g π²)`: converts `K` to a q² coefficient per d⁴.
@@ -411,6 +492,17 @@ impl HydraulicSnapshot {
         let df = units.diameter_to_m();
         let mut diagnostics = Vec::new();
         let ix = Index::new(net);
+        if net.options.specific_gravity.is_nan() || net.options.specific_gravity <= 0.0 {
+            return Err(unsupported(format!(
+                "specific gravity {} is not positive",
+                net.options.specific_gravity
+            )));
+        }
+        // Pressures (valve settings, emitter coefficients) to head: EPANET
+        // divides by the specific gravity in every unit system.
+        let pressure_to_m = units.pressure_to_m() / net.options.specific_gravity;
+        diagnostics.extend(unmodelled_options(net));
+        diagnostics.extend(unknown_state_ids(net, state));
 
         let mut nodes = Vec::with_capacity(net.node_count());
         for j in &net.junctions {
@@ -426,7 +518,7 @@ impl HydraulicSnapshot {
                 demand: demand * net.options.demand_multiplier * qf,
                 emitter: j.emitter_coefficient.map(|k| {
                     let gamma = net.options.emitter_exponent;
-                    (k * qf / units.pressure_to_m().powf(gamma), gamma)
+                    (k * qf / pressure_to_m.powf(gamma), gamma)
                 }),
             });
         }
@@ -440,6 +532,15 @@ impl HydraulicSnapshot {
                 demand: 0.0,
                 emitter: None,
             });
+        }
+        for t in net.tanks.iter().filter(|t| t.volume_curve.is_some()) {
+            diagnostics.push(Diagnostic::of(
+                &codes::BUILD_WATER_ASSUMPTION,
+                format!(
+                    "tank `{}` states its volume by a curve, which the snapshot does not represent; it has no cross-section area",
+                    t.id
+                ),
+            ));
         }
         if !net.tanks.is_empty() && state.tank_heads.is_empty() {
             diagnostics.push(Diagnostic::of(
@@ -485,6 +586,13 @@ impl HydraulicSnapshot {
             statuses.insert(id.as_str(), st);
         }
         let status_of = |link: &str| statuses.get(link).map(|s| (*s).clone());
+        // The operating state's own statuses (controls acting during a run),
+        // which a pump speed pattern does not override.
+        let state_statuses: HashMap<&str, &StatusOverride> = state
+            .status
+            .iter()
+            .map(|(id, st)| (id.as_str(), st))
+            .collect();
 
         let mut links = Vec::with_capacity(net.link_count());
         let formula = net.options.headloss;
@@ -559,13 +667,30 @@ impl HydraulicSnapshot {
         let energy = net.energy()?;
         let mut pump_energy = Vec::with_capacity(net.pumps.len());
         for p in &net.pumps {
-            let mut speed = p.speed.unwrap_or(1.0)
-                * pattern_factor(net, &ix, p.speed_pattern.as_deref(), time, false)?;
+            // EPANET's precedence: a speed pattern sets the pump's speed at
+            // each period, replacing `SPEED` and a `[STATUS]` entry (a zero
+            // closes the pump); controls act on top of it. Without a pattern
+            // the `[STATUS]` entry, then `SPEED`, then one.
+            let mut speed = p.speed.unwrap_or(1.0);
             let mut closed = false;
-            match status_of(&p.id) {
-                Some(StatusOverride::Status(LinkStatus::Closed)) => closed = true,
-                Some(StatusOverride::Setting(s)) => speed = s,
-                _ => {}
+            let apply = |st: Option<StatusOverride>, speed: &mut f64, closed: &mut bool| match st {
+                Some(StatusOverride::Status(LinkStatus::Closed)) => *closed = true,
+                Some(StatusOverride::Status(_)) => *closed = false,
+                Some(StatusOverride::Setting(s)) => {
+                    *speed = s;
+                    *closed = false;
+                }
+                None => {}
+            };
+            if p.speed_pattern.is_some() {
+                speed = pattern_factor(net, &ix, p.speed_pattern.as_deref(), time, false)?;
+                apply(
+                    state_statuses.get(p.id.as_str()).map(|s| (*s).clone()),
+                    &mut speed,
+                    &mut closed,
+                );
+            } else {
+                apply(status_of(&p.id), &mut speed, &mut closed);
             }
             let law = if closed || speed <= 0.0 {
                 LinkLaw::Closed
@@ -660,7 +785,7 @@ impl HydraulicSnapshot {
                             let setting = if kind == ValveKind::Fcv {
                                 x * qf
                             } else {
-                                x * units.pressure_to_m()
+                                x * pressure_to_m
                             };
                             LinkLaw::Control { kind, setting, m }
                         }

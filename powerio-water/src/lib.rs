@@ -56,6 +56,16 @@ pub fn test_data_dir() -> &'static std::path::Path {
 /// The PowerIO format token for EPANET input files.
 pub const EPANET_INP: &str = "epanet-inp";
 
+/// Whether `name` names the EPANET input format: its token or the aliases
+/// `epanet` and `inp`, ignoring case. Parse routing, format metadata, and
+/// emission all accept exactly these.
+#[must_use]
+pub fn is_inp_token(name: &str) -> bool {
+    [EPANET_INP, "epanet", "inp"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t))
+}
+
 /// Parse an EPANET `.inp` source.
 ///
 /// # Errors

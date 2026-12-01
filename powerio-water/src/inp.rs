@@ -19,6 +19,7 @@ use crate::model::{
 };
 
 /// The reader's result: the network and its non-fatal findings.
+#[non_exhaustive]
 pub struct InpRead {
     pub network: WaterNetwork,
     pub diagnostics: Vec<Diagnostic>,
@@ -219,7 +220,8 @@ impl Reader {
                 });
             }
             Section::Tanks => {
-                self.need(tokens, 7, "[TANKS]")?;
+                // EPANET reads the minimum volume as zero when it is absent.
+                self.need(tokens, 6, "[TANKS]")?;
                 self.extra(tokens, 9, "[TANKS]");
                 let volume_curve = tokens.get(7).filter(|t| t.as_str() != "*").cloned();
                 let overflow = match tokens.get(8).map(|t| t.to_ascii_uppercase()) {
@@ -240,7 +242,11 @@ impl Reader {
                     min_level: self.num(tokens, 3, "minimum level")?,
                     max_level: self.num(tokens, 4, "maximum level")?,
                     diameter: self.num(tokens, 5, "diameter")?,
-                    min_volume: self.num(tokens, 6, "minimum volume")?,
+                    min_volume: if tokens.len() > 6 {
+                        self.num(tokens, 6, "minimum volume")?
+                    } else {
+                        0.0
+                    },
                     volume_curve,
                     overflow,
                 });
@@ -793,6 +799,152 @@ pub fn read_inp(text: &str) -> Result<InpRead, Error> {
 }
 
 /// Quote an ID that holds whitespace or would read as a comment.
+/// A typed `[OPTIONS]` field, named by a stated line's leading keywords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionField {
+    Units,
+    Headloss,
+    SpecificGravity,
+    Viscosity,
+    Pattern,
+    DemandMultiplier,
+    EmitterExponent,
+}
+
+impl OptionField {
+    const ALL: [Self; 7] = [
+        Self::Units,
+        Self::Headloss,
+        Self::SpecificGravity,
+        Self::Viscosity,
+        Self::Pattern,
+        Self::DemandMultiplier,
+        Self::EmitterExponent,
+    ];
+
+    /// The field a stated `key value` line sets, as the reader reads it.
+    fn of(key: &str, value: &str) -> Option<Self> {
+        let second = value
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        Some(match (key.to_ascii_uppercase().as_str(), second.as_str()) {
+            ("UNITS", _) => Self::Units,
+            ("HEADLOSS", _) => Self::Headloss,
+            ("SPECIFIC", "GRAVITY") => Self::SpecificGravity,
+            ("VISCOSITY", _) => Self::Viscosity,
+            ("PATTERN", _) => Self::Pattern,
+            ("DEMAND", "MULTIPLIER") => Self::DemandMultiplier,
+            ("EMITTER", "EXPONENT") => Self::EmitterExponent,
+            _ => return None,
+        })
+    }
+
+    /// Whether a stated value still reads as `o`'s value.
+    #[allow(clippy::float_cmp)] // the stated text parses to the stored value exactly or not
+    fn holds(self, o: &crate::model::HydraulicOptions, value: &str) -> bool {
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let num = |i: usize| words.get(i).and_then(|t| parse_number(t));
+        let first = words.first().copied().unwrap_or("");
+        match self {
+            Self::Units => FlowUnits::from_keyword(first) == Some(o.flow_units),
+            Self::Headloss => HeadlossFormula::from_keyword(first) == Some(o.headloss),
+            Self::SpecificGravity => num(1) == Some(o.specific_gravity),
+            Self::Viscosity => num(0) == Some(o.viscosity),
+            Self::Pattern => o.default_pattern.as_deref() == Some(value),
+            Self::DemandMultiplier => num(1) == Some(o.demand_multiplier),
+            Self::EmitterExponent => num(1) == Some(o.emitter_exponent),
+        }
+    }
+
+    #[allow(clippy::float_cmp)] // a default is stated exactly or not at all
+    fn differs_from_default(self, o: &crate::model::HydraulicOptions) -> bool {
+        let d = crate::model::HydraulicOptions::default();
+        match self {
+            Self::Units => o.flow_units != d.flow_units,
+            Self::Headloss => o.headloss != d.headloss,
+            Self::SpecificGravity => o.specific_gravity != d.specific_gravity,
+            Self::Viscosity => o.viscosity != d.viscosity,
+            Self::Pattern => o.default_pattern.is_some(),
+            Self::DemandMultiplier => o.demand_multiplier != d.demand_multiplier,
+            Self::EmitterExponent => o.emitter_exponent != d.emitter_exponent,
+        }
+    }
+
+    /// The line stating `o`'s value; `None` for a default pattern removed.
+    fn line(self, o: &crate::model::HydraulicOptions) -> Option<String> {
+        Some(match self {
+            Self::Units => format!("Units\t{}", o.flow_units.keyword()),
+            Self::Headloss => format!("Headloss\t{}", o.headloss.keyword()),
+            Self::SpecificGravity => format!("Specific Gravity\t{}", o.specific_gravity),
+            Self::Viscosity => format!("Viscosity\t{}", o.viscosity),
+            Self::Pattern => format!("Pattern\t{}", id(o.default_pattern.as_deref()?)),
+            Self::DemandMultiplier => format!("Demand Multiplier\t{}", o.demand_multiplier),
+            Self::EmitterExponent => format!("Emitter Exponent\t{}", o.emitter_exponent),
+        })
+    }
+}
+
+/// A typed `[TIMES]` field, named by a stated line's leading keywords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeField {
+    Duration,
+    HydraulicTimestep,
+    PatternTimestep,
+    PatternStart,
+}
+
+impl TimeField {
+    const ALL: [Self; 4] = [
+        Self::Duration,
+        Self::HydraulicTimestep,
+        Self::PatternTimestep,
+        Self::PatternStart,
+    ];
+
+    fn of(key: &str, value: &str) -> Option<Self> {
+        let second = value
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        Some(match (key.to_ascii_uppercase().as_str(), second.as_str()) {
+            ("DURATION", _) => Self::Duration,
+            ("HYDRAULIC", "TIMESTEP") => Self::HydraulicTimestep,
+            ("PATTERN", "TIMESTEP") => Self::PatternTimestep,
+            ("PATTERN", "START") => Self::PatternStart,
+            _ => return None,
+        })
+    }
+
+    fn get(self, t: &crate::model::TimeOptions) -> u64 {
+        match self {
+            Self::Duration => t.duration,
+            Self::HydraulicTimestep => t.hydraulic_timestep,
+            Self::PatternTimestep => t.pattern_timestep,
+            Self::PatternStart => t.pattern_start,
+        }
+    }
+
+    /// Whether a stated value still reads as `t`'s value.
+    fn holds(self, t: &crate::model::TimeOptions, value: &str) -> bool {
+        let words: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+        let offset = usize::from(self != Self::Duration);
+        parse_duration(words.get(offset..).unwrap_or_default()) == Some(self.get(t))
+    }
+
+    fn line(self, t: &crate::model::TimeOptions) -> String {
+        let keyword = match self {
+            Self::Duration => "Duration",
+            Self::HydraulicTimestep => "Hydraulic Timestep",
+            Self::PatternTimestep => "Pattern Timestep",
+            Self::PatternStart => "Pattern Start",
+        };
+        format!("{keyword}\t{}", hms(self.get(t)))
+    }
+}
+
 fn id(token: &str) -> String {
     if token.chars().any(char::is_whitespace) || token.contains(';') {
         format!("\"{token}\"")
@@ -992,63 +1144,54 @@ pub fn write_inp(net: &WaterNetwork) -> String {
         }
     }
 
+    // The stated lines, each verbatim while it still agrees with its typed
+    // field and rewritten from the field once that was edited; then every
+    // typed value the source did not state, where it differs from EPANET's
+    // default. An edit to a typed option or time is never lost to its stale
+    // source line.
     w.push_str("\n[OPTIONS]\n");
-    if net.options_raw.is_empty() {
-        // No stated lines (a network built in code, or a source without the
-        // section): state the typed options that differ from EPANET's
-        // defaults, so a source that relied on the defaults reads back
-        // unchanged.
-        let o = &net.options;
-        let d = crate::model::HydraulicOptions::default();
-        if o.flow_units != d.flow_units {
-            writeln!(w, "Units\t{}", o.flow_units.keyword()).unwrap();
+    let mut stated = Vec::new();
+    for (k, v) in &net.options_raw {
+        match OptionField::of(k, v) {
+            Some(f) => {
+                stated.push(f);
+                if f.holds(&net.options, v) {
+                    writeln!(w, "{k}\t{v}").unwrap();
+                } else if let Some(line) = f.line(&net.options) {
+                    writeln!(w, "{line}").unwrap();
+                }
+            }
+            None => writeln!(w, "{k}\t{v}").unwrap(),
         }
-        if o.headloss != d.headloss {
-            writeln!(w, "Headloss\t{}", o.headloss.keyword()).unwrap();
-        }
-        #[allow(clippy::float_cmp)] // a default is stated exactly or not at all
+    }
+    for f in OptionField::ALL {
+        if !stated.contains(&f)
+            && f.differs_from_default(&net.options)
+            && let Some(line) = f.line(&net.options)
         {
-            if o.specific_gravity != d.specific_gravity {
-                writeln!(w, "Specific Gravity\t{}", o.specific_gravity).unwrap();
-            }
-            if o.viscosity != d.viscosity {
-                writeln!(w, "Viscosity\t{}", o.viscosity).unwrap();
-            }
-            if o.demand_multiplier != d.demand_multiplier {
-                writeln!(w, "Demand Multiplier\t{}", o.demand_multiplier).unwrap();
-            }
-            if o.emitter_exponent != d.emitter_exponent {
-                writeln!(w, "Emitter Exponent\t{}", o.emitter_exponent).unwrap();
-            }
-        }
-        if let Some(p) = &o.default_pattern {
-            writeln!(w, "Pattern\t{}", id(p)).unwrap();
-        }
-    } else {
-        for (k, v) in &net.options_raw {
-            writeln!(w, "{k}\t{v}").unwrap();
+            writeln!(w, "{line}").unwrap();
         }
     }
 
     w.push_str("\n[TIMES]\n");
-    if net.times_raw.is_empty() {
-        let t = &net.times;
-        let d = crate::model::TimeOptions::default();
-        if t.duration != d.duration {
-            writeln!(w, "Duration\t{}", hms(t.duration)).unwrap();
+    let mut stated = Vec::new();
+    for (k, v) in &net.times_raw {
+        match TimeField::of(k, v) {
+            Some(f) => {
+                stated.push(f);
+                if f.holds(&net.times, v) {
+                    writeln!(w, "{k}\t{v}").unwrap();
+                } else {
+                    writeln!(w, "{}", f.line(&net.times)).unwrap();
+                }
+            }
+            None => writeln!(w, "{k}\t{v}").unwrap(),
         }
-        if t.hydraulic_timestep != d.hydraulic_timestep {
-            writeln!(w, "Hydraulic Timestep\t{}", hms(t.hydraulic_timestep)).unwrap();
-        }
-        if t.pattern_timestep != d.pattern_timestep {
-            writeln!(w, "Pattern Timestep\t{}", hms(t.pattern_timestep)).unwrap();
-        }
-        if t.pattern_start != d.pattern_start {
-            writeln!(w, "Pattern Start\t{}", hms(t.pattern_start)).unwrap();
-        }
-    } else {
-        for (k, v) in &net.times_raw {
-            writeln!(w, "{k}\t{v}").unwrap();
+    }
+    for f in TimeField::ALL {
+        if !stated.contains(&f) && f.get(&net.times) != f.get(&crate::model::TimeOptions::default())
+        {
+            writeln!(w, "{}", f.line(&net.times)).unwrap();
         }
     }
 

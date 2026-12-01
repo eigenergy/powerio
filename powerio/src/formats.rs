@@ -210,10 +210,7 @@ pub fn resolve_format(name: &str) -> Option<FormatInfo> {
     if let Some(kind) = crate::contingency_file_of_token(name) {
         return Some(info(kind.token(), Some(kind.extension()), false, true));
     }
-    if ["epanet-inp", "epanet", "inp"]
-        .iter()
-        .any(|t| name.eq_ignore_ascii_case(t))
-    {
+    if powerio_water::is_inp_token(name) {
         return Some(info(powerio_water::EPANET_INP, Some("inp"), false, true));
     }
     if let Some(format) = powerio_tx::format::parse_target_format(name) {

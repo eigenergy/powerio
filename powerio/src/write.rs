@@ -827,7 +827,7 @@ fn emit_water_network(
     format: &str,
     destination: Destination,
 ) -> Result<EmitResult, Error> {
-    if !format.eq_ignore_ascii_case(powerio_water::EPANET_INP) {
+    if !powerio_water::is_inp_token(format) {
         return Err(if known_format_name(format) {
             Error::new(
                 &codes::REQUEST_EMIT_UNSUPPORTED_VALUE_TYPE,

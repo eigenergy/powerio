@@ -132,12 +132,17 @@ impl FlowUnits {
         }
     }
 
-    /// Metres of water in one unit of pressure (psi or metres).
+    /// Metres of water in one unit of pressure (psi or metres), for a
+    /// fluid of specific gravity one; divide by the specific gravity for
+    /// another fluid, as EPANET does.
     #[must_use]
     pub const fn pressure_to_m(self) -> f64 {
-        // 1 psi = 6894.757 Pa; water at 4 °C: 9806.65 Pa per metre.
+        // EPANET's own constants (0.4333 psi per foot of water, 0.3048 m per
+        // foot), so converted settings match its results exactly; the
+        // physical value (6894.757 Pa per psi over 9806.65 Pa per metre) is
+        // 0.70307, 0.05 % lower.
         if self.is_us_customary() {
-            0.703_069_6
+            0.3048 / 0.4333
         } else {
             1.0
         }
@@ -191,6 +196,7 @@ impl HeadlossFormula {
 
 /// One demand on a junction: a base flow scaled by a pattern.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Demand {
     /// Base demand in flow units.
     pub base: f64,
@@ -202,6 +208,7 @@ pub struct Demand {
 
 /// A junction: a node with an elevation and demands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Junction {
     pub id: String,
     /// Elevation in length units.
@@ -216,6 +223,7 @@ pub struct Junction {
 
 /// A reservoir: a node with a fixed head, optionally scaled by a pattern.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Reservoir {
     pub id: String,
     /// Total head in length units.
@@ -225,6 +233,7 @@ pub struct Reservoir {
 
 /// A cylindrical (or volume curve) storage tank.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Tank {
     pub id: String,
     /// Bottom elevation in length units.
@@ -275,6 +284,7 @@ impl LinkStatus {
 
 /// A pipe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Pipe {
     pub id: String,
     pub node1: String,
@@ -302,6 +312,7 @@ pub enum PumpCharacteristic {
 
 /// A pump.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Pump {
     pub id: String,
     pub node1: String,
@@ -367,6 +378,7 @@ pub enum ValveSetting {
 
 /// A control valve.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Valve {
     pub id: String,
     pub node1: String,
@@ -380,6 +392,7 @@ pub struct Valve {
 
 /// A time pattern of multipliers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Pattern {
     pub id: String,
     pub multipliers: Vec<f64>,
@@ -387,6 +400,7 @@ pub struct Pattern {
 
 /// A data curve of `(x, y)` points.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Curve {
     pub id: String,
     /// The EPANET 2.2 curve type keyword (`PUMP`, `EFFICIENCY`, `VOLUME`,
@@ -408,6 +422,7 @@ pub enum StatusOverride {
 /// Every `[OPTIONS]` line, including these, is also kept verbatim in
 /// [`WaterNetwork::options_raw`] for a lossless write.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HydraulicOptions {
     pub flow_units: FlowUnits,
     pub headloss: HeadlossFormula,
@@ -437,6 +452,7 @@ impl Default for HydraulicOptions {
 
 /// The time settings, in seconds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TimeOptions {
     pub duration: u64,
     pub hydraulic_timestep: u64,
@@ -457,6 +473,7 @@ impl Default for TimeOptions {
 
 /// A section the model does not type, kept line for line.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RetainedSection {
     /// The section name without brackets, upper case.
     pub name: String,
@@ -464,8 +481,21 @@ pub struct RetainedSection {
     pub lines: Vec<String>,
 }
 
+impl RetainedSection {
+    /// A section named `name` (brackets omitted; stored upper case) with its
+    /// data lines.
+    #[must_use]
+    pub fn new(name: &str, lines: Vec<String>) -> Self {
+        Self {
+            name: name.to_ascii_uppercase(),
+            lines,
+        }
+    }
+}
+
 /// A water distribution network as stated by its source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub struct WaterNetwork {
     pub title: Vec<String>,
     pub junctions: Vec<Junction>,
@@ -495,6 +525,7 @@ pub struct WaterNetwork {
 
 /// A node reference resolved against the network tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NodeRef {
     Junction(usize),
     Reservoir(usize),

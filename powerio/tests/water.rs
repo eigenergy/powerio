@@ -59,6 +59,13 @@ fn emission_echoes_then_writes_canonically() {
         .unwrap(),
     );
     assert_eq!(echoed, std::fs::read(&path).unwrap());
+    // The aliases `resolve_format` reports as emittable emit the same bytes.
+    for alias in ["inp", "EPANET"] {
+        let by_alias = emitted_bytes(
+            powerio::emit(&module, alias, Destination::memory("out.inp").unwrap()).unwrap(),
+        );
+        assert_eq!(by_alias, echoed, "{alias}");
+    }
 
     // Without its source the module writes the canonical text, which reads
     // back to the same network.

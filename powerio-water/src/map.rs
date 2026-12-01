@@ -41,6 +41,7 @@ pub enum MapUnits {
 
 /// The `[BACKDROP]` section.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Backdrop {
     /// Lower left and upper right corners of the map, `[x0, y0, x1, y1]`.
     pub dimensions: Option<[f64; 4]>,

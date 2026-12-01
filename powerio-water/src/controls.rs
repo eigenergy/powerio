@@ -40,6 +40,7 @@ pub enum ControlCondition {
 
 /// A simple control: set `link` to `action` when `condition` holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Control {
     pub link: String,
     /// `Status(Open | Closed)` or `Setting(x)`, as in `[STATUS]`.

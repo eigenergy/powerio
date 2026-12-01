@@ -30,6 +30,7 @@ pub const DEFAULT_EFFICIENCY_PERCENT: f64 = 75.0;
 
 /// One pump's `[ENERGY]` entries.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PumpEnergyOptions {
     pub pump: String,
     /// Efficiency curve ID: flow (source flow units) against percent.
@@ -42,6 +43,7 @@ pub struct PumpEnergyOptions {
 
 /// The `[ENERGY]` section, in source units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnergyOptions {
     /// Efficiency of a pump without a curve, percent.
     pub global_efficiency: f64,
@@ -77,7 +79,11 @@ impl EnergyOptions {
 
 /// Whether `token` starts with `keyword`'s leading letters, ignoring case.
 fn is(token: &str, keyword: &str) -> bool {
-    token.len() >= keyword.len() && token[..keyword.len()].eq_ignore_ascii_case(keyword)
+    // `get` rather than slicing: a non-ASCII token has no char boundary at
+    // the keyword's length.
+    token
+        .get(..keyword.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(keyword))
 }
 
 fn malformed(line: &str, why: &str) -> Error {
