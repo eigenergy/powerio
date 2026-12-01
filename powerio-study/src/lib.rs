@@ -605,10 +605,18 @@ mod tests {
     #[test]
     fn rejects_cycles() {
         let mut p = StudyPlan::new();
-        p.add_step("a", StudyOperation::NormalizeNetwork, vec!["b".into()])
-            .unwrap();
-        p.add_step("b", StudyOperation::NormalizeNetwork, vec!["a".into()])
-            .unwrap();
+        p.add_step(
+            "a",
+            StudyOperation::AggregateContingencies,
+            vec!["b".into()],
+        )
+        .unwrap();
+        p.add_step(
+            "b",
+            StudyOperation::AggregateContingencies,
+            vec!["a".into()],
+        )
+        .unwrap();
         assert!(matches!(p.compile(), Err(StudyError::Cycle(_))));
     }
 }
