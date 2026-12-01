@@ -180,13 +180,12 @@ impl StudyPlan {
                 return Err(StudyError::TooManyDependencies(step.id.clone()));
             }
             for dependency in &step.dependencies {
-                let producer =
-                    self.steps
-                        .get(dependency)
-                        .ok_or_else(|| StudyError::UnknownDependency {
-                            step: step.id.clone(),
-                            dependency: dependency.clone(),
-                        })?;
+                self.steps
+                    .get(dependency)
+                    .ok_or_else(|| StudyError::UnknownDependency {
+                        step: step.id.clone(),
+                        dependency: dependency.clone(),
+                    })?;
                 dependents
                     .entry(dependency.clone())
                     .or_default()
