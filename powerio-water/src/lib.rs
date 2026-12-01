@@ -35,6 +35,7 @@ pub mod diagnostics;
 pub mod energy;
 pub mod hydraulics;
 pub mod inp;
+pub mod map;
 pub mod model;
 
 pub use model::WaterNetwork;
