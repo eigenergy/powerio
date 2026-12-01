@@ -2608,6 +2608,7 @@ name = "powerio-water"
 version = "0.12.5"
 dependencies = [
  "powerio-core",
+ "schemars",
  "serde",
  "serde_json",
 ]

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 /// quantity: the US customary flow units imply feet, inches, and psi; the
 /// metric ones imply metres, millimetres, and metres of head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum FlowUnits {
     /// Cubic feet per second.
@@ -151,6 +152,7 @@ impl FlowUnits {
 
 /// The pipe head loss formula.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum HeadlossFormula {
     /// Hazen-Williams, flow exponent 1.852 (the EPANET default).
@@ -196,6 +198,7 @@ impl HeadlossFormula {
 
 /// One demand on a junction: a base flow scaled by a pattern.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Demand {
     /// Base demand in flow units.
@@ -208,6 +211,7 @@ pub struct Demand {
 
 /// A junction: a node with an elevation and demands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Junction {
     pub id: String,
@@ -223,6 +227,7 @@ pub struct Junction {
 
 /// A reservoir: a node with a fixed head, optionally scaled by a pattern.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Reservoir {
     pub id: String,
@@ -233,6 +238,7 @@ pub struct Reservoir {
 
 /// A cylindrical (or volume curve) storage tank.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Tank {
     pub id: String,
@@ -253,6 +259,7 @@ pub struct Tank {
 
 /// The initial or fixed status of a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum LinkStatus {
     Open,
@@ -284,6 +291,7 @@ impl LinkStatus {
 
 /// A pipe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Pipe {
     pub id: String,
@@ -302,6 +310,7 @@ pub struct Pipe {
 
 /// How a pump sets its head.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum PumpCharacteristic {
     /// A head curve, by curve ID.
@@ -312,6 +321,7 @@ pub enum PumpCharacteristic {
 
 /// A pump.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Pump {
     pub id: String,
@@ -325,6 +335,7 @@ pub struct Pump {
 
 /// The kind of a control valve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ValveKind {
     /// Pressure reducing: holds downstream pressure at its setting.
@@ -370,6 +381,7 @@ impl ValveKind {
 
 /// A valve setting: a number, or a curve ID for a general purpose valve.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ValveSetting {
     Value(f64),
@@ -378,6 +390,7 @@ pub enum ValveSetting {
 
 /// A control valve.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Valve {
     pub id: String,
@@ -392,6 +405,7 @@ pub struct Valve {
 
 /// A time pattern of multipliers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Pattern {
     pub id: String,
@@ -400,6 +414,7 @@ pub struct Pattern {
 
 /// A data curve of `(x, y)` points.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Curve {
     pub id: String,
@@ -411,6 +426,7 @@ pub struct Curve {
 
 /// An initial status or setting override from `[STATUS]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum StatusOverride {
     Status(LinkStatus),
@@ -422,6 +438,7 @@ pub enum StatusOverride {
 /// Every `[OPTIONS]` line, including these, is also kept verbatim in
 /// [`WaterNetwork::options_raw`] for a lossless write.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct HydraulicOptions {
     pub flow_units: FlowUnits,
@@ -452,6 +469,7 @@ impl Default for HydraulicOptions {
 
 /// The time settings, in seconds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct TimeOptions {
     pub duration: u64,
@@ -473,6 +491,7 @@ impl Default for TimeOptions {
 
 /// A section the model does not type, kept line for line.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct RetainedSection {
     /// The section name without brackets, upper case.
@@ -495,6 +514,7 @@ impl RetainedSection {
 
 /// A water distribution network as stated by its source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct WaterNetwork {
     pub title: Vec<String>,

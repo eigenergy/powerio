@@ -28,6 +28,7 @@ pub const WATER_VISCOSITY: f64 = 1.004e-6;
 
 /// How a fixed resistance is derived where EPANET's own depends on flow.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum DarcyFriction {
     /// The fully rough (von Kármán) limit, independent of flow.
@@ -38,6 +39,7 @@ pub enum DarcyFriction {
 
 /// Options for [`HydraulicSnapshot::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct ResistanceOptions {
     pub darcy_friction: DarcyFriction,
@@ -55,6 +57,7 @@ impl Default for ResistanceOptions {
 /// statuses and settings (a control acting, a tank closing its inlets) and
 /// tank levels (a simulation carrying them between instants).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct OperatingState {
     /// Status or setting by link ID, in source units as in `[STATUS]`; it
@@ -75,6 +78,7 @@ impl OperatingState {
 
 /// The role a node plays in a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum NodeKind {
     Junction,
@@ -85,6 +89,7 @@ pub enum NodeKind {
 
 /// A node in SI units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct HydraulicNode {
     pub id: String,
@@ -101,6 +106,7 @@ pub struct HydraulicNode {
 
 /// Which way a resistive link admits flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum FlowDirection {
     Both,
@@ -110,6 +116,7 @@ pub enum FlowDirection {
 
 /// The law a link obeys in a snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum LinkLaw {
     /// `h_from - h_to = r q|q|^(α-1) + m q|q|`.
@@ -135,6 +142,7 @@ pub enum LinkLaw {
 
 /// The source table a link came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum LinkKind {
     Pipe,
@@ -144,6 +152,7 @@ pub enum LinkKind {
 
 /// A link in SI units, between dense node indices.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct HydraulicLink {
     pub id: String,
@@ -176,6 +185,7 @@ pub struct HydraulicSnapshot {
 
 /// A tank's storage in SI units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct HydraulicTank {
     /// Dense index of the tank's node.
@@ -191,6 +201,7 @@ pub struct HydraulicTank {
 
 /// A pump's wire-to-water efficiency.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum PumpEfficiency {
     /// One efficiency at every flow, as a fraction in `(0, 1]`.
@@ -242,6 +253,7 @@ impl PumpEfficiency {
 
 /// A pump's energy data at the snapshot's instant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct HydraulicPumpEnergy {
     /// Dense index of the pump's link.

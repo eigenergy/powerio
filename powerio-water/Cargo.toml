@@ -16,10 +16,14 @@ categories = ["science", "parsing"]
 # `test_data_dir()`: the networks this crate tests against, for downstream
 # solver tests.
 test-data = []
+# JSON Schema of the public records (`schemars::JsonSchema`), for consumers
+# that generate types from them.
+schema = ["dep:schemars", "powerio-core/schema"]
 
 [dependencies]
 powerio-core = { workspace = true }
 serde.workspace = true
+schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

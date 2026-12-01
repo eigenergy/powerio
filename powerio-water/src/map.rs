@@ -26,6 +26,7 @@ use crate::model::WaterNetwork;
 
 /// The units of a network's map coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum MapUnits {
     /// Arbitrary drawing units (EPANET's default).
@@ -41,6 +42,7 @@ pub enum MapUnits {
 
 /// The `[BACKDROP]` section.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Backdrop {
     /// Lower left and upper right corners of the map, `[x0, y0, x1, y1]`.

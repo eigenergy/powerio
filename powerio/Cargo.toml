@@ -34,7 +34,7 @@ gridfm = [
     "dep:powerio-matrix",
     "powerio-matrix/gridfm",
 ]
-schema = ["dep:schemars", "powerio-tx/schema", "powerio-core/schema", "powerio-dist/schema", "powerio-prob/schema", "powerio-tnd/schema"]
+schema = ["dep:schemars", "powerio-tx/schema", "powerio-core/schema", "powerio-dist/schema", "powerio-prob/schema", "powerio-tnd/schema", "powerio-water/schema"]
 
 [dependencies]
 powerio-archive.workspace = true

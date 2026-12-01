@@ -30,6 +30,7 @@ pub const DEFAULT_EFFICIENCY_PERCENT: f64 = 75.0;
 
 /// One pump's `[ENERGY]` entries.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct PumpEnergyOptions {
     pub pump: String,
@@ -43,6 +44,7 @@ pub struct PumpEnergyOptions {
 
 /// The `[ENERGY]` section, in source units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct EnergyOptions {
     /// Efficiency of a pump without a curve, percent.

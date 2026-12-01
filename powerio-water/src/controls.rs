@@ -26,6 +26,7 @@ use crate::model::{LinkStatus, StatusOverride, WaterNetwork};
 
 /// When a control acts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ControlCondition {
     /// The node's level (a tank) or pressure (a junction) is above `value`.
@@ -40,6 +41,7 @@ pub enum ControlCondition {
 
 /// A simple control: set `link` to `action` when `condition` holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Control {
     pub link: String,
