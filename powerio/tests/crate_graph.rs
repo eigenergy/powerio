@@ -112,7 +112,12 @@ fn the_dependency_graph_matches_the_settled_layout() {
     // optional feature and must stay optional so `cargo add powerio` does not
     // drag the sparse dependencies unconditionally.
     let facade = &graph["powerio"];
-    for required in ["powerio-core", "powerio-tx", "powerio-dist", "powerio-study"] {
+    for required in [
+        "powerio-core",
+        "powerio-tx",
+        "powerio-dist",
+        "powerio-study",
+    ] {
         assert!(facade.contains(required), "facade misses {required}");
     }
     assert!(
