@@ -212,10 +212,11 @@ impl StudyPlan {
             }
         }
         if ordered.len() != self.steps.len() {
-            let cycle = indegree
+            let unresolved: BTreeSet<_> = indegree
                 .into_iter()
                 .filter_map(|(id, n)| (n > 0).then_some(id))
                 .collect();
+            let cycle = cycle_members(&self.steps, &unresolved);
             return Err(StudyError::Cycle(cycle));
         }
 
@@ -241,6 +242,60 @@ impl StudyPlan {
 
         Ok(CompiledStudy { steps: ordered })
     }
+}
+
+/// Return only nodes that participate in a cycle, excluding nodes merely
+/// blocked downstream of one. The iterative DFS avoids recursion on large
+/// user-supplied study graphs.
+fn cycle_members(
+    steps: &BTreeMap<StudyStepId, StudyStep>,
+    candidates: &BTreeSet<StudyStepId>,
+) -> Vec<StudyStepId> {
+    let mut state = BTreeMap::<StudyStepId, u8>::new();
+    let mut path = Vec::<StudyStepId>::new();
+    let mut cyclic = BTreeSet::<StudyStepId>::new();
+
+    for start in candidates {
+        if state.get(start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+
+        state.insert(start.clone(), 1);
+        path.push(start.clone());
+        let mut frames = vec![(start.clone(), 0_usize)];
+
+        while let Some((node, next_dependency)) = frames.last_mut() {
+            let dependencies = &steps[node].dependencies;
+            if *next_dependency == dependencies.len() {
+                state.insert(node.clone(), 2);
+                frames.pop();
+                path.pop();
+                continue;
+            }
+
+            let dependency = dependencies[*next_dependency].clone();
+            *next_dependency += 1;
+            if !candidates.contains(&dependency) {
+                continue;
+            }
+
+            match state.get(&dependency).copied().unwrap_or(0) {
+                0 => {
+                    state.insert(dependency.clone(), 1);
+                    path.push(dependency.clone());
+                    frames.push((dependency, 0));
+                }
+                1 => {
+                    if let Some(cycle_start) = path.iter().position(|id| id == &dependency) {
+                        cyclic.extend(path[cycle_start..].iter().cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    cyclic.into_iter().collect()
 }
 
 /// A validated, deterministic execution order produced by [`StudyPlan::compile`].
@@ -630,6 +685,15 @@ mod tests {
             vec!["a".into()],
         )
         .unwrap();
-        assert!(matches!(p.compile(), Err(StudyError::Cycle(_))));
+        p.add_step(
+            "downstream",
+            StudyOperation::AggregateContingencies,
+            vec!["b".into()],
+        )
+        .unwrap();
+        assert!(matches!(
+            p.compile(),
+            Err(StudyError::Cycle(ids)) if ids == ["a", "b"]
+        ));
     }
 }
