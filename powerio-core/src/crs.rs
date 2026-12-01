@@ -61,8 +61,9 @@ pub enum Projection {
     WebMercator,
 }
 
-/// A coordinate system known by its EPSG code.
+/// A coordinate system known by its EPSG code, built by [`Crs::from_code`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Crs {
     /// `EPSG:<code>`.
     pub code: String,
