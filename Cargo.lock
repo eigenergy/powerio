@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-water"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "powerio-core",
  "serde",
