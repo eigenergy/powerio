@@ -605,7 +605,7 @@ fn epanet_input_rules() {
         " T1    850    120      100     150     0     0       *         NO",
     );
     let snap = build(&tour);
-    assert!(snap.tanks.is_empty());
+    assert!(snap.tanks.is_empty(), "{:?}", snap.tanks);
     assert_eq!(
         snap.nodes.iter().find(|n| n.id == "T1").unwrap().kind,
         NodeKind::Reservoir

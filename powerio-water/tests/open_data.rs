@@ -94,7 +94,8 @@ fn watermodels_reader_edge_cases() {
     assert_eq!(codes("error-section.inp"), ["READ.INP.SECTION_RETAINED"]);
     assert_eq!(read("error-section.inp").network.retained[0].name, "ERROR");
     assert_eq!(codes("no-sections.inp"), ["READ.INP.LINE_OUTSIDE_SECTION"]);
-    assert!(codes("top-comment.inp").is_empty());
+    let top = codes("top-comment.inp");
+    assert!(top.is_empty(), "{top:?}");
     assert_eq!(
         read("top-comment.inp").network.title,
         ["This is a valid section title."]
