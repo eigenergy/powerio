@@ -143,7 +143,32 @@ impl StudyPlan {
     pub fn compile(&self) -> Result<CompiledStudy, StudyError> {
         let mut indegree = BTreeMap::<StudyStepId, usize>::new();
         let mut dependents = BTreeMap::<StudyStepId, Vec<StudyStepId>>::new();
-        for step in self.steps.values() {
+        let mut declared_ids = BTreeSet::new();
+        for (key, step) in &self.steps {
+            if key != &step.id {
+                return Err(StudyError::StepKeyMismatch {
+                    key: key.clone(),
+                    step: step.id.clone(),
+                });
+            }
+            if step.id.trim().is_empty() {
+                return Err(StudyError::EmptyStepId);
+            }
+            if !declared_ids.insert(step.id.clone()) {
+                return Err(StudyError::DuplicateStep(step.id.clone()));
+            }
+            let mut seen_dependencies = BTreeSet::new();
+            for dependency in &step.dependencies {
+                if dependency == &step.id {
+                    return Err(StudyError::SelfDependency(step.id.clone()));
+                }
+                if !seen_dependencies.insert(dependency.clone()) {
+                    return Err(StudyError::DuplicateDependency {
+                        step: step.id.clone(),
+                        dependency: dependency.clone(),
+                    });
+                }
+            }
             let expected = step.operation.input_kind();
             if expected.is_none() && !step.dependencies.is_empty() {
                 return Err(StudyError::UnexpectedDependencies(step.id.clone()));
@@ -339,6 +364,10 @@ impl CompiledStudy {
 pub enum StudyError {
     EmptyStepId,
     DuplicateStep(StudyStepId),
+    StepKeyMismatch {
+        key: StudyStepId,
+        step: StudyStepId,
+    },
     SelfDependency(StudyStepId),
     DuplicateDependency {
         step: StudyStepId,
@@ -364,6 +393,10 @@ impl fmt::Display for StudyError {
         match self {
             Self::EmptyStepId => write!(f, "study step ID must not be empty"),
             Self::DuplicateStep(id) => write!(f, "study step '{id}' is already declared"),
+            Self::StepKeyMismatch { key, step } => write!(
+                f,
+                "study plan key '{key}' does not match contained step ID '{step}'"
+            ),
             Self::SelfDependency(id) => write!(f, "study step '{id}' depends on itself"),
             Self::DuplicateDependency { step, dependency } => {
                 write!(f, "step '{step}' repeats dependency '{dependency}'")
@@ -531,6 +564,47 @@ mod tests {
                 .unwrap()
                 .contains("source=source:ImportNetwork:")
         );
+    }
+
+    #[test]
+    fn rejects_inconsistent_deserialized_step_keys() {
+        let serialized = r#"{
+            "steps": {
+                "map-key": {
+                    "id": "different-id",
+                    "operation": "import_network",
+                    "dependencies": []
+                }
+            }
+        }"#;
+        let plan: StudyPlan = serde_json::from_str(serialized).unwrap();
+        assert!(matches!(
+            plan.compile(),
+            Err(StudyError::StepKeyMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_dependencies_after_deserialization() {
+        let serialized = r#"{
+            "steps": {
+                "source": {
+                    "id": "source",
+                    "operation": "import_network",
+                    "dependencies": []
+                },
+                "normalize": {
+                    "id": "normalize",
+                    "operation": "normalize_network",
+                    "dependencies": ["source", "source"]
+                }
+            }
+        }"#;
+        let plan: StudyPlan = serde_json::from_str(serialized).unwrap();
+        assert!(matches!(
+            plan.compile(),
+            Err(StudyError::DuplicateDependency { .. })
+        ));
     }
 
     #[test]
