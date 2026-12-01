@@ -139,10 +139,15 @@ impl StudyPlan {
         self.steps.values()
     }
 
-    /// Validate artifact edges and cycles, then compile a deterministic topological order.
+    /// Validate the plan and compile a deterministic topological execution order.
     pub fn compile(&self) -> Result<CompiledStudy, StudyError> {
-        let mut indegree = BTreeMap::<StudyStepId, usize>::new();
-        let mut dependents = BTreeMap::<StudyStepId, Vec<StudyStepId>>::new();
+        self.validate_structure()?;
+        let steps = self.topological_order()?;
+        self.validate_artifact_types()?;
+        Ok(CompiledStudy { steps })
+    }
+
+    fn validate_structure(&self) -> Result<(), StudyError> {
         let mut declared_ids = BTreeSet::new();
         for (key, step) in &self.steps {
             if key != &step.id {
@@ -157,6 +162,7 @@ impl StudyPlan {
             if !declared_ids.insert(step.id.clone()) {
                 return Err(StudyError::DuplicateStep(step.id.clone()));
             }
+
             let mut seen_dependencies = BTreeSet::new();
             for dependency in &step.dependencies {
                 if dependency == &step.id {
@@ -168,7 +174,14 @@ impl StudyPlan {
                         dependency: dependency.clone(),
                     });
                 }
+                if !self.steps.contains_key(dependency) {
+                    return Err(StudyError::UnknownDependency {
+                        step: step.id.clone(),
+                        dependency: dependency.clone(),
+                    });
+                }
             }
+
             let expected = step.operation.input_kind();
             if expected.is_none() && !step.dependencies.is_empty() {
                 return Err(StudyError::UnexpectedDependencies(step.id.clone()));
@@ -179,20 +192,26 @@ impl StudyPlan {
             if !step.operation.accepts_multiple_inputs() && step.dependencies.len() > 1 {
                 return Err(StudyError::TooManyDependencies(step.id.clone()));
             }
+        }
+        Ok(())
+    }
+
+    fn topological_order(&self) -> Result<Vec<StudyStep>, StudyError> {
+        let mut indegree: BTreeMap<_, _> = self
+            .steps
+            .values()
+            .map(|step| (step.id.clone(), step.dependencies.len()))
+            .collect();
+        let mut dependents = BTreeMap::<StudyStepId, Vec<StudyStepId>>::new();
+        for step in self.steps.values() {
             for dependency in &step.dependencies {
-                self.steps
-                    .get(dependency)
-                    .ok_or_else(|| StudyError::UnknownDependency {
-                        step: step.id.clone(),
-                        dependency: dependency.clone(),
-                    })?;
                 dependents
                     .entry(dependency.clone())
                     .or_default()
                     .push(step.id.clone());
             }
-            indegree.insert(step.id.clone(), step.dependencies.len());
         }
+
         let mut ready: BTreeSet<_> = indegree
             .iter()
             .filter_map(|(id, degree)| (*degree == 0).then_some(id.clone()))
@@ -211,23 +230,25 @@ impl StudyPlan {
                 }
             }
         }
+
         if ordered.len() != self.steps.len() {
             let unresolved: BTreeSet<_> = indegree
                 .into_iter()
-                .filter_map(|(id, n)| (n > 0).then_some(id))
+                .filter_map(|(id, degree)| (degree > 0).then_some(id))
                 .collect();
-            let cycle = cycle_members(&self.steps, &unresolved);
-            return Err(StudyError::Cycle(cycle));
+            return Err(StudyError::Cycle(cycle_members(
+                &self.steps,
+                &unresolved,
+            )));
         }
+        Ok(ordered)
+    }
 
-        // Check artifact compatibility only after graph validation. This
-        // ensures a cyclic graph is reported as a cycle even when its edges
-        // also cannot form a valid artifact pipeline.
+    fn validate_artifact_types(&self) -> Result<(), StudyError> {
         for step in self.steps.values() {
             if let Some(expected) = step.operation.input_kind() {
                 for dependency in &step.dependencies {
-                    let producer = &self.steps[dependency];
-                    let actual = producer.output_kind();
+                    let actual = self.steps[dependency].output_kind();
                     if actual != expected {
                         return Err(StudyError::ArtifactTypeMismatch {
                             step: step.id.clone(),
@@ -239,8 +260,7 @@ impl StudyPlan {
                 }
             }
         }
-
-        Ok(CompiledStudy { steps: ordered })
+        Ok(())
     }
 }
 
