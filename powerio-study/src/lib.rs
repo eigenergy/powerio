@@ -243,7 +243,11 @@ impl StudyPlan {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// A validated, deterministic execution order produced by [`StudyPlan::compile`].
+///
+/// Deserialization is intentionally not implemented: callers must compile a
+/// [`StudyPlan`] so execution cannot bypass graph validation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CompiledStudy {
     steps: Vec<StudyStep>,
 }
