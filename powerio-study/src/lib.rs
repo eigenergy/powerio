@@ -696,7 +696,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             p.compile(),
-            Err(StudyError::Cycle(ids)) if ids == ["a", "b"]
+            Err(StudyError::Cycle(ids))
+                if ids.iter().map(String::as_str).collect::<Vec<_>>() == ["a", "b"]
         ));
     }
 }
