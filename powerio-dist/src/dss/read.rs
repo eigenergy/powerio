@@ -103,31 +103,36 @@ pub(crate) fn parse_dss_collecting(
         dependencies: raw.dependencies.clone(),
     });
     let (net, found) = snapshot_network(&raw);
-    let invalid = found.iter().any(|d| {
+    let fatal = found.iter().find(|d| {
         d.severity() == powerio_core::DiagnosticSeverity::Error
             && d.code() != C::READ_DSS_GEOMETRY_UNRESOLVED.code
     });
     // A read that stopped at a limit says so in the error itself: the first
     // such diagnostic names the limit, and `DssReadLimits` raises two of them.
-    let limit = found
-        .iter()
-        .find(|d| d.code() == C::READ_DSS_INCLUDE_BUDGET.code)
-        .map(|d| d.message().to_owned());
-    diags.absorb(found);
-    if invalid {
-        let message = match limit {
+    let result = if let Some(cause) = fatal {
+        let message = match found
+            .iter()
+            .find(|d| d.code() == C::READ_DSS_INCLUDE_BUDGET.code)
+        {
             Some(limit) => format!(
-                "the read stopped at a limit: {limit}. `DssReadLimits` raises the include byte \
-                 and property limits"
+                "the read stopped at a limit: {}. `DssReadLimits` raises the include byte \
+                 and property limits",
+                limit.message()
             ),
-            None => "the static electrical snapshot could not be materialized; see the component diagnostics".into(),
+            None => format!(
+                "the static electrical snapshot could not be materialized ({})",
+                powerio_core::render_diagnostic(cause)
+            ),
         };
-        return Err(crate::error::Error::FormatRead {
+        Err(crate::error::Error::FormatRead {
             format: "OpenDSS",
             message,
-        });
-    }
-    Ok(net)
+        })
+    } else {
+        Ok(net)
+    };
+    diags.absorb(found);
+    result
 }
 
 /// Lowers an executed raw script into the typed model, returning the network
@@ -2746,22 +2751,22 @@ mod tests {
         let error =
             crate::parse(powerio_core::Source::from_memory("case.dss", input.as_bytes()).unwrap())
                 .unwrap_err();
-        let warnings = crate::diagnostics::render_diagnostics(error.diagnostics());
+        let findings = error.diagnostics();
         assert_eq!(
-            warnings
+            findings
                 .iter()
-                .filter(|w| w.contains("READ.DSS.INCLUDE_REFUSED"))
+                .filter(|d| d.code() == C::READ_DSS_INCLUDE_REFUSED.code)
                 .count(),
             2,
-            "absolute includes are refused as escapes: {warnings:?}"
+            "absolute includes are refused as escapes: {findings:?}"
         );
         assert_eq!(
-            warnings
+            findings
                 .iter()
-                .filter(|w| w.contains("READ.DSS.INCLUDE_LOAD_FAILED"))
+                .filter(|d| d.code() == C::READ_DSS_INCLUDE_LOAD_FAILED.code)
                 .count(),
             1,
-            "a relative include finds no named buffer: {warnings:?}"
+            "a relative include finds no named buffer: {findings:?}"
         );
     }
 

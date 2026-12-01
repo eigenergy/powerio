@@ -59,6 +59,21 @@ impl Reader<'_> {
         }
     }
 
+    fn report_suppressed_emf(&mut self, name: &str, source_hz: f64, solution_hz: f64) {
+        let mut finding = crate::diagnostics::Diagnostic::of(
+            &C::READ_DSS_SOURCE_FREQUENCY_MISMATCH,
+            format!("Vsource.{name} is set to {source_hz} Hz and supplies zero EMF at the {solution_hz} Hz solution frequency"),
+        )
+        .with_suggested_action(format!(
+            "To energize this source at {solution_hz} Hz, set its Frequency to {solution_hz}. \
+             To have sources inherit that frequency, put Set DefaultBaseFrequency={solution_hz} before New Circuit."
+        ));
+        let _ = finding.insert_detail("source", name.into());
+        let _ = finding.insert_detail("source_frequency_hz", source_hz.into());
+        let _ = finding.insert_detail("solution_frequency_hz", solution_hz.into());
+        self.diags.record(finding);
+    }
+
     fn emf_bus(&mut self, port: &Ports, grounded: bool, names: &mut BTreeSet<String>) -> String {
         if !grounded {
             return port.end.name.clone();
@@ -78,15 +93,19 @@ impl Reader<'_> {
     )]
     pub(super) fn resolved_sources(&mut self, raw: &RawDss) -> SourceResult<()> {
         require_snapshot_profile(raw)?;
-        // Resolve every source before modifying the reader. Then register
+        // Resolve every source before modifying the network. Then register
         // every original port before any source can allocate a virtual node.
         let mut resolved = Vec::new();
+        let solution_hz = raw.snapshot_frequency();
         for object in raw.of_class("vsource") {
             // Native construction and primitive checks still apply to disabled
             // sources. Only their electrical contribution is omitted.
-            let source = resolve(raw, object, self.net.base_frequency())
+            let source = resolve(raw, object, solution_hz)
                 .map_err(|error| format!("Vsource.{}: {error}", object.name))?;
             if raw.source_replay(object).enabled {
+                if let Some(source_hz) = source.suppressed_frequency {
+                    self.report_suppressed_emf(&object.name, source_hz, solution_hz);
+                }
                 let start = source_bus(&source.bus1)?;
                 let end = source_bus(&source.bus2)?;
                 resolved.push((object.name.clone(), source, start, end));

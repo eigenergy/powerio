@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The OpenDSS reader reports the source and solution frequencies when a mismatch suppresses
+  a voltage source's EMF. A failed snapshot now names the component error in
+  the parse message (#968).
+
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.
 
