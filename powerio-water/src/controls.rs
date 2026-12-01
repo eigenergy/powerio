@@ -69,8 +69,10 @@ pub(crate) fn parse_clock(tokens: &[&str]) -> Option<u64> {
     let mut seconds = parse_duration(&owned)?;
     match tokens.get(1).map(|t| t.to_ascii_uppercase()).as_deref() {
         None => {}
+        // EPANET's `hour()`: any time below 13 h; 12 to 12:59 AM is just
+        // after midnight, 12 to 12:59 PM just after noon.
         Some("AM") => {
-            if !(3_600..=12 * 3_600 + 3_599).contains(&seconds) {
+            if seconds >= 13 * 3_600 {
                 return None;
             }
             if seconds >= 12 * 3_600 {
@@ -78,7 +80,7 @@ pub(crate) fn parse_clock(tokens: &[&str]) -> Option<u64> {
             }
         }
         Some("PM") => {
-            if !(3_600..=12 * 3_600 + 3_599).contains(&seconds) {
+            if seconds >= 13 * 3_600 {
                 return None;
             }
             if seconds < 12 * 3_600 {
@@ -103,7 +105,9 @@ impl WaterNetwork {
             .flat_map(|s| &s.lines);
         let mut out = Vec::new();
         for line in lines {
-            let t: Vec<&str> = line.split_whitespace().collect();
+            // Quoted IDs may hold spaces, as everywhere in the file.
+            let owned = crate::inp::tokenize(line);
+            let t: Vec<&str> = owned.iter().map(String::as_str).collect();
             if t.is_empty() {
                 continue;
             }

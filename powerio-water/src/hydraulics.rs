@@ -23,8 +23,11 @@ use crate::model::{
 
 /// Standard gravity, m/s².
 pub const GRAVITY: f64 = 9.806_65;
-/// Kinematic viscosity of water at 20 °C, m²/s.
-pub const WATER_VISCOSITY: f64 = 1.004e-6;
+/// Kinematic viscosity of water at 20 °C, m²/s: EPANET's 1.1e-5 ft²/s.
+pub const WATER_VISCOSITY: f64 = 1.1e-5 * FT2;
+
+/// Square metres per square foot.
+const FT2: f64 = 0.3048 * 0.3048;
 
 /// How a fixed resistance is derived where EPANET's own depends on flow.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +131,11 @@ pub enum LinkLaw {
     },
     /// `h_to - h_from = a - b q^c`, `q ≥ 0`; speed already applied.
     PumpCurve { a: f64, b: f64, c: f64 },
+    /// EPANET's custom pump curve: `h_to - h_from = s² h(q / s)`, `q ≥ 0`,
+    /// with `h` piecewise linear through `points` (m³/s, m, at nominal
+    /// speed, flows increasing and heads decreasing), extended along its
+    /// end segments ([`curve_segment`]); `s` is the relative speed.
+    PumpTable { points: Vec<(f64, f64)>, speed: f64 },
     /// No flow.
     Closed,
     /// An active pressure or flow control valve. Its setting is a pressure
@@ -286,9 +294,13 @@ fn unmodelled_options(net: &WaterNetwork) -> Vec<Diagnostic> {
                 "`Demand Model {}`: the snapshot is demand driven (DDA); junction demands are met in full whatever the pressure",
                 words.get(1).map_or("", String::as_str)
             )),
-            ("PRESSURE", u) if !matches!(u, "EXPONENT" | "") => Some(format!(
-                "`Pressure {u}`: pressures are read in the units the flow units imply (psi for US customary, metres for SI)"
-            )),
+            // EPANET reads pressures in psi with US customary flow units,
+            // whatever PRESSURE says.
+            ("PRESSURE", u @ ("KPA" | "METERS")) if net.options.flow_units.is_us_customary() => {
+                Some(format!(
+                    "`Pressure {u}`: with US customary flow units, EPANET reads pressures in psi"
+                ))
+            }
             _ => None,
         };
         if let Some(note) = note {
@@ -398,9 +410,24 @@ fn pattern_factor(
     let Some(p) = p.filter(|p| !p.multipliers.is_empty()) else {
         return Ok(1.0);
     };
-    let step = net.times.pattern_timestep.max(1);
+    let step = net.times.effective_pattern_timestep();
     let period = ((time + net.times.pattern_start) / step) as usize % p.multipliers.len();
     Ok(p.multipliers[period])
+}
+
+/// The line `h = h0 + r x` of a piecewise linear curve's segment at `x`
+/// (EPANET's `curvecoeff`): the segment holding `x`, or the first or last
+/// one extended beyond the curve's ends. `points` has at least two points,
+/// in increasing `x`.
+#[must_use]
+pub fn curve_segment(points: &[(f64, f64)], x: f64) -> (f64, f64) {
+    let k = points
+        .windows(2)
+        .position(|w| x <= w[1].0)
+        .unwrap_or(points.len().saturating_sub(2));
+    let ((x0, y0), (x1, y1)) = (points[k], points[k + 1]);
+    let r = (y1 - y0) / (x1 - x0);
+    (y0 - r * x0, r)
 }
 
 /// Fit EPANET's power function `h = a - b q^c` to a pump curve, in the
@@ -512,7 +539,7 @@ impl HydraulicSnapshot {
         }
         // Pressures (valve settings, emitter coefficients) to head: EPANET
         // divides by the specific gravity in every unit system.
-        let pressure_to_m = units.pressure_to_m() / net.options.specific_gravity;
+        let pressure_to_m = net.options.pressure_to_m();
         diagnostics.extend(unmodelled_options(net));
         diagnostics.extend(unknown_state_ids(net, state));
 
@@ -539,7 +566,9 @@ impl HydraulicSnapshot {
             nodes.push(HydraulicNode {
                 id: r.id.clone(),
                 kind: NodeKind::Reservoir,
-                elevation: head * lf,
+                // EPANET keeps a reservoir's stated head as its elevation;
+                // its pattern moves only the head.
+                elevation: r.head * lf,
                 fixed_head: Some(head * lf),
                 demand: 0.0,
                 emitter: None,
@@ -569,6 +598,20 @@ impl HydraulicSnapshot {
                 .rev()
                 .find(|(id, _)| *id == t.id)
                 .map_or((t.elevation + t.initial_level) * lf, |(_, h)| *h);
+            // A tank of zero diameter without a volume curve has no volume:
+            // EPANET makes it a reservoir, a fixed head the simulation does
+            // not integrate.
+            if d <= 0.0 && t.volume_curve.is_none() {
+                nodes.push(HydraulicNode {
+                    id: t.id.clone(),
+                    kind: NodeKind::Reservoir,
+                    elevation: t.elevation * lf,
+                    fixed_head: Some(head),
+                    demand: 0.0,
+                    emitter: None,
+                });
+                continue;
+            }
             tanks.push(HydraulicTank {
                 node: nodes.len(),
                 initial_head: (t.elevation + t.initial_level) * lf,
@@ -609,7 +652,15 @@ impl HydraulicSnapshot {
         let mut links = Vec::with_capacity(net.link_count());
         let formula = net.options.headloss;
         let alpha = formula.flow_exponent();
-        let nu = WATER_VISCOSITY * net.options.viscosity;
+        // EPANET's VISCOSITY: above 1e-3 a multiplier of water's, else the
+        // viscosity itself, in ft²/s for US customary units or m²/s for SI.
+        let nu = if net.options.viscosity > 1e-3 {
+            WATER_VISCOSITY * net.options.viscosity
+        } else if units.is_us_customary() {
+            net.options.viscosity * FT2
+        } else {
+            net.options.viscosity
+        };
         let mut darcy_noted = false;
         for p in &net.pipes {
             let d = p.diameter * df;
@@ -625,7 +676,16 @@ impl HydraulicSnapshot {
                     10.667 * length / (p.roughness.powf(1.852) * d.powf(4.871))
                 }
                 HeadlossFormula::ChezyManning => {
-                    10.294 * p.roughness.powi(2) * length / d.powf(5.33)
+                    // EPANET's own form, in feet and cfs (its 1.49 is
+                    // Manning's US constant), then in metres and m³/s.
+                    const FT: f64 = 0.3048;
+                    const CFS: f64 = 0.028_316_846_592;
+                    let (d_ft, l_ft) = (d / FT, length / FT);
+                    let r_us = (4.0 * p.roughness / (1.49 * std::f64::consts::PI * d_ft * d_ft))
+                        .powi(2)
+                        * (d_ft / 4.0).powf(-1.333)
+                        * l_ft;
+                    r_us * FT / (CFS * CFS)
                 }
                 HeadlossFormula::DarcyWeisbach => {
                     let eps = p.roughness * units.roughness_to_m();
@@ -687,7 +747,11 @@ impl HydraulicSnapshot {
             let mut closed = false;
             let apply = |st: Option<StatusOverride>, speed: &mut f64, closed: &mut bool| match st {
                 Some(StatusOverride::Status(LinkStatus::Closed)) => *closed = true,
-                Some(StatusOverride::Status(_)) => *closed = false,
+                // EPANET: OPEN runs a pump at its nominal speed.
+                Some(StatusOverride::Status(_)) => {
+                    *speed = 1.0;
+                    *closed = false;
+                }
                 Some(StatusOverride::Setting(s)) => {
                     *speed = s;
                     *closed = false;
@@ -712,18 +776,37 @@ impl HydraulicSnapshot {
                         let curve = ix.curves.get(id.as_str()).copied().ok_or_else(|| {
                             unsupported(format!("pump `{}` names undefined curve `{id}`", p.id))
                         })?;
-                        let (a, b, c) = power_curve(&curve.points).ok_or_else(|| {
-                            unsupported(format!(
-                                "pump `{}`: curve `{id}` is not a one-point or a three-point (first at zero flow) power curve",
-                                p.id
-                            ))
-                        })?;
-                        // Curve units: flow units against length units.
-                        let (a, b) = (a * lf, b * lf / qf.powf(c));
-                        LinkLaw::PumpCurve {
-                            a: speed * speed * a,
-                            b: b * speed.powf(2.0 - c),
-                            c,
+                        // EPANET: one point, or three starting at zero flow,
+                        // fit a power function; any other curve is custom,
+                        // piecewise linear.
+                        let pts = &curve.points;
+                        if pts.len() == 1 || (pts.len() == 3 && pts[0].0 == 0.0) {
+                            let (a, b, c) = power_curve(pts).ok_or_else(|| {
+                                unsupported(format!(
+                                    "pump `{}`: curve `{id}` does not fit EPANET's power function (heads must fall as flows rise)",
+                                    p.id
+                                ))
+                            })?;
+                            // Curve units: flow units against length units.
+                            let (a, b) = (a * lf, b * lf / qf.powf(c));
+                            LinkLaw::PumpCurve {
+                                a: speed * speed * a,
+                                b: b * speed.powf(2.0 - c),
+                                c,
+                            }
+                        } else {
+                            let ok = pts.len() >= 2
+                                && pts.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 < w[0].1);
+                            if !ok {
+                                return Err(unsupported(format!(
+                                    "pump `{}`: custom curve `{id}` needs at least two points with flows rising and heads falling (EPANET's error 227)",
+                                    p.id
+                                )));
+                            }
+                            LinkLaw::PumpTable {
+                                points: pts.iter().map(|(q, h)| (q * qf, h * lf)).collect(),
+                                speed,
+                            }
                         }
                     }
                     PumpCharacteristic::Power(_) => {
@@ -736,7 +819,11 @@ impl HydraulicSnapshot {
             };
             let options = energy.pump(&p.id);
             let efficiency = pump_efficiency(&ix, &energy, &p.id, qf)?;
-            let price = options.and_then(|o| o.price).unwrap_or(energy.global_price);
+            // EPANET uses a pump's own price only when it is positive.
+            let price = options
+                .and_then(|o| o.price)
+                .filter(|p| *p > 0.0)
+                .unwrap_or(energy.global_price);
             let pattern = options
                 .and_then(|o| o.price_pattern.as_deref())
                 .or(energy.global_price_pattern.as_deref());

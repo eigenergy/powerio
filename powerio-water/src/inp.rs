@@ -13,9 +13,9 @@ use powerio_core::{Diagnostic, Error};
 
 use crate::diagnostics::codes;
 use crate::model::{
-    Curve, Demand, FlowUnits, HeadlossFormula, Junction, LinkStatus, Pattern, Pipe, Pump,
-    PumpCharacteristic, Reservoir, RetainedSection, StatusOverride, Tank, Valve, ValveKind,
-    ValveSetting, WaterNetwork,
+    Curve, Demand, FlowUnits, HeadlossFormula, Junction, LinkStatus, Pattern, Pipe, PressureUnits,
+    Pump, PumpCharacteristic, Reservoir, RetainedSection, StatusOverride, Tank, Unbalanced, Valve,
+    ValveKind, ValveSetting, WaterNetwork,
 };
 
 /// The reader's result: the network and its non-fatal findings.
@@ -85,11 +85,13 @@ const KNOWN_RETAINED: &[&str] = &[
     "BACKDROP",
     "TAGS",
     "LEAKAGE",
+    // Read by EPANET and ignored.
+    "ROUGHNESS",
 ];
 
 /// Split a data line into tokens. Double quoted tokens may hold spaces
 /// (EPANET 2.2 IDs).
-fn tokenize(line: &str) -> Vec<String> {
+pub(crate) fn tokenize(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -293,8 +295,12 @@ impl Reader {
                         malformed(self.line_no, format!("pump keyword `{key}` has no value"))
                     })?;
                     match key.as_str() {
+                        // EPANET makes a pump constant power whenever POWER
+                        // appears on its line, before or after HEAD.
                         "HEAD" => {
-                            characteristic = Some(PumpCharacteristic::HeadCurve(value.clone()));
+                            if !matches!(characteristic, Some(PumpCharacteristic::Power(_))) {
+                                characteristic = Some(PumpCharacteristic::HeadCurve(value.clone()));
+                            }
                         }
                         "POWER" => {
                             characteristic = Some(PumpCharacteristic::Power(self.num(
@@ -354,6 +360,15 @@ impl Reader {
             }
             Section::Demands => {
                 self.need(tokens, 2, "[DEMANDS]")?;
+                // EPANET's `MULTIPLY x` row sets the demand multiplier.
+                if tokens[0]
+                    .get(..4)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("MULT"))
+                {
+                    self.net.options.demand_multiplier =
+                        self.num(tokens, 1, "demand multiplier")?;
+                    return Ok(());
+                }
                 self.extra(tokens, 3, "[DEMANDS]");
                 let demand = Demand {
                     base: self.num(tokens, 1, "demand")?,
@@ -483,6 +498,60 @@ impl Reader {
             ("EMITTER", Some("EXPONENT")) => {
                 o.emitter_exponent = option_number(self.line_no, value_at(1))?;
             }
+            _ => self.solver_option(&upper, second.as_deref(), rest)?,
+        }
+        Ok(())
+    }
+
+    /// EPANET's convergence options (`TRIALS`, `ACCURACY`, `UNBALANCED`)
+    /// and the pressure unit; other keywords are left to `[OPTIONS]`'s
+    /// verbatim lines.
+    fn solver_option(
+        &mut self,
+        upper: &str,
+        second: Option<&str>,
+        rest: &[String],
+    ) -> Result<(), Error> {
+        let value_at = |i: usize| rest.get(i).map(String::as_str);
+        let o = &mut self.net.options;
+        match (upper, second) {
+            ("TRIALS", _) => {
+                let n = option_number(self.line_no, value_at(0))?;
+                if n < 1.0 {
+                    return Err(malformed(self.line_no, "TRIALS must be at least 1"));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    o.trials = n as u32;
+                }
+            }
+            ("ACCURACY", _) => o.accuracy = option_number(self.line_no, value_at(0))?,
+            ("PRESSURE", Some("PSI")) => o.pressure_units = Some(PressureUnits::Psi),
+            ("PRESSURE", Some("KPA")) => o.pressure_units = Some(PressureUnits::Kpa),
+            ("PRESSURE", Some("METERS")) => o.pressure_units = Some(PressureUnits::Meters),
+            ("UNBALANCED", word) => {
+                o.unbalanced = match word {
+                    Some("STOP") => Unbalanced::Stop,
+                    // EPANET: `CONTINUE n`, extra trials `n` (zero without).
+                    Some("CONTINUE") => Unbalanced::Continue(match value_at(1) {
+                        Some(t) => {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let n = option_number(self.line_no, Some(t))?.max(0.0) as u32;
+                            n
+                        }
+                        None => 0,
+                    }),
+                    _ => {
+                        return Err(malformed(
+                            self.line_no,
+                            format!(
+                                "UNBALANCED `{}` is not STOP or CONTINUE",
+                                value_at(0).unwrap_or_default()
+                            ),
+                        ));
+                    }
+                };
+            }
             _ => {}
         }
         Ok(())
@@ -498,6 +567,7 @@ impl Reader {
             ("HYDRAULIC", Some("TIMESTEP")) => Some((&mut t.hydraulic_timestep, 1)),
             ("PATTERN", Some("TIMESTEP")) => Some((&mut t.pattern_timestep, 1)),
             ("PATTERN", Some("START")) => Some((&mut t.pattern_start, 1)),
+            ("REPORT", Some("TIMESTEP")) => Some((&mut t.report_timestep, 1)),
             _ => None,
         };
         if let Some((slot, offset)) = target {
@@ -563,11 +633,16 @@ fn parse_number(token: &str) -> Option<f64> {
 }
 
 /// Parse an EPANET time: `h:mm[:ss]`, or a decimal with an optional unit
-/// (`SEC`, `MIN`, `HOURS`, `DAYS`; hours by default). AM and PM clock times
-/// are not durations and are refused.
+/// (`SEC`, `MIN`, `HOURS`, `DAYS`; hours by default), or a clock time with
+/// `AM` or `PM` (EPANET's `hour()` reads every time that way: `6 AM` is
+/// 6 h, `12 AM` is 0, `0:30 AM` is 0.5 h).
 pub(crate) fn parse_duration(tokens: &[String]) -> Option<u64> {
     let value = tokens.first()?;
     let unit = tokens.get(1).map(|u| u.to_ascii_uppercase());
+    if let Some(meridian @ ("AM" | "PM")) = unit.as_deref() {
+        let refs = [value.as_str(), meridian];
+        return crate::controls::parse_clock(&refs);
+    }
     if value.contains(':') {
         let mut seconds = 0.0;
         let mut scale = 3_600.0;
@@ -589,6 +664,47 @@ pub(crate) fn parse_duration(tokens: &[String]) -> Option<u64> {
     (v >= 0.0).then(|| (v * factor).round() as u64)
 }
 
+/// What EPANET refuses but this reader can represent, reported: IDs over
+/// its 31 characters (`MAXID`, error 252) and links from a node to itself
+/// (error 222).
+fn epanet_limits(net: &WaterNetwork, diagnostics: &mut Vec<Diagnostic>) {
+    for id in net
+        .junctions
+        .iter()
+        .map(|j| j.id.as_str())
+        .chain(net.reservoirs.iter().map(|r| r.id.as_str()))
+        .chain(net.tanks.iter().map(|t| t.id.as_str()))
+        .chain(
+            net.pipes
+                .iter()
+                .map(|p| p.id.as_str())
+                .chain(net.pumps.iter().map(|p| p.id.as_str()))
+                .chain(net.valves.iter().map(|v| v.id.as_str())),
+        )
+    {
+        if id.chars().count() > 31 {
+            diagnostics.push(Diagnostic::of(
+                &codes::VALIDATE_WATER_EPANET_LIMIT,
+                format!("ID `{id}` is longer than EPANET's 31 characters"),
+            ));
+        }
+    }
+    let ends = net
+        .pipes
+        .iter()
+        .map(|p| (&p.id, &p.node1, &p.node2))
+        .chain(net.pumps.iter().map(|p| (&p.id, &p.node1, &p.node2)))
+        .chain(net.valves.iter().map(|v| (&v.id, &v.node1, &v.node2)));
+    for (id, n1, n2) in ends {
+        if n1 == n2 {
+            diagnostics.push(Diagnostic::of(
+                &codes::VALIDATE_WATER_EPANET_LIMIT,
+                format!("link `{id}` runs from node `{n1}` to itself"),
+            ));
+        }
+    }
+}
+
 /// Check identities and references.
 fn validate(net: &WaterNetwork, diagnostics: &mut Vec<Diagnostic>) -> Result<(), Error> {
     let mut nodes = HashSet::new();
@@ -606,6 +722,7 @@ fn validate(net: &WaterNetwork, diagnostics: &mut Vec<Diagnostic>) -> Result<(),
             ));
         }
     }
+    epanet_limits(net, diagnostics);
     let mut links = HashSet::new();
     let ends = net
         .pipes
@@ -809,10 +926,14 @@ enum OptionField {
     Pattern,
     DemandMultiplier,
     EmitterExponent,
+    Trials,
+    Accuracy,
+    Unbalanced,
+    Pressure,
 }
 
 impl OptionField {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 11] = [
         Self::Units,
         Self::Headloss,
         Self::SpecificGravity,
@@ -820,6 +941,10 @@ impl OptionField {
         Self::Pattern,
         Self::DemandMultiplier,
         Self::EmitterExponent,
+        Self::Trials,
+        Self::Accuracy,
+        Self::Unbalanced,
+        Self::Pressure,
     ];
 
     /// The field a stated `key value` line sets, as the reader reads it.
@@ -837,6 +962,10 @@ impl OptionField {
             ("PATTERN", _) => Self::Pattern,
             ("DEMAND", "MULTIPLIER") => Self::DemandMultiplier,
             ("EMITTER", "EXPONENT") => Self::EmitterExponent,
+            ("TRIALS", _) => Self::Trials,
+            ("ACCURACY", _) => Self::Accuracy,
+            ("UNBALANCED", _) => Self::Unbalanced,
+            ("PRESSURE", "PSI" | "KPA" | "METERS") => Self::Pressure,
             _ => return None,
         })
     }
@@ -855,6 +984,18 @@ impl OptionField {
             Self::Pattern => o.default_pattern.as_deref() == Some(value),
             Self::DemandMultiplier => num(1) == Some(o.demand_multiplier),
             Self::EmitterExponent => num(1) == Some(o.emitter_exponent),
+            Self::Trials => num(0) == Some(f64::from(o.trials)),
+            Self::Accuracy => num(0) == Some(o.accuracy),
+            Self::Pressure => o.pressure_units == pressure_units_of(&first.to_ascii_uppercase()),
+            Self::Unbalanced => {
+                let word = first.to_ascii_uppercase();
+                match o.unbalanced {
+                    Unbalanced::Stop => word == "STOP",
+                    Unbalanced::Continue(n) => {
+                        word == "CONTINUE" && num(1).unwrap_or(0.0) == f64::from(n)
+                    }
+                }
+            }
         }
     }
 
@@ -869,6 +1010,10 @@ impl OptionField {
             Self::Pattern => o.default_pattern.is_some(),
             Self::DemandMultiplier => o.demand_multiplier != d.demand_multiplier,
             Self::EmitterExponent => o.emitter_exponent != d.emitter_exponent,
+            Self::Trials => o.trials != d.trials,
+            Self::Accuracy => o.accuracy != d.accuracy,
+            Self::Unbalanced => o.unbalanced != d.unbalanced,
+            Self::Pressure => o.pressure_units.is_some(),
         }
     }
 
@@ -882,7 +1027,31 @@ impl OptionField {
             Self::Pattern => format!("Pattern\t{}", id(o.default_pattern.as_deref()?)),
             Self::DemandMultiplier => format!("Demand Multiplier\t{}", o.demand_multiplier),
             Self::EmitterExponent => format!("Emitter Exponent\t{}", o.emitter_exponent),
+            Self::Trials => format!("Trials\t{}", o.trials),
+            Self::Accuracy => format!("Accuracy\t{}", o.accuracy),
+            Self::Unbalanced => match o.unbalanced {
+                Unbalanced::Stop => "Unbalanced\tStop".to_owned(),
+                Unbalanced::Continue(n) => format!("Unbalanced\tContinue {n}"),
+            },
+            Self::Pressure => format!(
+                "Pressure\t{}",
+                match o.pressure_units? {
+                    PressureUnits::Psi => "PSI",
+                    PressureUnits::Kpa => "KPA",
+                    PressureUnits::Meters => "METERS",
+                }
+            ),
         })
+    }
+}
+
+/// The pressure unit a `PRESSURE` keyword names.
+fn pressure_units_of(word: &str) -> Option<PressureUnits> {
+    match word {
+        "PSI" => Some(PressureUnits::Psi),
+        "KPA" => Some(PressureUnits::Kpa),
+        "METERS" => Some(PressureUnits::Meters),
+        _ => None,
     }
 }
 
@@ -893,14 +1062,16 @@ enum TimeField {
     HydraulicTimestep,
     PatternTimestep,
     PatternStart,
+    ReportTimestep,
 }
 
 impl TimeField {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Duration,
         Self::HydraulicTimestep,
         Self::PatternTimestep,
         Self::PatternStart,
+        Self::ReportTimestep,
     ];
 
     fn of(key: &str, value: &str) -> Option<Self> {
@@ -914,6 +1085,7 @@ impl TimeField {
             ("HYDRAULIC", "TIMESTEP") => Self::HydraulicTimestep,
             ("PATTERN", "TIMESTEP") => Self::PatternTimestep,
             ("PATTERN", "START") => Self::PatternStart,
+            ("REPORT", "TIMESTEP") => Self::ReportTimestep,
             _ => return None,
         })
     }
@@ -924,6 +1096,7 @@ impl TimeField {
             Self::HydraulicTimestep => t.hydraulic_timestep,
             Self::PatternTimestep => t.pattern_timestep,
             Self::PatternStart => t.pattern_start,
+            Self::ReportTimestep => t.report_timestep,
         }
     }
 
@@ -940,6 +1113,7 @@ impl TimeField {
             Self::HydraulicTimestep => "Hydraulic Timestep",
             Self::PatternTimestep => "Pattern Timestep",
             Self::PatternStart => "Pattern Start",
+            Self::ReportTimestep => "Report Timestep",
         };
         format!("{keyword}\t{}", hms(self.get(t)))
     }
@@ -1220,7 +1394,13 @@ mod tests {
         assert_eq!(t("15 MIN"), Some(900));
         assert_eq!(t("30 sec"), Some(30));
         assert_eq!(t("1 days"), Some(86_400));
-        assert_eq!(t("12 am"), None);
+        // Clock times, as EPANET's `hour()` reads them anywhere in [TIMES].
+        assert_eq!(t("12 am"), Some(0));
+        assert_eq!(t("0:30 AM"), Some(1_800));
+        assert_eq!(t("6 AM"), Some(21_600));
+        assert_eq!(t("12:30 PM"), Some(45_000));
+        assert_eq!(t("1 PM"), Some(46_800));
+        assert_eq!(t("13 PM"), None);
     }
 
     #[test]

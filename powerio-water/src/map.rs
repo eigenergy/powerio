@@ -91,7 +91,8 @@ impl WaterNetwork {
             .filter(|s| s.name == "BACKDROP")
             .flat_map(|s| &s.lines);
         for line in lines {
-            let t: Vec<&str> = line.split_whitespace().collect();
+            let owned = crate::inp::tokenize(line);
+            let t: Vec<&str> = owned.iter().map(String::as_str).collect();
             let Some(key) = t.first() else { continue };
             let rest = &t[1..];
             match key.to_ascii_uppercase().as_str() {

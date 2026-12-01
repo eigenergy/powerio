@@ -436,3 +436,172 @@ fn unmodelled_inputs_are_reported() {
     assert!(has("link `NOPE`"), "{messages:?}");
     assert!(has("tank `T9`"), "{messages:?}");
 }
+
+/// EPANET's convergence options read as typed values and survive edits.
+#[test]
+fn convergence_options_are_typed() {
+    use powerio_water::model::Unbalanced;
+    let path = format!(
+        "{}/tests/data/epanet-examples/Net1.inp",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut net = read_inp(&std::fs::read_to_string(path).unwrap())
+        .unwrap()
+        .network;
+    assert_eq!(net.options.trials, 40);
+    assert_eq!(net.options.accuracy, 0.001);
+    assert_eq!(net.options.unbalanced, Unbalanced::Continue(10));
+    net.options.trials = 100;
+    net.options.unbalanced = Unbalanced::Stop;
+    let back = read_inp(&write_inp(&net)).unwrap().network;
+    assert_eq!(back.options.trials, 100);
+    assert_eq!(back.options.unbalanced, Unbalanced::Stop);
+    // Defaults where the file is silent, and a refused value.
+    let bare = fixture("two_loop.inp");
+    let net = read_inp(&bare).unwrap().network;
+    assert_eq!(
+        (net.options.trials, net.options.unbalanced),
+        (200, Unbalanced::Stop)
+    );
+    assert!(read_inp(&bare.replace("[OPTIONS]", "[OPTIONS]\n Unbalanced Maybe")).is_err());
+}
+
+/// A pump curve that is not one point, or three starting at zero flow, is
+/// EPANET's custom curve: a table in SI units, interpolated and extended
+/// along its end segments.
+#[test]
+fn custom_pump_curves_become_tables() {
+    use powerio_water::hydraulics::curve_segment;
+    let text = fixture("feature_tour.inp").replace(
+        " C1   1500   250\n",
+        " C1   0   300\n C1   1000   280\n C1   2000   220\n C1   3000   100\n",
+    );
+    let net = read_inp(&text).unwrap().network;
+    let snap = HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).unwrap();
+    let pu9 = snap.links.iter().find(|l| l.id == "PU9").unwrap();
+    let LinkLaw::PumpTable { points, speed } = &pu9.law else {
+        panic!("{:?}", pu9.law)
+    };
+    assert_eq!(*speed, 1.0);
+    let (gpm, ft) = (FlowUnits::Gpm.to_m3_per_s(), FlowUnits::Gpm.length_to_m());
+    assert_eq!(points.len(), 4);
+    assert!((points[1].0 - 1000.0 * gpm).abs() < 1e-12);
+    assert!((points[1].1 - 280.0 * ft).abs() < 1e-12);
+    // Within a segment, and beyond the last along its slope.
+    let at = |q: f64| {
+        let (h0, r) = curve_segment(points, q);
+        h0 + r * q
+    };
+    assert!((at(1500.0 * gpm) - 250.0 * ft).abs() < 1e-9);
+    assert!((at(3500.0 * gpm) - 40.0 * ft).abs() < 1e-9);
+    // Heads must fall as flows rise.
+    let rising = text.replace(" C1   2000   220\n", " C1   2000   290\n");
+    let net = read_inp(&rising).unwrap().network;
+    assert!(HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).is_err());
+}
+
+/// The EPANET rules a review against its source found missing, one each.
+#[test]
+fn epanet_input_rules() {
+    use powerio_water::hydraulics::NodeKind;
+    let base = fixture("two_loop.inp");
+    let build = |text: &str| {
+        let net = read_inp(text).unwrap().network;
+        HydraulicSnapshot::build(&net, 0, ResistanceOptions::default()).unwrap()
+    };
+
+    // `[DEMANDS] MULTIPLY x` sets the demand multiplier.
+    let net = read_inp(
+        &base
+            .replace("Demand Multiplier  1.0\n", "")
+            .replace("[OPTIONS]", "[DEMANDS]\nMULTIPLY 2\n\n[OPTIONS]"),
+    )
+    .unwrap()
+    .network;
+    assert_eq!(net.options.demand_multiplier, 2.0);
+
+    // Quoted IDs in controls, and clock times before 1 AM.
+    let text = base
+        .replace("1    1     2     1000", "\"P 1\" 1 2 1000")
+        .replace(
+            "[TIMES]",
+            "[CONTROLS]\nLINK \"P 1\" CLOSED AT CLOCKTIME 0:30 AM\n\n[TIMES]",
+        );
+    let net = read_inp(&text).unwrap().network;
+    let c = net.controls().unwrap();
+    assert_eq!(c[0].link, "P 1");
+    assert_eq!(
+        c[0].condition,
+        powerio_water::controls::ControlCondition::ClockTime(1_800)
+    );
+
+    // Pressures in kPa with SI flow units, divided by the specific gravity.
+    let text = base.replace("Units              CMH", "Units CMH\nPressure KPA");
+    let net = read_inp(&text).unwrap().network;
+    assert!((net.options.pressure_to_m() - 0.3048 / (6.894_757 * 0.4333)).abs() < 1e-15);
+
+    // VISCOSITY below 1e-3 is the viscosity itself (m²/s in SI).
+    let net = read_inp(&base.replace("[OPTIONS]", "[OPTIONS]\nViscosity 1.0e-6"))
+        .unwrap()
+        .network;
+    assert_eq!(net.options.viscosity, 1.0e-6);
+
+    // The hydraulic step runs no longer than the report step.
+    let net = read_inp(&base.replace(
+        "[TIMES]",
+        "[TIMES]\nHydraulic Timestep 2:00\nReport Timestep 1:00",
+    ))
+    .unwrap()
+    .network;
+    assert_eq!(net.times.effective_hydraulic_timestep(), 3_600);
+
+    // A reservoir keeps its stated head as its elevation under a pattern.
+    let snap = build(
+        &base
+            .replace("1     210\n", "1     210   P\n")
+            .replace("[OPTIONS]", "[PATTERNS]\nP 0.5\n\n[OPTIONS]"),
+    );
+    let r = snap.nodes.iter().find(|n| n.id == "1").unwrap();
+    assert_eq!((r.elevation, r.fixed_head), (210.0, Some(105.0)));
+
+    // IDs EPANET would refuse are reported; [ROUGHNESS] is no unknown section.
+    let long = "J".repeat(32);
+    let read = read_inp(
+        &base
+            .replace("7     160    200", &format!("{long} 160 200"))
+            .replace("6    6     7", &format!("6    6     {long}"))
+            .replace("8    7     5", &format!("8    {long}     5"))
+            .replace("[OPTIONS]", "[ROUGHNESS]\n\n[OPTIONS]"),
+    )
+    .unwrap();
+    let codes: Vec<&str> = read
+        .diagnostics
+        .iter()
+        .map(powerio_core::Diagnostic::code)
+        .collect();
+    assert!(codes.contains(&"VALIDATE.WATER.EPANET_LIMIT"), "{codes:?}");
+    assert!(!codes.contains(&"READ.INP.SECTION_RETAINED"), "{codes:?}");
+
+    // A tank of zero diameter is a reservoir.
+    let tour = fixture("feature_tour.inp").replace(
+        " T1    850    120      100     150     50.5  0       *         NO",
+        " T1    850    120      100     150     0     0       *         NO",
+    );
+    let snap = build(&tour);
+    assert!(snap.tanks.is_empty());
+    assert_eq!(
+        snap.nodes.iter().find(|n| n.id == "T1").unwrap().kind,
+        NodeKind::Reservoir
+    );
+
+    // POWER makes a pump constant power whatever the keyword order, and
+    // [STATUS] OPEN runs a pump at its nominal speed.
+    let net = read_inp(
+        &fixture("feature_tour.inp").replace("HEAD C1  SPEED 1.0  PATTERN day", "POWER 5  HEAD C1"),
+    )
+    .unwrap()
+    .network;
+    assert_eq!(net.pumps[0].characteristic, PumpCharacteristic::Power(5.0));
+    let snap = build(&fixture("feature_tour.inp").replace("SPEED 1.0  PATTERN day", "SPEED 1.2"));
+    assert_eq!(snap.pump_energy[0].speed, 1.0);
+}

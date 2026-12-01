@@ -451,6 +451,61 @@ pub struct HydraulicOptions {
     pub default_pattern: Option<String>,
     pub demand_multiplier: f64,
     pub emitter_exponent: f64,
+    /// `TRIALS`: EPANET's iteration limit per hydraulic solve.
+    pub trials: u32,
+    /// `ACCURACY`: EPANET's convergence limit on the relative flow change
+    /// `Σ|Δq| / Σ|q|`.
+    pub accuracy: f64,
+    /// `UNBALANCED`: what EPANET does when `trials` run out.
+    pub unbalanced: Unbalanced,
+    /// `PRESSURE`: the units pressures are stated in, when the file names
+    /// them (see [`HydraulicOptions::pressure_to_m`]).
+    pub pressure_units: Option<PressureUnits>,
+}
+
+/// The units of pressures (`[OPTIONS] PRESSURE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum PressureUnits {
+    Psi,
+    Kpa,
+    Meters,
+}
+
+impl HydraulicOptions {
+    /// Metres of head per unit of stated pressure (valve settings, emitter
+    /// coefficients, pressure controls), as EPANET converts them: US
+    /// customary flow units always mean psi; with SI flow units, kPa when
+    /// stated, else metres (a stated PSI reads as metres). Divided by the
+    /// specific gravity.
+    #[must_use]
+    pub fn pressure_to_m(&self) -> f64 {
+        // EPANET's constants: 0.4333 psi per foot of water, 6.894757 kPa per
+        // psi, 0.3048 m per foot.
+        let per_unit = if self.flow_units.is_us_customary() {
+            self.flow_units.pressure_to_m()
+        } else if self.pressure_units == Some(PressureUnits::Kpa) {
+            0.3048 / (6.894_757 * 0.4333)
+        } else {
+            1.0
+        };
+        per_unit / self.specific_gravity
+    }
+}
+
+/// What EPANET does when a hydraulic solve has not converged within its
+/// trials (`[OPTIONS] UNBALANCED`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub enum Unbalanced {
+    /// Stop the run with an error (EPANET's default).
+    #[default]
+    Stop,
+    /// Run this many further trials with link statuses frozen, then accept
+    /// the state with a warning and continue.
+    Continue(u32),
 }
 
 impl Default for HydraulicOptions {
@@ -463,6 +518,10 @@ impl Default for HydraulicOptions {
             default_pattern: None,
             demand_multiplier: 1.0,
             emitter_exponent: 0.5,
+            trials: 200,
+            accuracy: 0.001,
+            unbalanced: Unbalanced::Stop,
+            pressure_units: None,
         }
     }
 }
@@ -476,6 +535,8 @@ pub struct TimeOptions {
     pub hydraulic_timestep: u64,
     pub pattern_timestep: u64,
     pub pattern_start: u64,
+    /// `REPORT TIMESTEP`; zero means the pattern time step.
+    pub report_timestep: u64,
 }
 
 impl Default for TimeOptions {
@@ -485,7 +546,39 @@ impl Default for TimeOptions {
             hydraulic_timestep: 3_600,
             pattern_timestep: 3_600,
             pattern_start: 0,
+            report_timestep: 3_600,
         }
+    }
+}
+
+impl TimeOptions {
+    /// The pattern time step EPANET runs with: a non-positive one is an
+    /// hour.
+    #[must_use]
+    pub fn effective_pattern_timestep(&self) -> u64 {
+        if self.pattern_timestep == 0 {
+            3_600
+        } else {
+            self.pattern_timestep
+        }
+    }
+
+    /// The hydraulic time step EPANET runs with: a non-positive one is an
+    /// hour, and it is no longer than the pattern or the report time step.
+    #[must_use]
+    pub fn effective_hydraulic_timestep(&self) -> u64 {
+        let pattern = self.effective_pattern_timestep();
+        let report = if self.report_timestep == 0 {
+            pattern
+        } else {
+            self.report_timestep
+        };
+        let h = if self.hydraulic_timestep == 0 {
+            3_600
+        } else {
+            self.hydraulic_timestep
+        };
+        h.min(pattern).min(report)
     }
 }
 

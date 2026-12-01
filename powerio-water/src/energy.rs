@@ -117,7 +117,8 @@ impl WaterNetwork {
             .filter(|s| s.name == "ENERGY")
             .flat_map(|s| &s.lines);
         for line in lines {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let owned = crate::inp::tokenize(line);
+            let tokens: Vec<&str> = owned.iter().map(String::as_str).collect();
             let Some(first) = tokens.first() else {
                 continue;
             };

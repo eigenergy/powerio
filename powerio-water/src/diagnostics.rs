@@ -26,6 +26,8 @@ pub mod codes {
             "a link names a node the network does not define", category = Data;
         VALIDATE_WATER_UNKNOWN_REFERENCE = "VALIDATE.WATER.UNKNOWN_REFERENCE", Warning,
             "a pattern, curve, or link reference names nothing the network defines";
+        VALIDATE_WATER_EPANET_LIMIT = "VALIDATE.WATER.EPANET_LIMIT", Warning,
+            "EPANET would refuse this element: an ID over 31 characters or a link from a node to itself";
         BUILD_WATER_UNSUPPORTED = "BUILD.WATER.UNSUPPORTED", Error,
             "the hydraulic view cannot represent a network element", category = Data;
         BUILD_WATER_ASSUMPTION = "BUILD.WATER.ASSUMPTION", Remark,
