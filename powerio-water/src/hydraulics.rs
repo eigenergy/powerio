@@ -9,14 +9,16 @@
 //! iteration and a fixed coefficient model cannot: the Darcy-Weisbach
 //! friction factor.
 
+use std::collections::HashMap;
+
 use powerio_core::{Diagnostic, Error};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::codes;
 use crate::energy::EnergyOptions;
 use crate::model::{
-    FlowUnits, HeadlossFormula, LinkStatus, NodeRef, PumpCharacteristic, StatusOverride, ValveKind,
-    ValveSetting, WaterNetwork,
+    Curve, FlowUnits, HeadlossFormula, LinkStatus, Pattern, PumpCharacteristic, StatusOverride,
+    ValveKind, ValveSetting, WaterNetwork,
 };
 
 /// Standard gravity, m/s².
@@ -242,20 +244,62 @@ fn minor_coefficient(k: f64, d: f64) -> f64 {
     8.0 * k / (GRAVITY * std::f64::consts::PI.powi(2) * d.powi(4))
 }
 
+/// The network's patterns, curves, and nodes by ID, built once per
+/// snapshot: a lookup per element would scan the tables, quadratic in a
+/// city-scale network (a pattern per junction is common).
+struct Index<'a> {
+    nodes: HashMap<&'a str, usize>,
+    patterns: HashMap<&'a str, &'a Pattern>,
+    curves: HashMap<&'a str, &'a Curve>,
+    default_pattern: Option<&'a Pattern>,
+}
+
+impl<'a> Index<'a> {
+    fn new(net: &'a WaterNetwork) -> Self {
+        // First definition wins, as `WaterNetwork::pattern` and `curve` find.
+        let mut patterns = HashMap::with_capacity(net.patterns.len());
+        for p in &net.patterns {
+            patterns.entry(p.id.as_str()).or_insert(p);
+        }
+        let mut curves = HashMap::with_capacity(net.curves.len());
+        for c in &net.curves {
+            curves.entry(c.id.as_str()).or_insert(c);
+        }
+        // Junctions, then reservoirs, then tanks: the snapshot's node order.
+        let mut nodes = HashMap::with_capacity(net.node_count());
+        let ids = net
+            .junctions
+            .iter()
+            .map(|n| n.id.as_str())
+            .chain(net.reservoirs.iter().map(|n| n.id.as_str()))
+            .chain(net.tanks.iter().map(|n| n.id.as_str()));
+        for (i, id) in ids.enumerate() {
+            nodes.entry(id).or_insert(i);
+        }
+        Self {
+            nodes,
+            patterns,
+            curves,
+            default_pattern: net.default_pattern(),
+        }
+    }
+}
+
 fn pattern_factor(
     net: &WaterNetwork,
+    ix: &Index<'_>,
     pattern: Option<&str>,
     time: u64,
     default: bool,
 ) -> Result<f64, Error> {
     let p = match pattern {
-        Some(id) => Some(net.pattern(id).ok_or_else(|| {
+        Some(id) => Some(ix.patterns.get(id).copied().ok_or_else(|| {
             Error::new(
                 &codes::BUILD_WATER_UNSUPPORTED,
                 format!("pattern `{id}` is not defined"),
             )
         })?),
-        None if default => net.default_pattern(),
+        None if default => ix.default_pattern,
         None => None,
     };
     let Some(p) = p.filter(|p| !p.multipliers.is_empty()) else {
@@ -286,7 +330,7 @@ fn power_curve(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 /// A pump's efficiency from `[ENERGY]`: its curve, converted to m³/s and
 /// fractions, else the global efficiency.
 fn pump_efficiency(
-    net: &WaterNetwork,
+    ix: &Index<'_>,
     energy: &EnergyOptions,
     pump: &str,
     qf: f64,
@@ -304,7 +348,7 @@ fn pump_efficiency(
         }
         return Ok(PumpEfficiency::Constant(e));
     };
-    let curve = net.curve(id).ok_or_else(|| {
+    let curve = ix.curves.get(id).copied().ok_or_else(|| {
         unsupported(format!(
             "pump `{pump}` names undefined efficiency curve `{id}`"
         ))
@@ -366,12 +410,13 @@ impl HydraulicSnapshot {
         let lf = units.length_to_m();
         let df = units.diameter_to_m();
         let mut diagnostics = Vec::new();
+        let ix = Index::new(net);
 
         let mut nodes = Vec::with_capacity(net.node_count());
         for j in &net.junctions {
             let mut demand = 0.0;
             for d in &j.demands {
-                demand += d.base * pattern_factor(net, d.pattern.as_deref(), time, true)?;
+                demand += d.base * pattern_factor(net, &ix, d.pattern.as_deref(), time, true)?;
             }
             nodes.push(HydraulicNode {
                 id: j.id.clone(),
@@ -386,7 +431,7 @@ impl HydraulicSnapshot {
             });
         }
         for r in &net.reservoirs {
-            let head = r.head * pattern_factor(net, r.head_pattern.as_deref(), time, false)?;
+            let head = r.head * pattern_factor(net, &ix, r.head_pattern.as_deref(), time, false)?;
             nodes.push(HydraulicNode {
                 id: r.id.clone(),
                 kind: NodeKind::Reservoir,
@@ -429,23 +474,17 @@ impl HydraulicSnapshot {
             });
         }
         let index = |id: &str| -> Result<usize, Error> {
-            let at = match net.node(id) {
-                Some(NodeRef::Junction(i)) => i,
-                Some(NodeRef::Reservoir(i)) => net.junctions.len() + i,
-                Some(NodeRef::Tank(i)) => net.junctions.len() + net.reservoirs.len() + i,
-                None => return Err(unsupported(format!("node `{id}` is not defined"))),
-            };
-            Ok(at)
+            ix.nodes
+                .get(id)
+                .copied()
+                .ok_or_else(|| unsupported(format!("node `{id}` is not defined")))
         };
-        let status_of = |link: &str| {
-            state
-                .status
-                .iter()
-                .rev()
-                .chain(net.status.iter().rev())
-                .find(|(id, _)| id == link)
-                .map(|(_, s)| s.clone())
-        };
+        // The last status stated for each link, the state's over the file's.
+        let mut statuses: HashMap<&str, &StatusOverride> = HashMap::new();
+        for (id, st) in net.status.iter().chain(state.status.iter()) {
+            statuses.insert(id.as_str(), st);
+        }
+        let status_of = |link: &str| statuses.get(link).map(|s| (*s).clone());
 
         let mut links = Vec::with_capacity(net.link_count());
         let formula = net.options.headloss;
@@ -521,7 +560,7 @@ impl HydraulicSnapshot {
         let mut pump_energy = Vec::with_capacity(net.pumps.len());
         for p in &net.pumps {
             let mut speed = p.speed.unwrap_or(1.0)
-                * pattern_factor(net, p.speed_pattern.as_deref(), time, false)?;
+                * pattern_factor(net, &ix, p.speed_pattern.as_deref(), time, false)?;
             let mut closed = false;
             match status_of(&p.id) {
                 Some(StatusOverride::Status(LinkStatus::Closed)) => closed = true,
@@ -533,7 +572,7 @@ impl HydraulicSnapshot {
             } else {
                 match &p.characteristic {
                     PumpCharacteristic::HeadCurve(id) => {
-                        let curve = net.curve(id).ok_or_else(|| {
+                        let curve = ix.curves.get(id.as_str()).copied().ok_or_else(|| {
                             unsupported(format!("pump `{}` names undefined curve `{id}`", p.id))
                         })?;
                         let (a, b, c) = power_curve(&curve.points).ok_or_else(|| {
@@ -559,7 +598,7 @@ impl HydraulicSnapshot {
                 }
             };
             let options = energy.pump(&p.id);
-            let efficiency = pump_efficiency(net, &energy, &p.id, qf)?;
+            let efficiency = pump_efficiency(&ix, &energy, &p.id, qf)?;
             let price = options.and_then(|o| o.price).unwrap_or(energy.global_price);
             let pattern = options
                 .and_then(|o| o.price_pattern.as_deref())
@@ -572,7 +611,7 @@ impl HydraulicSnapshot {
                 } else {
                     speed
                 },
-                price: price * pattern_factor(net, pattern, time, false)?,
+                price: price * pattern_factor(net, &ix, pattern, time, false)?,
             });
             links.push(HydraulicLink {
                 id: p.id.clone(),

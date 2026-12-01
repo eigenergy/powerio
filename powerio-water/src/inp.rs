@@ -6,7 +6,7 @@
 //! prints each number as its shortest round trip representation, so reading
 //! a canonical write recovers the exact network.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use powerio_core::{Diagnostic, Error};
@@ -127,6 +127,10 @@ struct Reader {
     emitters: Vec<(String, f64)>,
     pending_curve_kind: Option<String>,
     line_no: usize,
+    /// Where each pattern and curve ID sits in its table: their rows add to
+    /// the first definition, found here rather than by a scan per row.
+    pattern_at: HashMap<String, usize>,
+    curve_at: HashMap<String, usize>,
 }
 
 fn malformed(line_no: usize, message: impl std::fmt::Display) -> Error {
@@ -370,12 +374,15 @@ impl Reader {
                 for i in 1..tokens.len() {
                     values.push(self.num(tokens, i, "pattern multiplier")?);
                 }
-                match self.net.patterns.iter_mut().find(|p| p.id == tokens[0]) {
-                    Some(p) => p.multipliers.extend(values),
-                    None => self.net.patterns.push(Pattern {
+                if let Some(&i) = self.pattern_at.get(&tokens[0]) {
+                    self.net.patterns[i].multipliers.extend(values);
+                } else {
+                    self.pattern_at
+                        .insert(tokens[0].clone(), self.net.patterns.len());
+                    self.net.patterns.push(Pattern {
                         id: tokens[0].clone(),
                         multipliers: values,
-                    }),
+                    });
                 }
             }
             Section::Curves => {
@@ -385,9 +392,11 @@ impl Reader {
                     self.num(tokens, 1, "curve x")?,
                     self.num(tokens, 2, "curve y")?,
                 );
-                if let Some(c) = self.net.curves.iter_mut().find(|c| c.id == tokens[0]) {
-                    c.points.push(point);
+                if let Some(&i) = self.curve_at.get(&tokens[0]) {
+                    self.net.curves[i].points.push(point);
                 } else {
+                    self.curve_at
+                        .insert(tokens[0].clone(), self.net.curves.len());
                     self.net.curves.push(Curve {
                         id: tokens[0].clone(),
                         kind: self.pending_curve_kind.take(),
@@ -499,8 +508,13 @@ impl Reader {
     fn finish(mut self) -> Result<InpRead, Error> {
         // [DEMANDS] replaces the [JUNCTIONS] demand of each junction it names.
         let mut replaced: HashSet<String> = HashSet::new();
+        // The first junction with each ID, as a scan would find it.
+        let mut junction_at: HashMap<String, usize> = HashMap::new();
+        for (i, j) in self.net.junctions.iter().enumerate() {
+            junction_at.entry(j.id.clone()).or_insert(i);
+        }
         for (id, demand) in std::mem::take(&mut self.demand_rows) {
-            let Some(j) = self.net.junctions.iter_mut().find(|j| j.id == id) else {
+            let Some(j) = junction_at.get(&id).map(|&i| &mut self.net.junctions[i]) else {
                 self.diagnostics.push(Diagnostic::of(
                     &codes::VALIDATE_WATER_UNKNOWN_REFERENCE,
                     format!("[DEMANDS] names `{id}`, which is not a junction; the row was ignored"),
@@ -513,7 +527,7 @@ impl Reader {
             j.demands.push(demand);
         }
         for (id, k) in std::mem::take(&mut self.emitters) {
-            match self.net.junctions.iter_mut().find(|j| j.id == id) {
+            match junction_at.get(&id).map(|&i| &mut self.net.junctions[i]) {
                 Some(j) => j.emitter_coefficient = Some(k),
                 None => self.diagnostics.push(Diagnostic::of(
                     &codes::VALIDATE_WATER_UNKNOWN_REFERENCE,
@@ -615,8 +629,10 @@ fn validate(net: &WaterNetwork, diagnostics: &mut Vec<Diagnostic>) -> Result<(),
             format!("{owner} names {kind} `{id}`, which is not defined"),
         ));
     };
-    let has_pattern = |id: &str| net.patterns.iter().any(|p| p.id == id);
-    let has_curve = |id: &str| net.curves.iter().any(|c| c.id == id);
+    let patterns: HashSet<&str> = net.patterns.iter().map(|p| p.id.as_str()).collect();
+    let curves: HashSet<&str> = net.curves.iter().map(|c| c.id.as_str()).collect();
+    let has_pattern = |id: &str| patterns.contains(id);
+    let has_curve = |id: &str| curves.contains(id);
     for j in &net.junctions {
         for d in &j.demands {
             if let Some(p) = d.pattern.as_deref().filter(|p| !has_pattern(p)) {
@@ -677,6 +693,8 @@ pub fn read_inp(text: &str) -> Result<InpRead, Error> {
         emitters: Vec::new(),
         pending_curve_kind: None,
         line_no: 0,
+        pattern_at: HashMap::new(),
+        curve_at: HashMap::new(),
     };
     let mut section: Option<Section> = None;
     let mut retained_index: Option<usize> = None;
