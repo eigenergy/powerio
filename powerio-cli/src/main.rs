@@ -777,6 +777,10 @@ enum FormatArg {
     /// directory of documents).
     #[value(name = "cim-dist", alias = "cimdist")]
     CimDist,
+    /// EPANET `.inp` water distribution network (parse and emit; `convert`
+    /// writes water networks to this format only).
+    #[value(name = "epanet-inp", alias = "epanet", alias = "inp")]
+    EpanetInp,
 }
 
 impl FormatArg {
@@ -829,7 +833,8 @@ impl FormatArg {
             | FormatArg::PmdJson
             | FormatArg::PmdMathJson
             | FormatArg::BmopfJson
-            | FormatArg::CimDist => return None,
+            | FormatArg::CimDist
+            | FormatArg::EpanetInp => return None,
         })
     }
 
@@ -896,7 +901,8 @@ impl FormatArg {
             | FormatArg::Pwb
             | FormatArg::IeeeCdf
             | FormatArg::SincalMulticonductor
-            | FormatArg::SincalBalanced => None,
+            | FormatArg::SincalBalanced
+            | FormatArg::EpanetInp => None,
         }
     }
 
@@ -944,6 +950,7 @@ impl FormatArg {
             FormatArg::PmdMathJson => "pmd-math-json",
             FormatArg::BmopfJson => "bmopf-json",
             FormatArg::CimDist => "cim-dist",
+            FormatArg::EpanetInp => "epanet-inp",
         }
     }
 
@@ -2214,6 +2221,37 @@ fn run_summary(
         value["bus_merge"] = bus_merge_json(&merge);
         anyhow::Ok(value)
     };
+    let water = from == Some(FormatArg::EpanetInp)
+        || (from.is_none()
+            && input
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("inp")));
+    if water {
+        if merge_buses.is_some() || !selection.is_empty() {
+            fail_with!(
+                REQUEST_CLI_OPTION_INVALID,
+                "`--merge-buses` and input selection apply to electrical networks, not an \
+                 EPANET water network"
+            );
+        }
+        let source = if is_stdin(input) {
+            stdin_source()?
+        } else {
+            powerio_core::Source::open(input)
+                .with_context(|| format!("reading {}", input.display()))?
+        };
+        let module = powerio::parse_with_options(source, &parse_options(Some("epanet-inp"))?)
+            .with_context(|| format!("reading {}", input.display()))?;
+        let powerio::PioValue::WaterNetwork(network) = module.value() else {
+            unreachable!("the epanet-inp reader returns a water network")
+        };
+        let diagnostics = powerio_core::render_diagnostics(module.diagnostics());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&water_summary_json(network, &diagnostics))?
+        );
+        return Ok(());
+    }
     let value =
         if from == Some(FormatArg::Gridfm) || (from.is_none() && looks_like_gridfm_dir(input)) {
             let (network, diagnostics) = parse_gridfm_scenario(input, scenario)?;
@@ -2246,6 +2284,30 @@ fn run_summary(
         };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+/// The `summary` JSON of an EPANET water network: element counts, units,
+/// and the simulation horizon, in the source's own units.
+fn water_summary_json(
+    network: &powerio::WaterNetwork,
+    diagnostics: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "water",
+        "junctions": network.junctions.len(),
+        "reservoirs": network.reservoirs.len(),
+        "tanks": network.tanks.len(),
+        "pipes": network.pipes.len(),
+        "pumps": network.pumps.len(),
+        "valves": network.valves.len(),
+        "patterns": network.patterns.len(),
+        "curves": network.curves.len(),
+        "flow_units": network.options.flow_units.keyword(),
+        "headloss": network.options.headloss.keyword(),
+        "duration_s": network.times.duration,
+        "hydraulic_timestep_s": network.times.hydraulic_timestep,
+        "diagnostics": diagnostics,
+    })
 }
 
 /// The rule a `--merge-buses` spec names for `network`. Every rule merges
@@ -2779,6 +2841,13 @@ fn convert_parsed_module(
     // refused conversion still shows why (an element the reader could not
     // type) ahead of the error, in text and in the JSON array alike.
     report_diagnostics(module.diagnostics());
+    if to == FormatArg::EpanetInp && !matches!(module.value(), powerio::PioValue::WaterNetwork(_)) {
+        fail_with!(
+            REQUEST_CLI_FAMILY_MISMATCH,
+            "`epanet-inp` writes water networks; {} has no water form",
+            module.value().type_name()
+        );
+    }
     match &module.value() {
         powerio::PioValue::BalancedNetwork(_) => {
             let module = module.map_value(|value| match value {

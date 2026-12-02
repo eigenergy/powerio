@@ -180,8 +180,9 @@ const fn info(
 /// Resolve a format token or common alias to facade owned metadata.
 ///
 /// This includes transmission and distribution grid exchange formats, the
-/// standalone geographic layer document, and the three PSS/E contingency
-/// analysis files. PowerIO IR is not a grid exchange format and therefore is
+/// standalone geographic layer document, the three PSS/E contingency
+/// analysis files, and EPANET `.inp` water networks (not a grid format, so
+/// not in [`grid_formats`]). PowerIO IR is not a grid exchange format and therefore is
 /// not returned here.
 ///
 #[must_use]
@@ -208,6 +209,9 @@ pub fn resolve_format(name: &str) -> Option<FormatInfo> {
     }
     if let Some(kind) = crate::contingency_file_of_token(name) {
         return Some(info(kind.token(), Some(kind.extension()), false, true));
+    }
+    if powerio_water::is_inp_token(name) {
+        return Some(info(powerio_water::EPANET_INP, Some("inp"), false, true));
     }
     if let Some(format) = powerio_tx::format::parse_target_format(name) {
         let is_cgmes = format == powerio_tx::TargetFormat::Cgmes;
@@ -249,6 +253,18 @@ pub fn resolve_format(name: &str) -> Option<FormatInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epanet_resolves_outside_the_grid_catalog() {
+        let inp = resolve_format("epanet-inp").unwrap();
+        assert_eq!(inp, resolve_format("EPANET").unwrap());
+        assert_eq!(inp, resolve_format("inp").unwrap());
+        assert_eq!(
+            (inp.extension, inp.is_directory, inp.can_emit),
+            (Some("inp"), false, true)
+        );
+        assert!(grid_formats().all(|f| f.format.token != "epanet-inp"));
+    }
 
     #[test]
     fn aliases_resolve_to_one_canonical_descriptor() {
