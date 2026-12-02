@@ -642,6 +642,13 @@ pub struct WaterNetwork {
     pub coordinates: Vec<(String, f64, f64)>,
     /// Link interior vertices by link ID, in source order.
     pub vertices: Vec<(String, f64, f64)>,
+    /// The coordinate system the coordinates are in, when a comment in
+    /// `[COORDINATES]` names its EPSG code (`;EPSG:7855 GDA2020 / MGA zone
+    /// 55`), written `EPSG:7855`. EPANET has no field for it; this is a
+    /// convention some tools follow, and the code may be one a consumer
+    /// cannot convert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_system: Option<String>,
     /// Sections kept verbatim: controls, rules, energy, quality, report, and
     /// any others.
     pub retained: Vec<RetainedSection>,

@@ -661,3 +661,35 @@ fn constant_power_pumps() {
             .is_none()
     );
 }
+
+/// A comment in `[COORDINATES]` that names an EPSG code states the
+/// coordinates' system; a canonical write keeps it, and other comments, or
+/// a code elsewhere, state nothing.
+#[test]
+fn a_coordinates_comment_names_the_coordinate_system() {
+    let source = fixture("two_loop.inp");
+    let with =
+        |comment: &str| source.replacen("[COORDINATES]", &format!("[COORDINATES]\n;{comment}"), 1);
+
+    let named = read_inp(&with("EPSG:7855 GDA2020 / MGA zone 55"))
+        .unwrap()
+        .network;
+    assert_eq!(named.coordinate_system.as_deref(), Some("EPSG:7855"));
+    let text = write_inp(&named);
+    assert!(text.contains("[COORDINATES]\n;EPSG:7855\n"), "{text}");
+    assert_eq!(read_inp(&text).unwrap().network, named);
+
+    let lower = read_inp(&with("  epsg:28356")).unwrap().network;
+    assert_eq!(lower.coordinate_system.as_deref(), Some("EPSG:28356"));
+
+    for comment in ["Node X-Coord Y-Coord", "EPSG:", "EPSG:x55", "see EPSG:7855"] {
+        let none = read_inp(&with(comment)).unwrap().network;
+        assert_eq!(none.coordinate_system, None, "{comment}");
+    }
+    let elsewhere = source.replacen("[TITLE]", "[TITLE]\n;EPSG:7855", 1);
+    assert_eq!(
+        read_inp(&elsewhere).unwrap().network.coordinate_system,
+        None
+    );
+    assert_eq!(read_inp(&source).unwrap().network.coordinate_system, None);
+}
