@@ -148,7 +148,9 @@ fn two_loop_snapshot_in_si() {
     assert_eq!(reservoir.fixed_head, Some(210.0));
     // 100 m³/h at node 2.
     assert!((snap.nodes[0].demand - 100.0 / 3600.0).abs() < 1e-15);
-    // Pipe 1: Hazen-Williams r = 10.667 L / (C^1.852 d^4.871).
+    // Pipe 1: Hazen-Williams as EPANET states it, r = 4.727 L / (C^1.852
+    // d^4.871) in feet and cfs, which is 10.66683 in metres and m³/s (the
+    // rounded 10.667 is 1.6e-5 off: centimetres of head over long mains).
     let LinkLaw::Resistance {
         r,
         alpha,
@@ -158,7 +160,10 @@ fn two_loop_snapshot_in_si() {
     else {
         panic!("pipe 1 is resistive")
     };
-    let expected = 10.667 * 1000.0 / (130f64.powf(1.852) * 0.4572f64.powf(4.871));
+    let (ft, cfs) = (0.3048f64, 0.028_316_846_592f64);
+    let si = 4.727 * ft.powf(4.871) / cfs.powf(1.852);
+    assert!((si - 10.666_83).abs() < 1e-5);
+    let expected = si * 1000.0 / (130f64.powf(1.852) * 0.4572f64.powf(4.871));
     assert!((r - expected).abs() < 1e-12 * expected);
     assert_eq!((alpha, m, direction), (1.852, 0.0, FlowDirection::Both));
 }

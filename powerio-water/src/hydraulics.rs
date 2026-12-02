@@ -677,7 +677,14 @@ impl HydraulicSnapshot {
             }
             let r = match formula {
                 HeadlossFormula::HazenWilliams => {
-                    10.667 * length / (p.roughness.powf(1.852) * d.powf(4.871))
+                    // EPANET's own form, in feet and cfs (its 4.727), then
+                    // in metres and m³/s: the rounded SI constant 10.667
+                    // differs by 1.6e-5, centimetres over long mains.
+                    const FT: f64 = 0.3048;
+                    const CFS: f64 = 0.028_316_846_592;
+                    let (d_ft, l_ft) = (d / FT, length / FT);
+                    let r_us = 4.727 * l_ft / (p.roughness.powf(1.852) * d_ft.powf(4.871));
+                    r_us * FT / CFS.powf(1.852)
                 }
                 HeadlossFormula::ChezyManning => {
                     // EPANET's own form, in feet and cfs (its 1.49 is
