@@ -10,6 +10,7 @@ mod bounded;
 pub mod cim;
 pub mod codes;
 mod component_id;
+pub mod crs;
 pub mod dense;
 mod diagnostic;
 pub mod electrical;
