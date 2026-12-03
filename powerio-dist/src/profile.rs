@@ -402,16 +402,17 @@ impl DistLoadProfile {
                     );
                 }
 
-                // Check cursor hint first (`hours[k] <= hr <= hours[k + 1]`), falling back
-                // to binary search so sequential and random-access results never diverge.
+                // Check cursor hint first (`hours[k] <= hr < hours[k + 1]`), matching
+                // `partition_point(|&t| t <= hr)` so sequential and random-access results
+                // agree bitwise even with repeated timestamps or exact-knot instants.
                 let upper = if let Some(k) = cursor_hint.filter(|&k| k + 1 < n)
                     && hours[k] <= hr
-                    && hr <= hours[k + 1]
+                    && hr < hours[k + 1]
                 {
                     k + 1
                 } else if let Some(k) = cursor_hint.filter(|&k| k + 2 < n)
                     && hours[k + 1] <= hr
-                    && hr <= hours[k + 2]
+                    && hr < hours[k + 2]
                 {
                     k + 2
                 } else {
@@ -433,6 +434,12 @@ impl DistLoadProfile {
                 }
                 let lo = upper - 1;
                 let t0 = hours[lo];
+                if (hr - t0).abs() == 0.0 {
+                    return (
+                        DistProfileSample::new(self.p[lo], self.q.as_ref().map(|q| q[lo])),
+                        lo,
+                    );
+                }
                 let t1 = hours[upper];
                 let span = t1 - t0;
                 if span <= 0.0 {
@@ -771,6 +778,74 @@ mod tests {
             let gf = g.factor_for_year(yr).unwrap();
             assert!((d - exp_def).abs() < 1e-12, "yr={yr} def={d}");
             assert!((gf - exp_g).abs() < 1e-12, "yr={yr} g={gf}");
+        }
+    }
+
+    #[test]
+    fn cursor_matches_evaluate_bitwise_on_duplicate_knots_and_exact_knots() {
+        // `0.1_f64 + 1.0 * (0.3_f64 - 0.1_f64)` != `0.3_f64` in IEEE 754, and
+        // `hours = [1.0, 2.0, 2.0, 3.0]` has a repeated timestamp at `hr = 2.0`.
+        let dup_profile = DistLoadProfile::new(
+            "dup_knots",
+            DistProfileSchedule::ExplicitHours {
+                hours: Arc::from([1.0, 2.0, 2.0, 3.0].as_slice()),
+            },
+            Arc::from([0.1, 0.3, 0.7, 0.9].as_slice()),
+            Some(Arc::from([0.2, 0.6, 1.4, 1.8].as_slice())),
+            DistProfileMeaning::Multiplier,
+            DistProfilePrecision::Float64,
+            DistSamplingPolicy::OpenDssCapiV014,
+        )
+        .unwrap();
+
+        // Direct jump from default hint (0) to `hr = 2.0` must agree with `evaluate()` (`0.7`).
+        let t_two = SimulationInstant::from_seconds_f64(2.0 * 3_600.0).unwrap();
+        let mut fresh_cursor = dup_profile.cursor();
+        let seq_two = fresh_cursor.evaluate(&dup_profile, t_two);
+        let dir_two = dup_profile.evaluate(t_two);
+        assert_eq!(seq_two.p.to_bits(), dir_two.p.to_bits());
+        assert_eq!(seq_two.p.to_bits(), 0.7_f64.to_bits());
+        assert_eq!(seq_two.q.unwrap().to_bits(), 1.4_f64.to_bits());
+
+        let instants_hr = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 2.0, 1.0, 2.0];
+        let mut cursor = dup_profile.cursor();
+        for hr in instants_hr {
+            let t = SimulationInstant::from_seconds_f64(hr * 3_600.0).unwrap();
+            let direct = dup_profile.evaluate(t);
+            let via_cursor = cursor.evaluate(&dup_profile, t);
+            assert_eq!(
+                via_cursor.p.to_bits(),
+                direct.p.to_bits(),
+                "p bit mismatch at hr={hr}"
+            );
+            assert_eq!(
+                via_cursor.q.unwrap().to_bits(),
+                direct.q.unwrap().to_bits(),
+                "q bit mismatch at hr={hr}"
+            );
+        }
+
+        // Strict knots whose IEEE-754 `a + 1.0 * (b - a)` differs in the ULP from `b`.
+        let exact_profile = DistLoadProfile::new(
+            "exact_knots",
+            DistProfileSchedule::ExplicitHours {
+                hours: Arc::from([1.0, 2.0, 3.0].as_slice()),
+            },
+            Arc::from([0.1, 0.3, 0.7].as_slice()),
+            Some(Arc::from([0.1, 0.3, 0.7].as_slice())),
+            DistProfileMeaning::Multiplier,
+            DistProfilePrecision::Float64,
+            DistSamplingPolicy::OpenDssCapiV014,
+        )
+        .unwrap();
+        let mut exact_cursor = exact_profile.cursor();
+        for (hr, exp) in [(1.0, 0.1_f64), (2.0, 0.3_f64), (3.0, 0.7_f64)] {
+            let t = SimulationInstant::from_seconds_f64(hr * 3_600.0).unwrap();
+            let direct = exact_profile.evaluate(t);
+            let via_cursor = exact_cursor.evaluate(&exact_profile, t);
+            assert_eq!(direct.p.to_bits(), exp.to_bits());
+            assert_eq!(via_cursor.p.to_bits(), exp.to_bits());
+            assert_eq!(via_cursor.q.unwrap().to_bits(), exp.to_bits());
         }
     }
 }

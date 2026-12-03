@@ -175,12 +175,15 @@ pub enum DssLoadStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DssLoadReactiveSpec {
-    /// Explicit reactive power (`kvar=...`, `PFSpecified = false`).
+    /// Explicit `kvar=...` or unstated reactive specification (`PFSpecified = false`,
+    /// including the default PF when `pf=` was not explicitly written); absent or zero
+    /// `UseActual` `Q` evaluates to `0.0`.
     Kilovars {
         /// Base reactive power in `kvar`.
         kvar: f64,
     },
-    /// Power-factor specification (`pf=...` or default `0.88`, `PFSpecified = true` or `spec_kvar = false`).
+    /// Explicit power-factor specification (`pf=...`, `PFSpecified = true`); absent or zero
+    /// `UseActual` `Q` derives from `P` and `pf`.
     PowerFactor {
         /// Signed power factor in `[-1.0, 1.0]`, nonzero.
         pf: f64,
@@ -514,6 +517,7 @@ pub fn extract_dss_simulation(
     // Check ordered command sequence and replay simulation options.
     let mut state = OrderedOptionState::default();
     let mut solve_location: Option<String> = None;
+    let mut diagnostics = Vec::new();
 
     for event in &raw.sim_events {
         match event {
@@ -522,6 +526,7 @@ pub fn extract_dss_simulation(
                     return Err(sim_err(format!(
                         "{location}: `{command}` appears after `Solve` at {first_solve}; interleaved Solve/Edit programs and setup solves are unsupported"
                     ))
+                    .with_diagnostics(diagnostics)
                     .with_source(source.clone()));
                 }
             }
@@ -530,6 +535,7 @@ pub fn extract_dss_simulation(
                     return Err(sim_err(format!(
                         "{location}: `CalcVoltageBases` appears after `Solve` at {first_solve}"
                     ))
+                    .with_diagnostics(diagnostics)
                     .with_source(source.clone()));
                 }
             }
@@ -545,11 +551,15 @@ pub fn extract_dss_simulation(
                     return Err(sim_err(format!(
                         "{location}: `Set {name}={text}` appears after `Solve` at {first_solve}; multi-stage Solve scripts are unsupported"
                     ))
+                    .with_diagnostics(diagnostics)
                     .with_source(source.clone()));
                 }
                 state
                     .apply(*position, text, *f64_val, vec_val.as_deref(), location)
-                    .map_err(|e| e.with_source(source.clone()))?;
+                    .map_err(|e| {
+                        e.with_diagnostics(diagnostics.clone())
+                            .with_source(source.clone())
+                    })?;
             }
             RawSimEvent::Solve {
                 inline_options,
@@ -559,6 +569,7 @@ pub fn extract_dss_simulation(
                     return Err(sim_err(format!(
                         "{location}: multiple `Solve` commands are unsupported (previous `Solve` at {first_solve}); setup solves cannot invent settled equipment states"
                     ))
+                    .with_diagnostics(diagnostics)
                     .with_source(source.clone()));
                 }
                 for opt in inline_options {
@@ -570,15 +581,28 @@ pub fn extract_dss_simulation(
                             opt.vec_val.as_deref(),
                             location,
                         )
-                        .map_err(|e| e.with_source(source.clone()))?;
+                        .map_err(|e| {
+                            e.with_diagnostics(diagnostics.clone())
+                                .with_source(source.clone())
+                        })?;
                 }
                 solve_location = Some(location.clone());
             }
             RawSimEvent::UnsupportedCommand { verb, location } => {
-                return Err(sim_err(format!(
-                    "{location}: executive command `{verb}` is outside the restricted sequential simulation subset"
-                ))
-                .with_source(source.clone()));
+                if is_read_only_dss_command(verb) {
+                    diagnostics.push(Diagnostic::of(
+                        &C::READ_DSS_SIMULATION_COMMAND_IGNORED,
+                        format!(
+                            "{location}: read-only OpenDSS command `{verb}` has no effect on the portable simulation specification and was ignored"
+                        ),
+                    ));
+                } else {
+                    return Err(sim_err(format!(
+                        "{location}: executive command `{verb}` is outside the restricted sequential simulation subset"
+                    ))
+                    .with_diagnostics(diagnostics)
+                    .with_source(source.clone()));
+                }
             }
         }
     }
@@ -587,6 +611,7 @@ pub fn extract_dss_simulation(
         return Err(sim_err(format!(
             "{loc}: solution mode `{bad_mode}` requires native solved state and is unsupported"
         ))
+        .with_diagnostics(diagnostics)
         .with_source(source.clone()));
     }
 
@@ -599,6 +624,7 @@ pub fn extract_dss_simulation(
             return Err(sim_err(format!(
                 "effective solution mode `{other}` is not one of the sequential modes (`daily`, `yearly`, `dutycycle`, `time`)"
             ))
+            .with_diagnostics(diagnostics)
             .with_source(source.clone()));
         }
     };
@@ -611,18 +637,23 @@ pub fn extract_dss_simulation(
     };
 
     if state.stepsize.is_zero() {
-        return Err(
-            sim_err("simulation step size must be strictly positive").with_source(source.clone())
-        );
+        return Err(sim_err("simulation step size must be strictly positive")
+            .with_diagnostics(diagnostics)
+            .with_source(source.clone()));
     }
-    let initial_time = SimulationInstant::from_hour_and_seconds(state.hour, state.sec)
-        .map_err(|e| e.with_source(source.clone()))?;
+    let initial_time =
+        SimulationInstant::from_hour_and_seconds(state.hour, state.sec).map_err(|e| {
+            e.with_diagnostics(diagnostics.clone())
+                .with_source(source.clone())
+        })?;
     // Verify clock after `number` steps does not overflow.
     initial_time
         .checked_advance(state.stepsize, state.number)
-        .map_err(|e| e.with_source(source.clone()))?;
+        .map_err(|e| {
+            e.with_diagnostics(diagnostics.clone())
+                .with_source(source.clone())
+        })?;
 
-    let mut diagnostics = Vec::new();
     let control_mode_override_recorded = if state.controlmode == "off" {
         false
     } else if options.override_controls_off {
@@ -639,6 +670,7 @@ pub fn extract_dss_simulation(
             "effective controlmode is `{}`; sequential simulation requires `Set controlmode=off` after mode selection or an explicit controls-off override",
             state.controlmode
         ))
+        .with_diagnostics(diagnostics)
         .with_source(source.clone()));
     };
 
@@ -667,7 +699,10 @@ pub fn extract_dss_simulation(
 
     // Qualify static electrical subset & inactive controls.
     let capability_report = require_simulation_capability(&network, true, options.load_law_policy)
-        .map_err(|e| e.with_source(source.clone()))?;
+        .map_err(|e| {
+            e.with_diagnostics(diagnostics.clone())
+                .with_source(source.clone())
+        })?;
 
     Ok((
         DssExtractedSimulation {
@@ -877,6 +912,67 @@ fn parse_i32_exact(
         )));
     }
     Ok(v as i32)
+}
+
+fn is_read_only_dss_command(verb: &str) -> bool {
+    matches!(
+        verb,
+        "show"
+            | "export"
+            | "plot"
+            | "di_plot"
+            | "visualize"
+            | "yearlycurves"
+            | "comparecases"
+            | "totals"
+            | "totalpowers"
+            | "summary"
+            | "voltages"
+            | "currents"
+            | "powers"
+            | "seqvoltages"
+            | "seqcurrents"
+            | "seqpowers"
+            | "losses"
+            | "phaselosses"
+            | "cktlosses"
+            | "puvoltages"
+            | "vdiff"
+            | "nodediff"
+            | "nodelist"
+            | "allpceatbus"
+            | "allpdeatbus"
+            | "sample"
+            | "closedi"
+            | "save"
+            | "dump"
+            | "get"
+            | "?"
+            | "help"
+            | "comhelp"
+            | "about"
+            | "classes"
+            | "userclasses"
+            | "varvalues"
+            | "varnames"
+            | "uuids"
+            | "_showcontrolqueue"
+            | "exportoverloads"
+            | "exportvviolations"
+            | "addbusmarker"
+            | "clearbusmarkers"
+            | "latlongcoords"
+            | "giscoords"
+            | "gis"
+            | "calcincmatrix"
+            | "calcincmatrix_o"
+            | "calclaplacian"
+            | "zsc"
+            | "zsc10"
+            | "zsc012"
+            | "zscrefresh"
+            | "ysc"
+    )
 }
 
 fn sim_err(message: impl Into<String>) -> Error {

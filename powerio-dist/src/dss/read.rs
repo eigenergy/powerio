@@ -2612,6 +2612,34 @@ mod tests {
     }
 
     #[test]
+    fn load_kva_and_pf_decode_and_round_trip_without_stale_kva_extra() {
+        let net = parse_dss_str(
+            "New Circuit.c\n\
+             New Load.pos bus1=b.1 phases=1 kv=7.2 kva=20 pf=0.9\n\
+             New Load.neg bus1=b.2 phases=1 kv=7.2 kva=20 pf=-0.9\n\
+             New Load.def bus1=b.3 phases=1 kv=7.2 kva=20",
+        );
+        let pos = &net.loads()[0];
+        let neg = &net.loads()[1];
+        let def = &net.loads()[2];
+        assert!((pos.p_nom[0] - 18_000.0).abs() < 1e-9);
+        assert!((pos.q_nom[0] - 8_717.797_887_081_348).abs() < 1e-6);
+        assert!(!pos.extras.contains_key("kva"));
+        assert!((neg.p_nom[0] - 18_000.0).abs() < 1e-9);
+        assert!((neg.q_nom[0] + 8_717.797_887_081_348).abs() < 1e-6);
+        assert!((def.p_nom[0] - 17_600.0).abs() < 1e-9);
+
+        // Fresh DSS emission carries kw= and pf=, and respects typed p_nom edits
+        // without a leftover kva= extra overriding them on readback.
+        let mut edited = net.clone();
+        edited.loads_mut()[0].p_nom[0] = 27_000.0;
+        let emitted = crate::dss::write::emit_dss_text(&edited).text;
+        assert!(!emitted.to_ascii_lowercase().contains("kva="), "{emitted}");
+        let reparsed = parse_dss_str(&emitted);
+        assert!((reparsed.loads()[0].p_nom[0] - 27_000.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn generator_kw_after_kvar_resyncs_q() {
         // Set_Presentkvar rederives PF from kW and kvar; the later kw
         // write resyncs kvar from that PF. Constructor kW is 1000, so

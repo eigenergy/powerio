@@ -585,7 +585,11 @@ fn classify_untyped_object(
         // Verify controlled physical equipment exists so its fixed physical state is known.
         let target_check = match cls.as_str() {
             "regcontrol" => {
-                let xfmr = find_prop(obj, &["transformer"]);
+                let xfmr = find_prop(obj, &["transformer"]).or_else(|| {
+                    obj.props
+                        .first()
+                        .and_then(|(k, v)| k.is_none().then_some(v.as_str()))
+                });
                 match xfmr {
                     Some(t)
                         if network
@@ -1008,6 +1012,34 @@ new load.l3 phases=1 bus1=src.1 kv=0.24 kw=10 kvar=5 model=3
         assert!(
             codes.contains(&"SIM_READINESS.LOAD.MODEL_UNQUALIFIED"),
             "{codes:?}"
+        );
+    }
+
+    #[test]
+    fn positional_regcontrol_resolves_target_transformer() {
+        let dss_text = "\
+new circuit.sub basekv=12.47 pu=1.0 phases=3 bus1=src.1.2.3
+new transformer.t1 phases=3 windings=2 buses=[src.1.2.3 loadbus.1.2.3.0] conns=[delta wye] kvs=[12.47 0.4156921938] kvas=[500 500] taps=[1.0 1.01] xhl=4
+";
+        let mut net =
+            crate::parse(Source::from_memory("pos_reg.dss", dss_text.as_bytes()).unwrap())
+                .unwrap()
+                .into_value();
+        net.untyped_objects_mut().push(crate::model::UntypedObject {
+            class: "regcontrol".to_owned(),
+            name: "r1".to_owned(),
+            props: vec![
+                (None, "t1".to_owned()),
+                (Some("winding".to_owned()), "2".to_owned()),
+            ],
+        });
+        let report =
+            audit_simulation_capability(&net, true, LoadLawQualificationPolicy::QualifiedDssSubset);
+        assert!(report.is_qualified(), "{:?}", report.findings);
+        assert_eq!(report.inactive_controls.len(), 1);
+        assert_eq!(
+            report.inactive_controls[0].target_element.as_deref(),
+            Some("transformer.t1")
         );
     }
 }

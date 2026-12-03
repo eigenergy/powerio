@@ -169,8 +169,8 @@ fn unsupported_sequences_and_missing_references_report_locations() {
             "multiple `Solve`",
         ),
         (
-            "set mode=daily controlmode=off\nsample\nsolve\n",
-            "executive command `sample`",
+            "set mode=daily controlmode=off\nallocateloads\nsolve\n",
+            "executive command `allocateloads`",
         ),
         (
             "edit load.l1 daily=missing_shape\nset mode=daily controlmode=off\nsolve\n",
@@ -223,4 +223,53 @@ solve
     .unwrap();
     assert_eq!(proj.network().untyped_objects().as_slice(), []);
     assert_eq!(proj.restore_network().untyped_objects().len(), 2);
+}
+
+#[test]
+fn read_only_output_commands_warn_while_state_mutating_commands_reject() {
+    let deck_with_outputs = "\
+Clear
+New Circuit.c basekv=12.47 pu=1.0 phases=3 bus1=src
+New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.02 x1=0.05 length=1 units=km
+New Load.ld1 bus1=b1.1.2.3.0 phases=3 conn=wye kv=12.47 kw=30 kvar=12 vminpu=0.8 vmaxpu=1.2
+Set mode=daily controlmode=off stepsize=1h number=4
+Solve
+Sample
+Totals
+Show Voltages LN Nodes
+Export Currents
+Plot Profile
+";
+    let src = Source::from_memory("outputs.dss", deck_with_outputs.as_bytes()).unwrap();
+    let (sim, diags) =
+        extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap();
+    assert_eq!(sim.step_count, 4);
+    let ignored_count = diags
+        .iter()
+        .filter(|d| d.code() == "READ.DSS.SIMULATION_COMMAND_IGNORED")
+        .count();
+    assert_eq!(
+        ignored_count, 5,
+        "expected 5 ignored read-only commands: {diags:?}"
+    );
+
+    for mutating_verb in ["AllocateLoads", "MakePosSeq", "Reduce", "_SolveNoControl"] {
+        let bad_deck = format!(
+            "Clear\n\
+             New Circuit.c basekv=12.47 pu=1.0 phases=3 bus1=src\n\
+             New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.02 x1=0.05 length=1 units=km\n\
+             New Load.ld1 bus1=b1.1.2.3.0 phases=3 conn=wye kv=12.47 kw=30 kvar=12 vminpu=0.8 vmaxpu=1.2\n\
+             Set mode=daily controlmode=off stepsize=1h number=4\n\
+             Solve\n\
+             {mutating_verb}\n"
+        );
+        let bad_src = Source::from_memory("bad.dss", bad_deck.into_bytes()).unwrap();
+        let err = extract_dss_simulation(&bad_src, &DssSimulationImportOptions::default())
+            .expect_err("state-changing or extra solve command must fail");
+        assert_eq!(
+            err.diagnostics()[0].code(),
+            "READ.DSS.SIMULATION_UNSUPPORTED",
+            "verb={mutating_verb}"
+        );
+    }
 }

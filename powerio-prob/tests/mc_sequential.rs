@@ -507,3 +507,146 @@ fn duty_fallback_and_to_mc_ac_pf_at_preserve_expected_projection_and_diagnostics
         .expect_err("unknown line in observation must fail");
     assert_eq!(error_code(&err), "BUILD.INSTANCE.SHAPE_MISMATCH");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn unbalanced_branch_shares_zero_base_useactual_and_base_mismatch_validation() {
+    let mut net = parse_static_dss(
+        "Clear\n\
+         New Circuit.c basekv=12.47 pu=1.0 phases=3 bus1=src\n\
+         New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.05 x1=0.1 length=1 units=km\n\
+         New Load.unbal bus1=b1.1.2.3 phases=3 conn=wye kv=12.47 kw=1.5 kvar=0.6 vminpu=0.8 vmaxpu=1.2\n\
+         New Load.zero_base bus1=b1.1.2.3 phases=3 conn=wye kv=12.47 kw=0 kvar=0 vminpu=0.8 vmaxpu=1.2\n",
+    );
+    // Make `unbal` explicitly unbalanced across phases: [1000, 0, 500] W and [400, 0, 200] var.
+    net.loads_mut()[0].p_nom = vec![1_000.0, 0.0, 500.0];
+    net.loads_mut()[0].q_nom = vec![400.0, 0.0, 200.0];
+    net.loads_mut()[1].p_nom = vec![0.0, 0.0, 0.0];
+    net.loads_mut()[1].q_nom = vec![0.0, 0.0, 0.0];
+
+    let mult_prof = DistLoadProfile::new(
+        "s_mult",
+        DistProfileSchedule::FixedInterval {
+            step: SimulationDuration::from_seconds_f64(3_600.0).unwrap(),
+        },
+        Arc::from([1.0, 2.0]),
+        Some(Arc::from([1.0, 2.0])),
+        DistProfileMeaning::Multiplier,
+        DistProfilePrecision::Float64,
+        DistSamplingPolicy::OpenDssCapiV014,
+    )
+    .unwrap();
+    let act_prof = DistLoadProfile::new(
+        "s_act",
+        DistProfileSchedule::FixedInterval {
+            step: SimulationDuration::from_seconds_f64(3_600.0).unwrap(),
+        },
+        Arc::from([3.0, 6.0]),
+        Some(Arc::from([1.2, 2.4])),
+        DistProfileMeaning::ActualKilowattsKilovars,
+        DistProfilePrecision::Float64,
+        DistSamplingPolicy::OpenDssCapiV014,
+    )
+    .unwrap();
+
+    // Mismatched base_kw is rejected at construction.
+    let bad_binding = McLoadSimulationBinding::new("unbal", 3.0, 0.6);
+    let zero_binding = McLoadSimulationBinding::new("zero_base", 0.0, 0.0);
+    let settings = McSimulationSettings::new(
+        McSimulationMode::Daily,
+        SimulationDuration::from_seconds_f64(3_600.0).unwrap(),
+        2,
+    );
+    let mismatch_err = McSequentialSimulation::new(
+        net.clone(),
+        vec![mult_prof.clone(), act_prof.clone()],
+        Vec::new(),
+        vec![bad_binding, zero_binding.clone()],
+        settings.clone(),
+        Vec::new(),
+    )
+    .expect_err("binding base_kw disagreeing with sum(p_nom) must fail");
+    assert_eq!(
+        error_code(&mismatch_err),
+        "BUILD.INSTANCE.SIMULATION_INVALID"
+    );
+
+    // Matching bindings preserve unbalanced per-branch shares under both Multiplier and UseActual,
+    // while zero-base loads fall back to an even split under UseActual.
+    let unbal_mult = McLoadSimulationBinding::new("unbal", 1.5, 0.6)
+        .with_daily_profile(Some("s_mult".to_owned()));
+    let zero_act = zero_binding.with_daily_profile(Some("s_act".to_owned()));
+    let sim = McSequentialSimulation::new(
+        net.clone(),
+        vec![mult_prof, act_prof.clone()],
+        Vec::new(),
+        vec![unbal_mult, zero_act],
+        settings.clone(),
+        Vec::new(),
+    )
+    .expect("matching unbalanced bindings succeed");
+
+    // Step 0 (`t = 3600 s`): multiplier = 1.0 => exact [1000, 0, 500] W and [400, 0, 200] var;
+    // zero_base under UseActual = (3.0 kW, 1.2 kvar) => even [1000, 1000, 1000] W and [400, 400, 400] var.
+    let t0 = sim.step_schedule(0).unwrap().sample_time;
+    let (pf0, _) = sim.to_mc_ac_pf_at(t0).unwrap();
+    assert_eq!(pf0.network().loads()[0].p_nom, vec![1_000.0, 0.0, 500.0]);
+    assert_eq!(pf0.network().loads()[0].q_nom, vec![400.0, 0.0, 200.0]);
+    assert_eq!(
+        pf0.network().loads()[1].p_nom,
+        vec![1_000.0, 1_000.0, 1_000.0]
+    );
+    assert_eq!(pf0.network().loads()[1].q_nom, vec![400.0, 400.0, 400.0]);
+
+    // Step 1 (`t = 7200 s`): multiplier = 2.0 => [2000, 0, 1000] W and [800, 0, 400] var.
+    let t1 = sim.step_schedule(1).unwrap().sample_time;
+    let (pf1, _) = sim.to_mc_ac_pf_at(t1).unwrap();
+    assert_eq!(pf1.network().loads()[0].p_nom, vec![2_000.0, 0.0, 1_000.0]);
+    assert_eq!(pf1.network().loads()[0].q_nom, vec![800.0, 0.0, 400.0]);
+
+    // Unbalanced load under UseActual (3.0 kW, 1.2 kvar) also scales by its [2/3, 0, 1/3] shares.
+    let unbal_act = McLoadSimulationBinding::new("unbal", 1.5, 0.6)
+        .with_daily_profile(Some("s_act".to_owned()));
+    let sim_act = McSequentialSimulation::new(
+        net.clone(),
+        vec![act_prof],
+        Vec::new(),
+        vec![
+            unbal_act,
+            McLoadSimulationBinding::new("zero_base", 0.0, 0.0),
+        ],
+        settings,
+        Vec::new(),
+    )
+    .unwrap();
+    let eval_act = sim_act.evaluate_loads_at(t0).unwrap();
+    let unbal_p: Vec<f64> = eval_act
+        .iter()
+        .filter(|e| e.branch.load() == "unbal")
+        .map(|e| e.p_w)
+        .collect();
+    assert!((unbal_p[0] - 2_000.0).abs() < 1e-9);
+    assert!(unbal_p[1].abs() < 1e-12);
+    assert!((unbal_p[2] - 1_000.0).abs() < 1e-9);
+
+    // `with_network` rejects an edited network whose p_nom sum no longer matches binding.base_kw,
+    // while accepting an edited network that redistributes power across branches with the same sum.
+    let mut edited_total = net.clone();
+    edited_total.loads_mut()[0].p_nom = vec![2_000.0, 0.0, 500.0];
+    let rebind_err = sim
+        .clone()
+        .with_network(edited_total)
+        .expect_err("changing network load sum without updating binding must fail");
+    assert_eq!(error_code(&rebind_err), "BUILD.INSTANCE.SIMULATION_INVALID");
+
+    let mut redistributed = net;
+    redistributed.loads_mut()[0].p_nom = vec![300.0, 1_200.0, 0.0];
+    let rebound = sim
+        .with_network(redistributed)
+        .expect("redistributing branch shares with unchanged total succeeds");
+    let (pf_rebound, _) = rebound.to_mc_ac_pf_at(t1).unwrap();
+    assert_eq!(
+        pf_rebound.network().loads()[0].p_nom,
+        vec![600.0, 2_400.0, 0.0]
+    );
+}

@@ -422,6 +422,7 @@ fn portable_ir_survives_deleting_all_dss_csv_and_binary_profile_files_and_static
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn ieee13_controls_off_qualification_reports_unsupported_load_law_and_retains_inactive_controls() {
     let ieee13_dir = std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -493,6 +494,14 @@ fn ieee13_controls_off_qualification_reports_unsupported_load_law_and_retains_in
     );
     assert!(
         err_law
+            .diagnostics()
+            .iter()
+            .any(|d| d.code() == "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN"),
+        "capability failure must retain diagnostics gathered before qualification: {:?}",
+        err_law.diagnostics()
+    );
+    assert!(
+        err_law
             .to_string()
             .contains("SIM_READINESS.LOAD.MODEL_UNQUALIFIED"),
         "got {err_law}"
@@ -532,4 +541,94 @@ fn ieee13_controls_off_qualification_reports_unsupported_load_law_and_retains_in
             .is_empty(),
         "IEEE-13 Vsource decomposition must be recorded"
     );
+}
+
+#[test]
+fn j01_useactual_zero_q_and_read_only_commands_match_opendss_capi_0145() {
+    // Pinned against `DSS C-API 0.14.5`:
+    // In `Load.SetNominalLoad`, `ShapeFactor.im <> 0` governs UseActual Q:
+    // a `0.0` Q sample (discrete or interpolated) derives kvar from PF when
+    // `PFSpecified` is true (`pf=0.9` or `pf=-0.9`), and yields `0.0` when
+    // `kvar=` was specified or when default PF was left unstated.
+    let deck = "\
+Clear
+New Circuit.zeroq basekv=12.47 pu=1.0 phases=3 bus1=src r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001
+New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001 length=0.001 units=km
+New LoadShape.s_pos npts=3 interval=1 mult=(10.0 10.0 0.0) qmult=(0.0 5.0 0.0) useactual=yes
+New LoadShape.s_neg npts=3 interval=1 mult=(10.0 10.0 0.0) qmult=(0.0 -5.0 0.0) useactual=yes
+New LoadShape.s_cross npts=3 interval=0 hour=(1 2 3) mult=(10.0 10.0 10.0) qmult=(-2.0 0.0 2.0) useactual=yes
+New Load.ld_pf_pos bus1=b1.1.0 phases=1 conn=wye kv=7.2 kw=10 pf=0.9 vminpu=0.8 vmaxpu=1.2 daily=s_pos
+New Load.ld_pf_neg bus1=b1.2.0 phases=1 conn=wye kv=7.2 kw=10 pf=-0.9 vminpu=0.8 vmaxpu=1.2 daily=s_neg
+New Load.ld_kvar bus1=b1.3.0 phases=1 conn=wye kv=7.2 kw=10 kvar=4 vminpu=0.8 vmaxpu=1.2 daily=s_pos
+New Load.ld_def_pf bus1=b1.1.0 phases=1 conn=wye kv=7.2 kw=10 vminpu=0.8 vmaxpu=1.2 daily=s_pos
+New Load.ld_cross bus1=b1.2.0 phases=1 conn=wye kv=7.2 kw=10 pf=0.9 vminpu=0.8 vmaxpu=1.2 daily=s_cross
+Set voltagebases=(12.47)
+CalcVoltageBases
+Set mode=daily stepsize=1h number=3 controlmode=off
+Solve
+Show Voltages LN Nodes
+Totals
+Sample
+";
+    let source = Source::from_memory("zeroq.dss", deck.as_bytes())
+        .unwrap()
+        .with_format(FormatId::new("dss").unwrap());
+    let module = import_dss_sequential_simulation(source).unwrap();
+    let ignored_warnings = module
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code() == "READ.DSS.SIMULATION_COMMAND_IGNORED")
+        .count();
+    assert_eq!(ignored_warnings, 3);
+
+    let sim = module.into_value();
+    let q_from_pf09 = 10_000.0 * (1.0 / (0.9_f64 * 0.9_f64) - 1.0).sqrt(); // 4_843.221_048... var
+
+    let expected_steps: &[&[(&str, f64, f64)]] = &[
+        // Step 0 (`hr = 1.0`): qmult = 0.0 on s_pos/s_neg, -2.0 on s_cross
+        &[
+            ("ld_pf_pos", 10_000.0, q_from_pf09),
+            ("ld_pf_neg", 10_000.0, -q_from_pf09),
+            ("ld_kvar", 10_000.0, 0.0),
+            ("ld_def_pf", 10_000.0, 0.0),
+            ("ld_cross", 10_000.0, -2_000.0),
+        ],
+        // Step 1 (`hr = 2.0`): qmult = +/-5.0 on s_pos/s_neg, 0.0 on s_cross -> derives from PF!
+        &[
+            ("ld_pf_pos", 10_000.0, 5_000.0),
+            ("ld_pf_neg", 10_000.0, -5_000.0),
+            ("ld_kvar", 10_000.0, 5_000.0),
+            ("ld_def_pf", 10_000.0, 5_000.0),
+            ("ld_cross", 10_000.0, q_from_pf09),
+        ],
+        // Step 2 (`hr = 3.0`): mult = 0.0, qmult = 0.0 on s_pos/s_neg, +2.0 on s_cross
+        &[
+            ("ld_pf_pos", 0.0, 0.0),
+            ("ld_pf_neg", 0.0, 0.0),
+            ("ld_kvar", 0.0, 0.0),
+            ("ld_def_pf", 0.0, 0.0),
+            ("ld_cross", 10_000.0, 2_000.0),
+        ],
+    ];
+
+    for (step_idx, expected_loads) in expected_steps.iter().enumerate() {
+        let sched = sim.step_schedule(step_idx as u64).unwrap();
+        let evaluated = sim.evaluate_loads_at(sched.sample_time).unwrap();
+        for &(name, exp_p, exp_q) in *expected_loads {
+            let entry = evaluated
+                .iter()
+                .find(|e| e.branch.load() == name)
+                .unwrap_or_else(|| panic!("missing load {name}"));
+            assert!(
+                (entry.p_w - exp_p).abs() < 1e-6,
+                "step {step_idx} {name} P: got {}, expected {exp_p}",
+                entry.p_w
+            );
+            assert!(
+                (entry.q_var - exp_q).abs() < 1e-6,
+                "step {step_idx} {name} Q: got {}, expected {exp_q}",
+                entry.q_var
+            );
+        }
+    }
 }

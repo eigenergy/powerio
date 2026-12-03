@@ -77,18 +77,20 @@ pub enum McLoadStatus {
 }
 
 /// Reactive base specification on a simulated load, governing how `UseActual`
-/// profiles that omit a reactive sample channel derive `Q`.
+/// profiles that omit `Q` or evaluate to `Q == 0.0` derive reactive power.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum McLoadReactiveSpec {
-    /// Explicit base `kvar` (`PFSpecified = false`; absent `UseActual` `Q` evaluates to `0.0`).
+    /// Explicit base `kvar` or unstated reactive spec (`PFSpecified = false`;
+    /// absent or zero `UseActual` `Q` evaluates to `0.0`).
     Kilovars {
         /// Base reactive power in `kvar`.
         kvar: f64,
     },
-    /// Power-factor specification (`PFSpecified = true`; absent `UseActual` `Q` derives from `P` and `pf`).
+    /// Explicit power-factor specification (`pf=...`, `PFSpecified = true`;
+    /// absent or zero `UseActual` `Q` derives from `P` and `pf`).
     PowerFactor {
         /// Nonzero signed power factor in `[-1.0, 1.0]`.
         pf: f64,
@@ -407,6 +409,8 @@ pub struct McSequentialSimulation {
     observations: Vec<McObservationRequest>,
     capability_report: SimulationCapabilityReport,
     load_branches: Vec<LoadBranch>,
+    branch_base_pq_w_var: Vec<(f64, f64)>,
+    branch_actual_shares: Vec<(f64, f64)>,
     compiled_loads: Vec<CompiledLoadEntry>,
     final_clock: SimulationInstant,
 }
@@ -517,6 +521,8 @@ impl McSequentialSimulation {
 
         let mut ordered_bindings = Vec::with_capacity(network.loads().len());
         let mut compiled_loads = Vec::with_capacity(network.loads().len());
+        let mut branch_base_pq_w_var = Vec::with_capacity(load_branches.len());
+        let mut branch_actual_shares = Vec::with_capacity(load_branches.len());
         let mut branch_cursor = 0_usize;
 
         for load in network.loads() {
@@ -550,6 +556,39 @@ impl McSequentialSimulation {
                         )));
                     }
                 }
+            }
+
+            let n_branches = load.p_nom.len();
+            if load.q_nom.len() != n_branches {
+                return Err(sim_invalid(format!(
+                    "load `{}` q_nom length ({}) does not match p_nom length ({n_branches})",
+                    load.name,
+                    load.q_nom.len()
+                )));
+            }
+            if load.p_nom.iter().any(|v| !v.is_finite())
+                || load.q_nom.iter().any(|v| !v.is_finite())
+            {
+                return Err(sim_invalid(format!(
+                    "load `{}` has nonfinite nominal branch power",
+                    load.name
+                )));
+            }
+            let net_p_w: f64 = load.p_nom.iter().sum();
+            let net_q_var: f64 = load.q_nom.iter().sum();
+            let bind_p_w = binding.base_kw * 1_000.0;
+            let bind_q_var = binding.base_kvar * 1_000.0;
+            let p_tol = 1e-6_f64.max(1e-9 * net_p_w.abs().max(bind_p_w.abs()));
+            let q_tol = 1e-6_f64.max(1e-9 * net_q_var.abs().max(bind_q_var.abs()));
+            if (net_p_w - bind_p_w).abs() > p_tol || (net_q_var - bind_q_var).abs() > q_tol {
+                return Err(sim_invalid(format!(
+                    "load `{}` binding base ({:.6} kW, {:.6} kvar) disagrees with network nominal branch sum ({:.6} kW, {:.6} kvar)",
+                    load.name,
+                    binding.base_kw,
+                    binding.base_kvar,
+                    net_p_w / 1_000.0,
+                    net_q_var / 1_000.0,
+                )));
             }
 
             let resolve_prof = |opt: &Option<String>, slot: &str| -> Result<Option<usize>, Error> {
@@ -586,7 +625,23 @@ impl McSequentialSimulation {
                 }
             };
 
-            let n_branches = load.p_nom.len();
+            #[allow(clippy::cast_precision_loss)]
+            let even_share = 1.0 / (n_branches as f64);
+            for (&p_w, &q_var) in load.p_nom.iter().zip(&load.q_nom) {
+                branch_base_pq_w_var.push((p_w, q_var));
+                let p_share = if net_p_w.abs() > 1e-12 {
+                    p_w / net_p_w
+                } else {
+                    even_share
+                };
+                let q_share = if net_q_var.abs() > 1e-12 {
+                    q_var / net_q_var
+                } else {
+                    even_share
+                };
+                branch_actual_shares.push((p_share, q_share));
+            }
+
             let branch_range = branch_cursor..(branch_cursor + n_branches);
             debug_assert_eq!(load_branches[branch_range.clone()].len(), n_branches);
             branch_cursor += n_branches;
@@ -613,6 +668,8 @@ impl McSequentialSimulation {
             observations,
             capability_report,
             load_branches,
+            branch_base_pq_w_var,
+            branch_actual_shares,
             compiled_loads,
             final_clock,
         })
@@ -858,12 +915,12 @@ impl McSequentialSimulation {
     /// `sample_time` into a caller-supplied slice aligned to [`Self::load_branches`].
     ///
     /// Performs zero heap allocations, mutates no network base powers, and
-    /// divides whole-device `kW`/`kvar` into per-branch `W`/`var` exactly once.
+    /// preserves each branch's share of the network's nominal `p_nom`/`q_nom`
+    /// distribution (falling back to an even split when a load's nominal sum is zero).
     ///
     /// # Errors
     /// Returns `BUILD.INSTANCE.SHAPE_MISMATCH` if `out_branch_pq_w_var.len() != load_branches().len()`,
     /// or `BUILD.INSTANCE.SIMULATION_INVALID` if evaluated branch power overflows to nonfinite.
-    #[allow(clippy::cast_precision_loss)]
     pub fn evaluate_loads_into(
         &self,
         sample_time: SimulationInstant,
@@ -906,34 +963,54 @@ impl McSequentialSimulation {
                 McShapeClass::None => None,
             };
 
-            let (total_kw, total_kvar) = if binding.status == McLoadStatus::Fixed {
-                (
-                    binding.base_kw * compiled.growth_factor,
-                    binding.base_kvar * compiled.growth_factor,
-                )
+            if binding.status == McLoadStatus::Fixed {
+                write_scaled_branches(
+                    &binding.load,
+                    sample_time,
+                    &self.branch_base_pq_w_var[range.clone()],
+                    compiled.growth_factor,
+                    compiled.growth_factor,
+                    &mut out_branch_pq_w_var[range],
+                )?;
             } else if let Some(p_idx) = profile_idx {
                 let profile = &self.load_profiles[p_idx];
                 let sample = profile.evaluate(sample_time);
                 match profile.meaning() {
                     DistProfileMeaning::ActualKilowattsKilovars => {
                         let kw = sample.p;
+                        // In OpenDSS Load.SetNominalLoad (`ShapeFactor.im <> 0`), both an
+                        // omitted Q channel and a zero Q sample derive reactive power from
+                        // PF when `PFSpecified` is true, and yield 0.0 otherwise.
                         let kvar = match sample.q {
-                            Some(q) => q,
-                            None => match binding.reactive_spec {
+                            Some(q) if q != 0.0 => q,
+                            _ => match binding.reactive_spec {
                                 McLoadReactiveSpec::PowerFactor { pf } => {
                                     kw * calc_reactive_ratio(pf, ReactiveRatioForm::OpenDss)
                                 }
                                 McLoadReactiveSpec::Kilovars { .. } => 0.0,
                             },
                         };
-                        (kw, kvar)
+                        write_scaled_branches(
+                            &binding.load,
+                            sample_time,
+                            &self.branch_actual_shares[range.clone()],
+                            kw * 1_000.0,
+                            kvar * 1_000.0,
+                            &mut out_branch_pq_w_var[range],
+                        )?;
                     }
                     DistProfileMeaning::Multiplier => {
                         let scale = effective_load_mult * compiled.growth_factor;
-                        let kw = binding.base_kw * sample.p * scale;
-                        let q_mult = sample.q.unwrap_or(sample.p);
-                        let kvar = binding.base_kvar * q_mult * scale;
-                        (kw, kvar)
+                        let p_scale = sample.p * scale;
+                        let q_scale = sample.q.unwrap_or(sample.p) * scale;
+                        write_scaled_branches(
+                            &binding.load,
+                            sample_time,
+                            &self.branch_base_pq_w_var[range.clone()],
+                            p_scale,
+                            q_scale,
+                            &mut out_branch_pq_w_var[range],
+                        )?;
                     }
                     _ => {
                         return Err(sim_invalid("unsupported load profile meaning"));
@@ -941,19 +1018,15 @@ impl McSequentialSimulation {
                 }
             } else {
                 let scale = effective_load_mult * compiled.growth_factor;
-                (binding.base_kw * scale, binding.base_kvar * scale)
-            };
-
-            let n_branches = range.len() as f64;
-            let branch_p_w = (total_kw * 1_000.0) / n_branches;
-            let branch_q_var = (total_kvar * 1_000.0) / n_branches;
-            if !branch_p_w.is_finite() || !branch_q_var.is_finite() {
-                return Err(sim_invalid(format!(
-                    "load `{}` produced nonfinite branch power ({branch_p_w} W, {branch_q_var} var) at {sample_time}",
-                    binding.load
-                )));
+                write_scaled_branches(
+                    &binding.load,
+                    sample_time,
+                    &self.branch_base_pq_w_var[range.clone()],
+                    scale,
+                    scale,
+                    &mut out_branch_pq_w_var[range],
+                )?;
             }
-            out_branch_pq_w_var[range].fill((branch_p_w, branch_q_var));
         }
 
         Ok(())
@@ -1115,6 +1188,27 @@ fn validate_observations(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn write_scaled_branches(
+    load_name: &str,
+    sample_time: SimulationInstant,
+    base_pq_w_var: &[(f64, f64)],
+    p_scale: f64,
+    q_scale: f64,
+    out_pq_w_var: &mut [(f64, f64)],
+) -> Result<(), Error> {
+    for (slot, &(base_p_w, base_q_var)) in out_pq_w_var.iter_mut().zip(base_pq_w_var) {
+        let branch_p_w = base_p_w * p_scale;
+        let branch_q_var = base_q_var * q_scale;
+        if !branch_p_w.is_finite() || !branch_q_var.is_finite() {
+            return Err(sim_invalid(format!(
+                "load `{load_name}` produced nonfinite branch power ({branch_p_w} W, {branch_q_var} var) at {sample_time}"
+            )));
+        }
+        *slot = (branch_p_w, branch_q_var);
     }
     Ok(())
 }

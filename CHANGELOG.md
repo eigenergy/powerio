@@ -16,6 +16,9 @@
   simulation clocks, typed load/growth profiles, capability qualification, and
   `import_dss_sequential_simulation` for controls-off OpenDSS modes (#818).
 
+- OpenDSS `Load` records now evaluate `kva=` specifications (`kW = kva * |pf|`)
+  during static `parse` as well as sequential simulation import (#818).
+
 ## 0.12.5
 
 - Surge JSON output gives parallel branches distinct circuits. Every branch
