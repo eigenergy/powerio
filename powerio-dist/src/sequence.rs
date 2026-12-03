@@ -218,6 +218,37 @@ pub(crate) fn sequence_diagonal_projection(
     })
 }
 
+/// Whether positive- and zero-sequence diagonals reconstruct a complete
+/// reciprocal three-phase matrix. False means inter-sequence coupling remains.
+pub(crate) fn sequence_projection_matches(
+    matrix: &[Vec<f64>],
+    projection: SequenceDiagonalProjection,
+) -> bool {
+    if matrix.len() != 3 || matrix.iter().any(|row| row.len() != 3) {
+        return false;
+    }
+    let reconstructed = calc_phase_from_sequence(
+        3,
+        projection.positive,
+        projection.zero,
+        SequenceThird::Divide,
+    );
+    if reconstructed.iter().flatten().any(|value| !value.is_finite()) {
+        return false;
+    }
+    let scale = matrix
+        .iter()
+        .flatten()
+        .chain(reconstructed.iter().flatten())
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    let tolerance = 128.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE);
+    matrix
+        .iter()
+        .flatten()
+        .zip(reconstructed.iter().flatten())
+        .all(|(actual, expected)| (actual - expected).abs() <= tolerance)
+}
+
 pub(crate) fn positive_sequence_projection(matrix: &[Vec<f64>]) -> Option<[f64; 3]> {
     if matrix.len() != 3
         || matrix
@@ -582,6 +613,29 @@ mod tests {
             Some([0.0; 3])
         );
         assert!(sequence_diagonal_projection(&unrepresentable_zero).is_none());
+    }
+
+    #[test]
+    fn sequence_projection_detects_exact_sequence_matrices() {
+        let zero_only = vec![vec![2.0; 3]; 3];
+        let zero_projection = sequence_diagonal_projection(&zero_only).unwrap();
+        assert!(sequence_projection_matches(&zero_only, zero_projection));
+
+        let balanced_delta = vec![
+            vec![2.0, -1.0, -1.0],
+            vec![-1.0, 2.0, -1.0],
+            vec![-1.0, -1.0, 2.0],
+        ];
+        let delta_projection = sequence_diagonal_projection(&balanced_delta).unwrap();
+        assert!(sequence_projection_matches(&balanced_delta, delta_projection));
+
+        let coupled = vec![
+            vec![4.0, 1.0, 2.0],
+            vec![1.0, 5.0, 3.0],
+            vec![2.0, 3.0, 6.0],
+        ];
+        let coupled_projection = sequence_diagonal_projection(&coupled).unwrap();
+        assert!(!sequence_projection_matches(&coupled, coupled_projection));
     }
 
     #[test]

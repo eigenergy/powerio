@@ -20,7 +20,10 @@ use crate::model::{
     ConductorMatrix, Configuration, DistLoadVoltageModel, DistTransformer, DistWindingConn, Extras,
     IbrPrimeMover, MulticonductorNetwork,
 };
-use crate::sequence::{has_off_diagonal, is_abc_terminal_map, sequence_diagonal_projection};
+use crate::sequence::{
+    has_off_diagonal, is_abc_terminal_map, sequence_diagonal_projection,
+    sequence_projection_matches,
+};
 
 use super::{CIM_MRID_KEY, MRID_KEY, NORMAL_OPEN_KEY, det_mrid, terminal_phase};
 
@@ -1435,11 +1438,11 @@ impl Writer {
                 let b = b_projection.positive;
                 let g0 = g_projection.zero;
                 let b0 = b_projection.zero;
-                if g == 0.0 && b == 0.0 {
+                if g == 0.0 && b == 0.0 && g0 == 0.0 && b0 == 0.0 {
                     self.warn(
                         &C::EMIT_RAVENS_DIST_RECORD_DROPPED,
                         format!(
-                            "{what}: coupled admittance is zero in positive sequence (zero-sequence-only); record dropped"
+                            "{what}: coupled admittance has no positive- or zero-sequence diagonal; inter-sequence-only coupling cannot be represented, record dropped"
                         ),
                     );
                     continue;
@@ -1456,12 +1459,16 @@ impl Writer {
                         ),
                     );
                 }
-                self.warn(
-                    &C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,
-                    format!(
-                        "{what}: mutual admittance has no MG-RAVENS matrix property; positive- and zero-sequence diagonals are written, while inter-sequence coupling is not represented"
-                    ),
-                );
+                let exact_sequence_model = sequence_projection_matches(&shunt.g, g_projection)
+                    && sequence_projection_matches(&shunt.b, b_projection);
+                if !exact_sequence_model {
+                    self.warn(
+                        &C::EMIT_RAVENS_DIST_VALUE_COLLAPSED,
+                        format!(
+                            "{what}: mutual admittance has inter-sequence coupling; MG-RAVENS carries only the positive- and zero-sequence diagonals, so cross-sequence coupling is not represented"
+                        ),
+                    );
+                }
                 (b, g, b0, g0)
             } else {
                 let b = diag(&shunt.b, 0);

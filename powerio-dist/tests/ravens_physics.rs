@@ -525,7 +525,7 @@ Solve
 }
 
 #[test]
-fn ravens_drops_a_zero_sequence_only_coupled_shunt() {
+fn ravens_roundtrips_a_zero_sequence_only_coupled_shunt() {
     let mut net = MulticonductorNetwork::new();
     let terminals = vec!["1".into(), "2".into(), "3".into()];
     net.buses_mut().push(DistBus::new("bus", terminals.clone()));
@@ -539,16 +539,41 @@ fn ravens_drops_a_zero_sequence_only_coupled_shunt() {
 
     let out = emit_value(&net, DistTargetFormat::RavensJson);
     assert!(
-        out.warnings.iter().any(|finding| {
+        !out.warnings.iter().any(|finding| {
             finding.starts_with("EMIT.RAVENS_DIST.RECORD_DROPPED")
                 && finding.contains("zero_seq_only")
-                && finding.contains("zero-sequence-only")
-                && finding.contains("positive sequence")
         }),
         "{:#?}",
         out.warnings
     );
-    assert!(!out.text.contains("zero_seq_only"), "{}", out.text);
+    let document: Value = serde_json::from_str(&out.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]
+        ["EnergyConnection"]["RegulatingCondEq"]["ShuntCompensator"]["zero_seq_only"];
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(-15.5001)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.gPerSection"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.g0PerSection"].as_f64(),
+        Some(0.0)
+    );
+
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((back.shunts()[0].b[i][j] + 5.1667).abs() < 1e-12);
+            assert_eq!(back.shunts()[0].g[i][j], 0.0);
+        }
+    }
 }
 
 #[test]
@@ -574,9 +599,9 @@ fn ravens_writes_the_positive_sequence_equivalent_of_a_coupled_shunt() {
 
     let out = emit_value(&net, DistTargetFormat::RavensJson);
     assert!(
-        out.warnings.iter().any(|finding| {
+        !out.warnings.iter().any(|finding| {
             finding.starts_with("EMIT.RAVENS_DIST.VALUE_COLLAPSED")
-                && finding.contains("positive- and zero-sequence diagonals")
+                && finding.contains("shunt coupled")
         }),
         "{:#?}",
         out.warnings
@@ -596,10 +621,24 @@ fn ravens_writes_the_positive_sequence_equivalent_of_a_coupled_shunt() {
         object["LinearShuntCompensator.bPerSection"].as_f64(),
         Some(1.5)
     );
+    assert_eq!(
+        object["LinearShuntCompensator.g0PerSection"].as_f64(),
+        Some(6.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(3.0)
+    );
     let back = parse_str(&out.text, "ravens-json").unwrap();
     assert_eq!(back.shunts().len(), 1);
-    assert_eq!(back.shunts()[0].g[0][0], 3.0);
-    assert_eq!(back.shunts()[0].b[0][0], 1.5);
+    let expected_g = [[4.0, 1.0, 1.0], [1.0, 4.0, 1.0], [1.0, 1.0, 4.0]];
+    let expected_b = [[2.0, 0.5, 0.5], [0.5, 2.0, 0.5], [0.5, 0.5, 2.0]];
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((back.shunts()[0].g[i][j] - expected_g[i][j]).abs() < 1e-12);
+            assert!((back.shunts()[0].b[i][j] - expected_b[i][j]).abs() < 1e-12);
+        }
+    }
 }
 
 #[test]
@@ -656,6 +695,8 @@ fn ravens_preserves_positive_and_zero_sequence_when_a_coupled_shunt_is_collapsed
     let mutual = matrix[0][1] + matrix[0][2] + matrix[1][2];
     let positive_sequence = (trace - mutual) / 3.0;
     assert!((positive_sequence - 3.0).abs() < 1e-12);
+    let zero_sequence = matrix.iter().flatten().sum::<f64>() / 3.0;
+    assert!((zero_sequence - 9.0).abs() < 1e-12);
 }
 
 #[test]
@@ -693,4 +734,12 @@ fn ravens_emits_zero_sequence_zero_for_a_balanced_delta_shunt() {
         object["LinearShuntCompensator.b0PerSection"].as_f64(),
         Some(0.0)
     );
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    let expected = [[2.0, -1.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, -1.0, 2.0]];
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((back.shunts()[0].b[i][j] - expected[i][j]).abs() < 1e-12);
+        }
+    }
 }
