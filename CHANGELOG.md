@@ -12,8 +12,10 @@
   but the writer numbered each section and each direction apart: the
   antiparallel branches of `case2869pegase` and `case_ACTIVSg2000`, and the
   line beside a transformer in `case_ACTIVSg2000`, were each written twice as
-  circuit `1`. The `.con` and `.mon` binding follows the same numbering, so a
-  statement no longer names two branches (#939).
+  circuit `1`. A retained circuit id is reserved before any positional one,
+  so a line without one never takes a transformer's source id. The `.con` and
+  `.mon` binding follows the same numbering, so a statement no longer names
+  two branches (#939).
 
 - PSS/E RAW and RAWX output writes a branch with a tap of exactly 1, no phase
   shift, no tap control, and charging at its to end as a BRANCH record. As a

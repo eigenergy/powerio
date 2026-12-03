@@ -265,7 +265,7 @@ fn psse_line_record(branch: &powerio_tx::Branch, target: TargetFormat) -> bool {
         && branch.calc_effective_tap() == 1.0
         && branch.shift == 0.0
         && branch.control.is_none()
-        && (charging.g_to != 0.0 || charging.b_to != 0.0)
+        && (charging.g_to.abs() > f64::EPSILON || charging.b_to.abs() > f64::EPSILON)
 }
 
 fn generator_values(net: &BalancedNetwork, target: TargetFormat) -> Vec<GeneratorValue> {

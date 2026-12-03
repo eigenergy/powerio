@@ -2354,10 +2354,7 @@ fn write_psse_rev_inner(
     let moved_to_from_bus = net
         .branches()
         .iter()
-        .filter(|b| {
-            let charging = b.calc_terminal_charging();
-            !writes_as_branch_record(b) && (charging.g_to != 0.0 || charging.b_to != 0.0)
-        })
+        .filter(|b| !writes_as_branch_record(b) && states_to_end_charging(b))
         .map(|b| format!("{}-{}", b.from, b.to))
         .collect::<Vec<_>>();
     if !moved_to_from_bus.is_empty() {
@@ -2489,13 +2486,20 @@ pub(crate) fn writes_as_branch_record(branch: &Branch) -> bool {
 // record cannot state.
 #[allow(clippy::float_cmp)]
 fn is_charged_unit_ratio_branch(branch: &Branch) -> bool {
-    let charging = branch.calc_terminal_charging();
     branch.is_transformer()
         && branch.calc_effective_tap() == 1.0
         && branch.shift == 0.0
         && branch.control.is_none()
-        && (charging.g_to != 0.0 || charging.b_to != 0.0)
+        && states_to_end_charging(branch)
         && branch.impedance_correction().is_none()
+}
+
+/// Whether a branch states shunt admittance at its to end, MATPOWER's
+/// symmetric `b` included. Admittance at or below `f64::EPSILON` p.u. is
+/// rounding residue, not charging a transformer record would misplace.
+fn states_to_end_charging(branch: &Branch) -> bool {
+    let charging = branch.calc_terminal_charging();
+    charging.g_to.abs() > f64::EPSILON || charging.b_to.abs() > f64::EPSILON
 }
 
 /// The first five of `items`, comma separated, with an ellipsis when there
@@ -2516,33 +2520,84 @@ fn list_some(items: &[String]) -> String {
 /// PSS/E names a non-transformer branch or a two winding transformer by its
 /// two buses, in either order, and its circuit id, and the two kinds share
 /// one name: `brnflo(ibus, jbus, ckt)` reads either. The writer therefore
-/// allocates the ids per unordered bus pair across both sections, in the
-/// order it states the records (the BRANCH section in table order, then the
-/// TRANSFORMER section), so no two records name one circuit (#939). A
-/// retained id wins while it is still free on its pair; a transformer
-/// without one may keep the id its detailed source states.
+/// allocates the ids per unordered bus pair across both sections, so no two
+/// records name one circuit (#939).
+///
+/// The allocation takes two passes over the records in the order the writer
+/// states them (the BRANCH section in table order, then the TRANSFORMER
+/// section). The first reserves every retained id ([`retained_circuit_id`])
+/// on its pair, so a branch without one never takes it: a `.con` written
+/// against the source ids still names the same element. When two records
+/// retain one id, the first keeps it. The second pass gives every other
+/// record the lowest positional id still free on its pair. An id is
+/// sanitized for the quoted field and compared trimmed, as
+/// [`quoted_circuit_id`] does.
 pub(crate) fn branch_circuit_ids(
     net: &BalancedNetwork,
     sanitized_quoted: &mut usize,
 ) -> Vec<String> {
-    let mut ids = vec![String::new(); net.branches().len()];
+    let branches = net.branches();
+    let pair = |branch: &Branch| (branch.from.min(branch.to), branch.from.max(branch.to));
+    let order: Vec<usize> = [true, false]
+        .into_iter()
+        .flat_map(|branch_section| {
+            branches
+                .iter()
+                .enumerate()
+                .filter(move |(_, branch)| writes_as_branch_record(branch) == branch_section)
+                .map(|(row, _)| row)
+        })
+        .collect();
+    let mut ids: Vec<Option<String>> = vec![None; branches.len()];
     let mut used: BTreeMap<(BusId, BusId), BTreeSet<String>> = BTreeMap::new();
-    for branch_section in [true, false] {
-        for (row, branch) in net.branches().iter().enumerate() {
-            if writes_as_branch_record(branch) != branch_section {
-                continue;
-            }
-            let preferred = branch.extras.get("id").and_then(Value::as_str).or_else(|| {
-                branch
-                    .is_transformer()
-                    .then(|| detailed_source_id(net, "transformer", branch.uid.as_deref()))
-                    .flatten()
-            });
-            let pair = (branch.from.min(branch.to), branch.from.max(branch.to));
-            ids[row] = quoted_circuit_id(preferred, pair, &mut used, sanitized_quoted);
+    for &row in &order {
+        let branch = &branches[row];
+        let Some(retained) = retained_circuit_id(net, branch) else {
+            continue;
+        };
+        let cleaned = sanitize_quoted(retained, NAME_FORBIDDEN, ' ');
+        if matches!(cleaned, Cow::Owned(_)) {
+            *sanitized_quoted += 1;
+        }
+        if used
+            .entry(pair(branch))
+            .or_default()
+            .insert(cleaned.trim().to_owned())
+        {
+            // The record states the id with the padding sanitation left
+            // behind, which PSS/E reads as the id it trims to.
+            ids[row] = Some(cleaned.into_owned());
         }
     }
-    ids
+    for &row in &order {
+        if ids[row].is_none() {
+            ids[row] = Some(super::allocate_circuit_id(
+                None,
+                pair(&branches[row]),
+                &mut used,
+            ));
+        }
+    }
+    ids.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// The circuit id a branch retains from its source: its `extras["id"]`, or
+/// for a transformer the id its detailed source states.
+fn retained_circuit_id<'a>(net: &'a BalancedNetwork, branch: &'a Branch) -> Option<&'a str> {
+    branch.extras.get("id").and_then(Value::as_str).or_else(|| {
+        branch
+            .is_transformer()
+            .then(|| detailed_source_id(net, "transformer", branch.uid.as_deref()))
+            .flatten()
+    })
+}
+
+/// Whether `allocated`, the circuit id the RAW writer gave a record, is
+/// `retained` as the quoted field writes it. RAWX can state a retained id as
+/// its source spelled it, but only where the record kept it; a record the
+/// allocation renumbered states its allocated id.
+pub(crate) fn keeps_retained_circuit_id(allocated: &str, retained: &str) -> bool {
+    sanitize_quoted(retained, NAME_FORBIDDEN, ' ').trim() == allocated.trim()
 }
 
 /// Whether an HVDC line states DC-side data the two-terminal record cannot
@@ -8193,6 +8248,64 @@ Q
             let again = write_psse_rev(&back, rev).text;
             assert_eq!(section(&again, "BRANCH"), section(&raw, "BRANCH"));
             assert_eq!(section(&again, "TRANSFORMER"), section(&raw, "TRANSFORMER"));
+        }
+    }
+
+    #[test]
+    fn a_retained_circuit_id_is_reserved_before_positional_ones() {
+        // The line has no retained id and is written first; the transformer
+        // retains '1'. A `.con` written against the source ids names the
+        // transformer by '1', so the line takes the next free id.
+        let line = matpower_branch(1, 2, 0.0, 0.0);
+        let mut transformer = matpower_branch(1, 2, 0.0, 1.05);
+        transformer
+            .extras
+            .insert("id".into(), Value::from("1".to_owned()));
+        let raw = write_psse(&two_bus_network(vec![line, transformer.clone()])).text;
+        assert!(
+            section(&raw, "BRANCH")[0].starts_with("1, 2, '2',"),
+            "{raw}"
+        );
+        assert!(
+            section(&raw, "TRANSFORMER")[0].starts_with("1, 2, 0, '1',"),
+            "{raw}"
+        );
+
+        // Two records retaining one id: the first written, the line, keeps
+        // it and the transformer takes a positional id.
+        let mut retaining_line = matpower_branch(1, 2, 0.0, 0.0);
+        retaining_line
+            .extras
+            .insert("id".into(), Value::from("1".to_owned()));
+        let raw = write_psse(&two_bus_network(vec![transformer, retaining_line])).text;
+        assert!(
+            section(&raw, "BRANCH")[0].starts_with("1, 2, '1',"),
+            "{raw}"
+        );
+        assert!(
+            section(&raw, "TRANSFORMER")[0].starts_with("1, 2, 0, '2',"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn to_end_charging_residue_is_not_charging() {
+        // Admittance at or below f64::EPSILON at the to end is rounding
+        // residue: a unit ratio transformer stays a transformer record, and a
+        // tapped one reports nothing moved.
+        for tap in [1.0, 1.05] {
+            let mut branch =
+                transformer_with_terminal_charging(BranchCharging::new(0.0, 0.02, 0.0, 1e-17));
+            branch.tap = tap;
+            assert!(!writes_as_branch_record(&branch));
+            let conv = write_psse(&two_bus_network(vec![branch]));
+            let rendered = conv.render_diagnostics();
+            assert!(
+                !rendered
+                    .iter()
+                    .any(|w| w.contains("ELEMENT_RELABELED") || w.contains("winding 1's bus, so")),
+                "tap {tap}: {rendered:?}"
+            );
         }
     }
 

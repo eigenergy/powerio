@@ -531,6 +531,32 @@ fn a_line_and_a_two_winding_transformer_on_one_pair_share_the_circuit_ids() {
     );
 }
 
+#[test]
+fn a_transformer_retaining_circuit_1_answers_circuit_1_beside_an_id_less_line() {
+    let mut net = resolve_network();
+    // Row 0 is the line stored 1-2 whose source CKT '1' the reader dropped
+    // as positional. A transformer on the same pair retains '1' as well. The
+    // writer reserves retained ids before it hands out positional ones, so
+    // the transformer keeps '1' and the line takes the next free id: a
+    // statement naming circuit 1 between buses 1 and 2 names the transformer,
+    // as the source ids say.
+    let mut transformer = net.branches()[0].clone();
+    transformer.uid = Some("xf-1-2".to_owned());
+    transformer
+        .extras
+        .insert("id".to_owned(), serde_json::Value::String("1".to_owned()));
+    transformer.tap = 1.05;
+    net.branches_mut().push(transformer);
+
+    let index = PsseEquipmentIndex::new(&net);
+    assert_eq!(index.circuit_ids(), ["3", "2", "1", "BL", "1", "1"]);
+    assert_eq!(index.branch_rows(BusId(2), BusId(1), "1"), vec![5]);
+    assert_eq!(index.branch_rows(BusId(1), BusId(2), "3"), vec![0]);
+
+    let resolution = resolve_cases().resolve(&net);
+    assert_eq!(bound(&resolution, "BR_1_2_C1"), [("branch", 5, true)]);
+}
+
 /// Set the retained PSS/E id of one generator, the property the index reads
 /// when it recomputes the machine ids.
 fn set_machine_eqid(net: &mut BalancedNetwork, uid: &str, eqid: &str) {

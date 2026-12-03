@@ -485,9 +485,11 @@ lists those transformers.
 PSS/E names a non-transformer branch and a two winding transformer alike by
 `(I, J, CKT)`, with the two buses in either order. Fresh output therefore
 allocates circuit ids per unordered bus pair across the BRANCH and
-TRANSFORMER sections: a retained id is kept while it is still free on its
-pair, and every other branch takes the lowest free number in the order the
-records are written. Two MATPOWER branches listed in opposite directions, or
+TRANSFORMER sections. Every retained id is reserved on its pair first, so a
+branch without one never takes it; when two records retain one id, the one
+written first keeps it. Every other branch then takes the lowest free number
+in the order the records are written, and RAWX states a detailed source id
+only where the record kept it. Two MATPOWER branches listed in opposite directions, or
 a line beside a transformer, become circuits `1` and `2`. The contingency and
 monitored element binding reads the same ids.
 
