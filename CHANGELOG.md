@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- OpenDSS emission calculates neutral-inclusive conductor counts without overflowing on malformed maximum phase counts.
+- The locked Arrow/Parquet dependency set is updated to 60.2.0 to resolve RUSTSEC-2026-0595 affecting encrypted Parquet Bloom-filter metadata.
+
 
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
