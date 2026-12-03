@@ -1541,6 +1541,7 @@ impl Mapper<'_> {
             } else {
                 map
             };
+            let n = map.len();
             let kind = fstr(obj, "ShuntCompensator.phaseConnection").map(kind_suffix);
             let delta = kind == Some("D");
             // `Yn`: the bank's neutral is grounded at its node.
