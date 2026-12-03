@@ -29,6 +29,7 @@ names = [
     "powerio.McAcOpfSolution",
     "powerio.McAcPfInstance",
     "powerio.McAcPfSolution",
+    "powerio.McSequentialSimulation",
     "powerio.MonitoredSet",
     "powerio.MulticonductorNetwork",
     "powerio.OperatingPoint<powerio.BalancedNetwork>",

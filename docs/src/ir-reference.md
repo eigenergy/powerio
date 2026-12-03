@@ -74,6 +74,7 @@ schema definition beside it.
 | `powerio.AcOtsInstance` | `AcOtsInstance` |
 | `powerio.McAcPfInstance` | `McAcPfInstance` |
 | `powerio.McAcOpfInstance` | `McAcOpfInstance` |
+| `powerio.McSequentialSimulation` | `McSequentialSimulation` |
 | `powerio.LinDist3FlowPfInstance` | `LinDist3FlowPfInstance` |
 | `powerio.LinDist3FlowOpfInstance` | `LinDist3FlowOpfInstance` |
 | `powerio.AcScucInstance` | `AcScucInstance` |
@@ -1603,6 +1604,83 @@ Schema definition: `McAcOpfInstance`.
 | `objective` | `Objective` | | | | required |
 | `constraints` | `MulticonductorActiveConstraints` | | | | required |
 | `initial_point` | `StoredOperatingPointAssignment` or null | | | | null |
+
+### powerio.McSequentialSimulation
+
+Controls-off multiconductor sequential simulation specification for `daily`,
+`yearly`, `dutycycle`, and `time` modes over one shared `MulticonductorNetwork`,
+self-contained profile registries, per-load bindings, run settings, and
+requested observation channels.
+
+Schema definition: `McSequentialSimulation`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `network` | `MulticonductorNetwork` | | | passes sequential simulation capability qualification | required |
+| `load_profiles` | array of `McLoadProfile` | | | unique `name` per profile | required |
+| `growth_profiles` | array of `McGrowthProfile` | | | unique `name` per profile | required |
+| `bindings` | array of `McLoadSimulationBinding` | | | one binding per load in `network` | required |
+| `settings` | `McSimulationSettings` | | | `controls_off` is true; `step` is positive | required |
+| `observations` | array of `McObservationRequest` | | | named targets exist in `network` | required |
+
+Schema definition: `McLoadProfile`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `name` | string | | | nonempty identifier | required |
+| `schedule` | `McProfileSchedule` | | | `fixed_interval` or `explicit_hours` matching `p` length | required |
+| `p` | array of float | 1 or kW | | nonempty, finite | required |
+| `q` | array of float or null | 1 or kvar | | finite, same length as `p` when present | null |
+| `meaning` | `multiplier` or `actual_kilowatts_kilovars` | | | | required |
+| `precision` | `float64` or `float32` | | | | required |
+| `sampling` | `open_dss_capi_v014` | | | | required |
+
+Schema definition: `McGrowthProfile`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `name` | string | | | nonempty identifier | required |
+| `years` | array of integer | year | | strictly increasing | required |
+| `multipliers` | array of float | 1 | | positive, finite, same length as `years` | required |
+
+Schema definition: `McLoadSimulationBinding`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `load` | string | | | names a load in `network` | required |
+| `enabled` | bool | | | | required |
+| `base_kw` | float | kW | positive consumption | finite | required |
+| `base_kvar` | float | kvar | positive consumption | finite | required |
+| `reactive_spec` | `McLoadReactiveSpec` | | | `kilovars` or nonzero `power_factor` in `[-1, 1]` | required |
+| `status` | `variable`, `fixed`, or `exempt` | | | | required |
+| `daily_profile` | string or null | | | names an entry in `load_profiles` | null |
+| `yearly_profile` | string or null | | | names an entry in `load_profiles` | null |
+| `duty_profile` | string or null | | | names an entry in `load_profiles` | null |
+| `growth_profile` | string or null | | | names an entry in `growth_profiles` | null |
+
+Schema definition: `McSimulationSettings`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `mode` | `daily`, `yearly`, `dutycycle`, or `time` | | | | required |
+| `shape_class` | `daily`, `yearly`, `duty`, or `none` | | | matches `mode` outside `time` | required |
+| `initial_time` | `McSimulationInstant` | | | advancing by `step_count * step` does not overflow | required |
+| `step` | `McSimulationDuration` | | | strictly positive | required |
+| `step_count` | integer | | | nonnegative | required |
+| `year` | integer | year | | | required |
+| `load_multiplier` | float | 1 | | finite | required |
+| `default_growth_percent` | float | % | | finite, `> -100` when `year > 1` | required |
+| `controls_off` | bool | | | must be true | required |
+| `control_mode_override_recorded` | bool | | | | required |
+| `load_law_policy` | `qualified_dss_subset` or `native_solver_laws` | | | | required |
+| `compatibility_engine` | string | | | nonempty identifier | required |
+
+Schema definitions: `McSimulationDuration`, `McSimulationInstant`.
+
+| field | type | unit | sign | invariant | if absent |
+|---|---|---|---|---|---|
+| `seconds` | integer | s | | nonnegative `u64` | required |
+| `nanoseconds` | integer | ns | | `< 1_000_000_000` | required |
 
 ### powerio.LinDist3FlowPfInstance
 

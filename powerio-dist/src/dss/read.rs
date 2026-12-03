@@ -141,8 +141,21 @@ pub fn to_network_from_raw(
     snapshot_network(raw)
 }
 
-#[allow(clippy::too_many_lines)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoweringProfile {
+    StaticSnapshot,
+    SequentialSimulation,
+}
+
 fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnostics::Diagnostic>) {
+    lower_network_with_profile(raw, LoweringProfile::StaticSnapshot)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn lower_network_with_profile(
+    raw: &RawDss,
+    profile: LoweringProfile,
+) -> (MulticonductorNetwork, Vec<crate::diagnostics::Diagnostic>) {
     let mut diags = crate::collect::Diagnostics::new();
     diags.absorb(raw.diagnostics.iter().cloned());
     let mut rd = Reader {
@@ -216,7 +229,7 @@ fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnost
     }
     rd.classify_regulators();
     // Register all original terminals before allocating virtual source nodes.
-    if let Err(error) = rd.resolved_sources(raw) {
+    if let Err(error) = rd.resolved_sources(raw, profile) {
         rd.warn(&C::READ_DSS_SOURCE_UNRESOLVED, error);
     }
     let mut outside_profile: std::collections::BTreeMap<&str, usize> =
@@ -227,9 +240,17 @@ fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnost
                 .iter()
                 .find(|class| **class == obj.class)
             {
-                *outside_profile.entry(class).or_default() += 1;
+                let interpreted_in_sim = profile == LoweringProfile::SequentialSimulation
+                    && matches!(*class, "loadshape" | "growthshape");
+                if !interpreted_in_sim {
+                    *outside_profile.entry(class).or_default() += 1;
+                }
             }
-            rd.net.untyped_objects_mut().push(UntypedObject::from(obj));
+            if !(profile == LoweringProfile::SequentialSimulation
+                && matches!(obj.class.as_str(), "loadshape" | "growthshape"))
+            {
+                rd.net.untyped_objects_mut().push(UntypedObject::from(obj));
+            }
         }
     }
     // The static circuit profile: equipment and topology. Schedules,
@@ -662,61 +683,16 @@ impl Reader<'_> {
     /// (~1352-1360). like= splices the source's boundaries in the raw
     /// layer, matching MakeLike's copy of the recalculated values.
     fn load_power(&mut self, obj: &RawObject) -> LoadPower {
-        let mut s = LoadPower {
-            kw: dd::load::KW,
-            // Constructor kvarBase is 5.0, never observable: spec 1
-            // requires a kvar write and the first spec 0 boundary
-            // overwrites the seed.
-            kvar: 0.0,
-            pf: dd::load::PF,
-            spec_kvar: false, // LoadSpecType: false = 0, true = 1
-            kw_written: false,
-            pf_written: false,
-            pf_specified: false,
-        };
+        let mut s = LoadPower::default();
         let mut start = 0;
         for end in obj.edit_bounds() {
             for p in &obj.props[start..end] {
-                let Some(key @ ("kw" | "kvar" | "pf")) = p.name.as_deref() else {
-                    continue;
-                };
-                let Some(v) = self.f64_prop(Some(&p.value)) else {
-                    continue;
-                };
-                match key {
-                    "kw" => {
-                        s.kw = v;
-                        s.spec_kvar = false;
-                        s.kw_written = true;
-                    }
-                    "kvar" => {
-                        s.kvar = v;
-                        s.spec_kvar = true;
-                    }
-                    _ => {
-                        s.pf = v;
-                        s.pf_written = true;
-                    }
+                if let Some(key @ ("kw" | "kvar" | "kva" | "pf")) = p.name.as_deref() {
+                    s.property(key, &p.value, Some(self.vars));
                 }
             }
             start = end;
-            // RecalcElementData at the edit boundary.
-            if s.spec_kvar {
-                let kva = s.kw.hypot(s.kvar);
-                if kva > 0.0 {
-                    s.pf = s.kw / kva;
-                    // Mixed signs make PF negative (Sign(kWBase*kvarBase)).
-                    if s.kw * s.kvar < 0.0 {
-                        s.pf = -s.pf;
-                    }
-                }
-            } else {
-                s.kvar = s.kw
-                    * crate::electrical::calc_reactive_ratio(
-                        s.pf,
-                        crate::electrical::ReactiveRatioForm::OpenDss,
-                    );
-            }
+            s.finish();
         }
         s
     }
@@ -804,7 +780,12 @@ impl Reader<'_> {
             self.defaulted("load", &obj.name, "kw");
         }
         // Mark the walked properties consumed so they stay out of extras.
-        let _ = (props.get("kw"), props.get("kvar"), props.get("pf"));
+        let _ = (
+            props.get("kw"),
+            props.get("kvar"),
+            props.get("pf"),
+            props.get("kva"),
+        );
         // When the final spec is 0, q derives from the power factor; the
         // source pf rides in extras so the dss writer can emit pf= and let
         // the engine do its own trigonometry — transcendental rounding
@@ -2628,6 +2609,34 @@ mod tests {
         assert!((q - 20e3).abs() < 1e-9);
         // The writer must emit kvar=, not pf=.
         assert!(!l.extras.contains_key("pf"));
+    }
+
+    #[test]
+    fn load_kva_and_pf_decode_and_round_trip_without_stale_kva_extra() {
+        let net = parse_dss_str(
+            "New Circuit.c\n\
+             New Load.pos bus1=b.1 phases=1 kv=7.2 kva=20 pf=0.9\n\
+             New Load.neg bus1=b.2 phases=1 kv=7.2 kva=20 pf=-0.9\n\
+             New Load.def bus1=b.3 phases=1 kv=7.2 kva=20",
+        );
+        let pos = &net.loads()[0];
+        let neg = &net.loads()[1];
+        let def = &net.loads()[2];
+        assert!((pos.p_nom[0] - 18_000.0).abs() < 1e-9);
+        assert!((pos.q_nom[0] - 8_717.797_887_081_348).abs() < 1e-6);
+        assert!(!pos.extras.contains_key("kva"));
+        assert!((neg.p_nom[0] - 18_000.0).abs() < 1e-9);
+        assert!((neg.q_nom[0] + 8_717.797_887_081_348).abs() < 1e-6);
+        assert!((def.p_nom[0] - 17_600.0).abs() < 1e-9);
+
+        // Fresh DSS emission carries kw= and pf=, and respects typed p_nom edits
+        // without a leftover kva= extra overriding them on readback.
+        let mut edited = net.clone();
+        edited.loads_mut()[0].p_nom[0] = 27_000.0;
+        let emitted = crate::dss::write::emit_dss_text(&edited).text;
+        assert!(!emitted.to_ascii_lowercase().contains("kva="), "{emitted}");
+        let reparsed = parse_dss_str(&emitted);
+        assert!((reparsed.loads()[0].p_nom[0] - 27_000.0).abs() < 1e-9);
     }
 
     #[test]

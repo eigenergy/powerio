@@ -66,14 +66,17 @@ pub mod glm;
 pub mod graph;
 pub mod kron;
 pub mod lindist3flow;
+pub mod load_branch;
 pub mod model;
 pub mod overhead;
 pub mod pmd;
 mod portable_path;
+pub mod profile;
 pub mod ravens;
 pub mod readiness;
 pub mod sequence;
 mod shielded_cable;
+pub mod sim_readiness;
 /// The scalar electrical formulas both network families share, which live
 /// in powerio-core ([`electrical::calc_impedance_base`], the power factor
 /// relations and the voltage power law term).
@@ -100,7 +103,11 @@ pub use convert::{
     parse_dist_target_format, parse_with_dss_limits,
 };
 pub use diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, DiagnosticStage};
-pub use dss::{DssEmitOptions, DssLoadVoltageBounds, DssReadLimits};
+pub use dss::{
+    DEFAULT_DSS_COMPATIBILITY_ENGINE, DssEmitOptions, DssExtractedSimulation, DssLoadBinding,
+    DssLoadReactiveSpec, DssLoadStatus, DssLoadVoltageBounds, DssReadLimits, DssShapeClass,
+    DssSimulationImportOptions, DssSimulationMode, extract_dss_simulation,
+};
 pub use error::{Error, Result};
 pub use geo::{
     CoordinateSpace, DistCanvas, DistComponentLocation, DistCoordsKind, DistGeoMeta,
@@ -119,6 +126,9 @@ pub use lindist3flow::{
     LinDist3FlowPreparationPolicy, LinDist3FlowPreparationReport, LinDist3FlowPreparedNetwork,
     prepare_lindist3flow_network,
 };
+pub use load_branch::{
+    LoadBranch, LoadBranchId, resolve_load_branches, resolve_network_load_branches,
+};
 pub use model::{
     ActivePowerReference, ActivePowerUnit, ConductorMatrix, Configuration, ControlVoltageReference,
     DistBus, DistCapacitor, DistControlProfile, DistGenerator, DistIbr, DistLine, DistLineCode,
@@ -128,9 +138,19 @@ pub use model::{
     TerminalRole, UntypedObject, VoltVarControl, VoltWattControl, VoltageSource,
     calc_terminal_role, find_unresolved_references,
 };
+pub use profile::{
+    DEFAULT_OPENDSS_DAILY_MULTIPLIERS, DistGrowthProfile, DistLoadProfile, DistProfileCursor,
+    DistProfileMeaning, DistProfilePrecision, DistProfileSample, DistProfileSchedule,
+    DistSamplingPolicy, calc_default_growth_factor,
+};
 pub use readiness::{
     ElectricalReadiness, ReadinessFinding, ReadinessSeverity, audit_electrical_readiness,
     require_electrical_readiness,
+};
+pub use sim_readiness::{
+    FixedStateProjection, InactiveControlRecord, LoadLawQualificationPolicy,
+    SimulationCapabilityFinding, SimulationCapabilityReport, SourceEquivalentMap,
+    audit_simulation_capability, project_fixed_state_network, require_simulation_capability,
 };
 pub use terminal_index::{MulticonductorTerminalIndex, TerminalIndexError};
 

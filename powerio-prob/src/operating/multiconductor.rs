@@ -184,6 +184,104 @@ impl OperatingPoint<MulticonductorNetwork> {
         self.value_single(CAPACITOR_STEPS, capacitor)
     }
 
+    /// Convert conductor-addressed load active and reactive powers on this
+    /// operating point into electrical load-branch powers `(LoadBranchId, p_w, q_var)`
+    /// when the mapping is physically unambiguous.
+    ///
+    /// Conversion succeeds only when every load in `self.network()` is either:
+    /// - an implicit-ground `Wye` or single-terminal `SinglePhase` load, or
+    /// - a grounded-return `Wye` or `SinglePhase` load whose grounded return
+    ///   conductor carries `(0.0, 0.0)` W/var in this operating point.
+    ///
+    /// Delta loads, phase-to-phase loads, ungrounded explicit-neutral wye loads,
+    /// and points with nonzero power on a return conductor are rejected rather
+    /// than guessing coil powers from terminal-to-ground conductor powers.
+    ///
+    /// # Errors
+    /// Returns `BUILD.OPERATING_POINT.SHAPE_MISMATCH` if `LoadActivePower` or
+    /// `LoadReactivePower` is absent or nonfinite, `VALIDATE.DIST.LOAD_BRANCH_INVALID`
+    /// if a load connection is malformed, or
+    /// `BUILD.OPERATING_POINT.BRANCH_CONVERSION_AMBIGUOUS` when conductor powers
+    /// do not uniquely equal branch powers.
+    pub fn try_extract_load_branch_powers(
+        &self,
+    ) -> Result<Vec<(powerio_dist::LoadBranchId, f64, f64)>, Error> {
+        if !self.columns.quantities.contains_key(LOAD_ACTIVE_POWER)
+            || !self.columns.quantities.contains_key(LOAD_REACTIVE_POWER)
+        {
+            return Err(Error::new(
+                &codes::BUILD_OPERATING_POINT_SHAPE_MISMATCH,
+                "operating point must carry both load_active_power and load_reactive_power to extract load branch powers",
+            ));
+        }
+
+        let mut extracted = Vec::new();
+        for load in self.network.loads() {
+            if load.configuration == powerio_dist::Configuration::Delta {
+                return Err(Error::new(
+                    &codes::BUILD_OPERATING_POINT_BRANCH_CONVERSION_AMBIGUOUS,
+                    format!(
+                        "delta load `{}` conductor powers cannot be mapped unambiguously to coil branch powers",
+                        load.name
+                    ),
+                ));
+            }
+            let branches = powerio_dist::resolve_load_branches(&self.network, load)?;
+            for branch in branches {
+                if !branch.return_is_grounded {
+                    return Err(Error::new(
+                        &codes::BUILD_OPERATING_POINT_BRANCH_CONVERSION_AMBIGUOUS,
+                        format!(
+                            "load `{}` branch `{}` has an ungrounded return terminal; terminal-to-ground conductor powers are not branch powers",
+                            load.name, branch.id
+                        ),
+                    ));
+                }
+                if let Some(to_term) = branch.id.to_terminal() {
+                    let ret_p = self.load_active_power(&load.name, to_term).unwrap_or(0.0);
+                    let ret_q = self.load_reactive_power(&load.name, to_term).unwrap_or(0.0);
+                    if !ret_p.is_finite() || !ret_q.is_finite() || ret_p != 0.0 || ret_q != 0.0 {
+                        return Err(Error::new(
+                            &codes::BUILD_OPERATING_POINT_BRANCH_CONVERSION_AMBIGUOUS,
+                            format!(
+                                "load `{}` grounded return terminal `{to_term}` carries nonzero or nonfinite conductor power ({ret_p}, {ret_q})",
+                                load.name
+                            ),
+                        ));
+                    }
+                }
+                let from_term = branch.id.from_terminal();
+                let p_w = self
+                    .load_active_power(&load.name, from_term)
+                    .ok_or_else(|| {
+                        Error::new(
+                            &codes::BUILD_OPERATING_POINT_SHAPE_MISMATCH,
+                            format!("missing load_active_power for `{}/{from_term}`", load.name),
+                        )
+                    })?;
+                let q_var = self
+                    .load_reactive_power(&load.name, from_term)
+                    .ok_or_else(|| {
+                        Error::new(
+                            &codes::BUILD_OPERATING_POINT_SHAPE_MISMATCH,
+                            format!(
+                                "missing load_reactive_power for `{}/{from_term}`",
+                                load.name
+                            ),
+                        )
+                    })?;
+                if !p_w.is_finite() || !q_var.is_finite() {
+                    return Err(Error::new(
+                        &codes::BUILD_OPERATING_POINT_SHAPE_MISMATCH,
+                        format!("load `{}/{from_term}` carries nonfinite power", load.name),
+                    ));
+                }
+                extracted.push((branch.id, p_w, q_var));
+            }
+        }
+        Ok(extracted)
+    }
+
     fn value_pair(&self, quantity: &'static str, element: &str, terminal: &str) -> Option<f64> {
         self.columns
             .quantities

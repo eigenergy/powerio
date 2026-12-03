@@ -1,22 +1,33 @@
-//! LoadShape data needed by static UseActual assignment, with bounded storage.
-//! No time-series interpolation or simulation is performed.
-use super::lex::{Scanner, Value, VarMap};
+//! LoadShape data for static `UseActual` assignment and sequential simulation
+//! profiles, with bounded shared storage.
+
 use std::sync::Arc;
 
-const MAX_POINTS: usize = 1 << 20;
+use powerio_core::SimulationDuration;
+
+use super::lex::{Scanner, Value, VarMap};
+use crate::profile::{
+    DistLoadProfile, DistProfileMeaning, DistProfilePrecision, DistProfileSchedule,
+    DistSamplingPolicy,
+};
+
+pub(super) const MAX_POINTS: usize = 1 << 20;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug)]
 pub(super) struct Shape {
     pub use_actual: bool,
     n: usize,
+    /// Sample interval in hours (`0.0` indicates explicit timestamps in `hours`).
     interval: f64,
     // Direct SngFile can keep native single-precision P storage. Q arrays
     // assigned by DSS scripts are double precision; after MakeLike they may
     // remain allocated but are ignored until P returns to double storage.
     single: bool,
-    p: Option<Arc<Vec<f64>>>,
-    q: Option<Arc<Vec<f64>>>,
+    precision: DistProfilePrecision,
+    hours: Option<Arc<[f64]>>,
+    p: Option<Arc<[f64]>>,
+    q: Option<Arc<[f64]>>,
     max_p: f64,
     max_q: f64,
     q_specified: bool,
@@ -30,6 +41,8 @@ impl Default for Shape {
             n: 0,
             interval: 1.0,
             single: false,
+            precision: DistProfilePrecision::Float64,
+            hours: None,
             p: None,
             q: None,
             max_p: 1.0,
@@ -53,6 +66,12 @@ impl Shape {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
     fn assign(
         &mut self,
         key: &str,
@@ -69,10 +88,32 @@ impl Shape {
                 }
                 self.n = count.round() as usize;
             }
-            "interval" | "minterval" | "sinterval" => self.interval = number()?,
+            "interval" => {
+                self.interval = number()?;
+                if self.interval > 0.0 {
+                    self.hours = None;
+                }
+            }
+            "minterval" => {
+                self.interval = number()? / 60.0;
+                if self.interval > 0.0 {
+                    self.hours = None;
+                }
+            }
+            "sinterval" => {
+                self.interval = number()? / 3_600.0;
+                if self.interval > 0.0 {
+                    self.hours = None;
+                }
+            }
             "hour" => {
                 self.interval = 0.0;
                 self.single = false;
+                let (mut values, _) = array_with_precision(value, vars, self.n, read)?;
+                if self.n > 0 && values.len() > self.n {
+                    values.truncate(self.n);
+                }
+                self.hours = Some(Arc::from(values));
             }
             "useactual" => self.use_actual = value.to_bool(),
             "pmax" => self.max_p = number()?,
@@ -82,34 +123,51 @@ impl Shape {
             }
             "mult" | "pmult" | "qmult" => {
                 self.single = false;
-                let mut values = array(value, vars, self.n, read)?;
+                let (mut values, prec) = array_with_precision(value, vars, self.n, read)?;
                 if key == "qmult" {
                     if values.len() < self.n {
                         return Err("short Q data leaves unspecified native array entries".into());
                     }
-                    self.q = Some(Arc::new(values));
+                    values.truncate(self.n);
+                    self.q = Some(Arc::from(values));
                 } else {
+                    self.precision = prec;
                     self.n = self.n.min(values.len());
                     values.truncate(self.n);
-                    self.p = Some(Arc::new(values));
+                    self.p = Some(Arc::from(values));
                 }
             }
             "dblfile" | "sngfile" | "csvfile" | "pqcsvfile" => {
                 self.single = key == "sngfile" && self.q.is_none();
+                self.precision = if key == "sngfile" {
+                    DistProfilePrecision::Float32
+                } else {
+                    DistProfilePrecision::Float64
+                };
                 let bytes = read(&value.text)?;
                 let time = usize::from(self.interval == 0.0);
                 if key == "csvfile" || key == "pqcsvfile" {
                     let text = std::str::from_utf8(&bytes).map_err(|_| "CSV is not UTF-8")?;
+                    if time == 1 {
+                        let h = csv(text, self.n, 1, false, vars)?;
+                        self.hours = Some(Arc::from(h));
+                    }
                     let p = csv(text, self.n, 1 + time, false, vars)?;
                     if key == "pqcsvfile" {
-                        self.q = Some(Arc::new(csv(text, self.n, 2 + time, false, vars)?));
+                        let mut q = csv(text, self.n, 2 + time, false, vars)?;
+                        q.truncate(p.len());
+                        self.q = Some(Arc::from(q));
                     }
                     self.n = p.len();
-                    self.p = Some(Arc::new(p));
+                    self.p = Some(Arc::from(p));
                 } else {
                     let all = binary(&bytes, key, self.n * (1 + time))?;
                     if time == 1 && all.len() % 2 != 0 {
                         return Err("incomplete time/value pair".into());
+                    }
+                    if time == 1 {
+                        let h = all.iter().copied().step_by(2).collect::<Vec<_>>();
+                        self.hours = Some(Arc::from(h));
                     }
                     let p = all
                         .into_iter()
@@ -117,7 +175,7 @@ impl Shape {
                         .step_by(1 + time)
                         .collect::<Vec<_>>();
                     self.n = p.len();
-                    self.p = Some(Arc::new(p));
+                    self.p = Some(Arc::from(p));
                 }
             }
             "mean" | "stddev" | "pbase" | "qbase" => {}
@@ -162,6 +220,8 @@ impl Shape {
         self.n = source.n;
         self.interval = source.interval;
         self.single = source.single;
+        self.precision = source.precision;
+        self.hours.clone_from(&source.hours);
         self.p.clone_from(&source.p);
         if source.q.is_some() {
             self.q.clone_from(&source.q);
@@ -180,21 +240,104 @@ impl Shape {
         }
         Ok((self.max_p, self.max_q))
     }
+
+    pub fn to_profile(&self, name: &str) -> Result<DistLoadProfile> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.n == 0 {
+            return Err("loadshape declares zero points".into());
+        }
+        let p_buf = self
+            .p
+            .as_ref()
+            .ok_or_else(|| "loadshape has no P sample data".to_owned())?;
+        if p_buf.len() < self.n {
+            return Err("point count exceeds allocated P data".into());
+        }
+        let p_arc = if p_buf.len() == self.n {
+            Arc::clone(p_buf)
+        } else {
+            Arc::from(&p_buf[..self.n])
+        };
+
+        let q_arc = if self.single {
+            None
+        } else if let Some(q_buf) = &self.q {
+            if q_buf.len() < self.n {
+                return Err("point count exceeds allocated Q data".into());
+            }
+            Some(if q_buf.len() == self.n {
+                Arc::clone(q_buf)
+            } else {
+                Arc::from(&q_buf[..self.n])
+            })
+        } else {
+            None
+        };
+
+        let schedule = if !self.interval.is_finite() || self.interval < 0.0 {
+            return Err(format!("invalid loadshape interval {}", self.interval));
+        } else if self.interval > 0.0 {
+            let step =
+                SimulationDuration::from_hours_f64(self.interval).map_err(|e| e.to_string())?;
+            DistProfileSchedule::FixedInterval { step }
+        } else {
+            let h_buf = self
+                .hours
+                .as_ref()
+                .ok_or_else(|| "interval=0 loadshape omits explicit hour timestamps".to_owned())?;
+            if h_buf.len() < self.n {
+                return Err("point count exceeds allocated hour timestamps".into());
+            }
+            let hours = if h_buf.len() == self.n {
+                Arc::clone(h_buf)
+            } else {
+                Arc::from(&h_buf[..self.n])
+            };
+            DistProfileSchedule::ExplicitHours { hours }
+        };
+
+        let meaning = if self.use_actual {
+            DistProfileMeaning::ActualKilowattsKilovars
+        } else {
+            DistProfileMeaning::Multiplier
+        };
+
+        DistLoadProfile::new(
+            name,
+            schedule,
+            p_arc,
+            q_arc,
+            meaning,
+            self.precision,
+            DistSamplingPolicy::OpenDssCapiV014,
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
-fn array(
+pub(super) fn array_with_precision(
     value: &Value,
     vars: Option<&VarMap>,
     count: usize,
     read: &mut impl FnMut(&str) -> Result<Vec<u8>>,
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, DistProfilePrecision)> {
     let mut scan = Scanner::new(&value.text, vars);
     if let Some(first) = scan.next_param()
         && let Some(key) = first.name
     {
         let bytes = read(&first.value.text)?;
-        match key.to_ascii_lowercase().as_str() {
-            "dblfile" | "sngfile" => return binary(&bytes, &key.to_ascii_lowercase(), count),
+        let kind = key.to_ascii_lowercase();
+        match kind.as_str() {
+            "dblfile" | "sngfile" => {
+                let prec = if kind == "sngfile" {
+                    DistProfilePrecision::Float32
+                } else {
+                    DistProfilePrecision::Float64
+                };
+                return Ok((binary(&bytes, &kind, count)?, prec));
+            }
             "file" => {
                 let mut column = 1;
                 let mut header = false;
@@ -211,7 +354,10 @@ fn array(
                     }
                 }
                 let text = std::str::from_utf8(&bytes).map_err(|_| "CSV is not UTF-8")?;
-                return csv(text, count, column, header, vars);
+                return Ok((
+                    csv(text, count, column, header, vars)?,
+                    DistProfilePrecision::Float64,
+                ));
             }
             _ => return Err("unsupported array source".into()),
         }
@@ -221,10 +367,10 @@ fn array(
     if values.iter().any(|v| !v.is_finite()) {
         return Err("non-finite array data".into());
     }
-    Ok(values)
+    Ok((values, DistProfilePrecision::Float64))
 }
 
-fn binary(bytes: &[u8], kind: &str, count: usize) -> Result<Vec<f64>> {
+pub(super) fn binary(bytes: &[u8], kind: &str, count: usize) -> Result<Vec<f64>> {
     let size = if kind == "dblfile" { 8 } else { 4 };
     let values = bytes
         .chunks_exact(size)
@@ -243,7 +389,7 @@ fn binary(bytes: &[u8], kind: &str, count: usize) -> Result<Vec<f64>> {
     Ok(values)
 }
 
-fn csv(
+pub(super) fn csv(
     text: &str,
     count: usize,
     column: usize,
@@ -255,6 +401,7 @@ fn csv(
     }
     text.lines()
         .skip(usize::from(header))
+        .filter(|line| !line.trim().is_empty())
         .take(count)
         .map(|line| {
             let mut scan = Scanner::new(line, vars);

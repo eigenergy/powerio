@@ -160,8 +160,9 @@ pub use powerio_core::{
     DiagnosticInfo, DiagnosticSeverity, DiagnosticStage, Digest, DigestAlgorithm, ElementMap,
     EmitResult, EmittedOutput, Fidelity, FormatId, HistoryEntry, HistoryId, HistoryKind,
     MemoryArtifact, OutputLayout, PioModule, Producer, RowRef, Scenario, ScenarioId, ScenarioSet,
-    Source, SourceBuffer, SourceDescriptor, SourceId, SourceMapEntry, SourceRelation, SourceSpan,
-    SourceTree, SourceTreeLimits, StagedEdit, TimePoint, TimeSeries,
+    SimulationDuration, SimulationInstant, Source, SourceBuffer, SourceDescriptor, SourceId,
+    SourceMapEntry, SourceRelation, SourceSpan, SourceTree, SourceTreeLimits, StagedEdit,
+    TimePoint, TimeSeries,
 };
 
 /// The facade error covers source acquisition, routing, stored modules, and
@@ -192,9 +193,14 @@ pub mod dist {
     }
 }
 pub use powerio_dist::{
-    BmopfEmitOptions, ConductorMatrix, DistComponentLocation, DistGeoMeta, DistGeographicPoint,
-    DistGraphEdgeKind, DistLocationTarget, MulticonductorNetwork, NeutralKronOptions,
-    NeutralKronReport,
+    BmopfEmitOptions, ConductorMatrix, DEFAULT_DSS_COMPATIBILITY_ENGINE,
+    DEFAULT_OPENDSS_DAILY_MULTIPLIERS, DistComponentLocation, DistGeoMeta, DistGeographicPoint,
+    DistGraphEdgeKind, DistGrowthProfile, DistLoadProfile, DistLocationTarget, DistProfileCursor,
+    DistProfileMeaning, DistProfilePrecision, DistProfileSample, DistProfileSchedule,
+    DistSamplingPolicy, DssSimulationImportOptions, FixedStateProjection, InactiveControlRecord,
+    LoadBranch, LoadBranchId, LoadLawQualificationPolicy, MulticonductorNetwork,
+    NeutralKronOptions, NeutralKronReport, SimulationCapabilityFinding, SimulationCapabilityReport,
+    SourceEquivalentMap,
 };
 
 pub use powerio_prob::solution::{SocwrOpfDuals, SocwrOpfSolution, SocwrOpfValues};
@@ -206,14 +212,17 @@ pub use powerio_prob::{
     AcPfInstance, AcPfSolution, AcScucInstance, AcScucSolution, ActivePower, ActivePowerUnit,
     ApparentPower, ApparentPowerUnit, BalancedCalculationInstance, BranchCurrentLimit,
     BranchSelection, BranchSwitchingCost, CalculationUpdate, CurrentLimitPolicy,
-    DcBusSpecification, DcOpfInstance, DcOpfSolution, DcPfInstance, DcPfSolution, IslandingPolicy,
-    LinDist3FlowApplicability, LinDist3FlowApplicabilityStatus, LinDist3FlowBuildOptions,
-    LinDist3FlowLimitCheck, LinDist3FlowLimitKind, LinDist3FlowNode, LinDist3FlowOpfInstance,
-    LinDist3FlowOpfSolution, LinDist3FlowOpfValues, LinDist3FlowPfInstance, LinDist3FlowPfSolution,
+    DcBusSpecification, DcOpfInstance, DcOpfSolution, DcPfInstance, DcPfSolution,
+    EffectiveLoadBranchPower, IslandingPolicy, LinDist3FlowApplicability,
+    LinDist3FlowApplicabilityStatus, LinDist3FlowBuildOptions, LinDist3FlowLimitCheck,
+    LinDist3FlowLimitKind, LinDist3FlowNode, LinDist3FlowOpfInstance, LinDist3FlowOpfSolution,
+    LinDist3FlowOpfValues, LinDist3FlowPfInstance, LinDist3FlowPfSolution,
     LinDist3FlowPreparationAction, LinDist3FlowPreparationActionKind,
     LinDist3FlowPreparationReport, LinDist3FlowReferencePolicy, LinDist3FlowReferenceProvenance,
     LinDist3FlowReferenceState, LinDist3FlowTopology, LinDist3FlowUnsupported, LoadAllocation,
-    McAcOpfInstance, McAcOpfSolution, McAcPfInstance, McAcPfSolution, NetworkUpdate,
+    McAcOpfInstance, McAcOpfSolution, McAcPfInstance, McAcPfSolution, McLoadReactiveSpec,
+    McLoadSimulationBinding, McLoadStatus, McObservationRequest, McSequentialSimulation,
+    McShapeClass, McSimulationMode, McSimulationSettings, McStepSchedule, NetworkUpdate,
     OperatingPointUpdate, ReactivePower, ReactivePowerUnit, Termination,
     ThreeWindingTransformerTerminalActivePower, ThreeWindingTransformerTerminalPower, UpdateChange,
     UpdateReport, UpdatedField, apply_bus_load_active_power, apply_updates,
@@ -417,6 +426,37 @@ pub fn to_geo_layer_from_aux_text(text: &str) -> Result<GeoLayer> {
     let aux = powerio_tx::format::powerworld::aux_sections(text)
         .map_err(|error| Error::new(error.code(), error.to_string()).with_cause(error))?;
     Ok(powerio_tx::to_geo_layer_from_aux_substations(&aux))
+}
+
+/// Import a restricted controls-off OpenDSS sequential simulation script
+/// (`Daily`, `Yearly`, `Dutycycle`, or `Time`) into [`McSequentialSimulation`]
+/// with default [`DssSimulationImportOptions`].
+///
+/// Ordinary [`parse`] remains a static snapshot reader and never executes
+/// solves; this explicit entry point decodes circuit construction, profile
+/// files, ordered simulation settings, and at most one `Solve` without running
+/// power flows.
+///
+/// # Errors
+/// Returns an [`Error`] if reading, OpenDSS simulation extraction, or
+/// capability qualification fails.
+pub fn import_dss_sequential_simulation(
+    source: impl powerio_core::IntoSource,
+) -> Result<PioModule<McSequentialSimulation>> {
+    McSequentialSimulation::from_dss_source(source)
+}
+
+/// Import a restricted OpenDSS sequential simulation script with explicit
+/// [`DssSimulationImportOptions`].
+///
+/// # Errors
+/// Returns an [`Error`] if reading, OpenDSS simulation extraction, or
+/// capability qualification fails.
+pub fn import_dss_sequential_simulation_with_options(
+    source: impl powerio_core::IntoSource,
+    options: &DssSimulationImportOptions,
+) -> Result<PioModule<McSequentialSimulation>> {
+    McSequentialSimulation::from_dss_source_with_options(source, options)
 }
 
 /// A possibly partial assignment of instantaneous operating quantities over
