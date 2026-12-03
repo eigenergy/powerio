@@ -52,6 +52,7 @@ use routing::{Detection, JsonClass, SourceFormat as DetectedFormat, Transmission
 mod cgmes;
 mod decode;
 mod egret;
+pub(crate) mod element_map;
 pub(crate) mod goc3;
 mod ieee_cdf;
 mod json_extension;
@@ -149,6 +150,8 @@ pub enum TargetFormat {
     SiennaJson { version: u8 },
     /// Serialized PowerSystems.jl System, writing data format 5.0.0.
     PowerSystemsJson,
+    /// MATPOWER syntax with typed balanced DC equivalents and converter stations.
+    MatpowerAcDc,
 }
 
 impl TargetFormat {
@@ -168,7 +171,7 @@ impl TargetFormat {
             TargetFormat::Psse { .. } => "raw",
             TargetFormat::PsseRawx => "rawx",
             TargetFormat::PowerWorld => "aux",
-            TargetFormat::Matpower => "m",
+            TargetFormat::Matpower | TargetFormat::MatpowerAcDc => "m",
             TargetFormat::Pslf => "epc",
             TargetFormat::Xiidm => "xiidm",
             TargetFormat::Jiidm => "jiidm",
@@ -188,6 +191,7 @@ impl TargetFormat {
             TargetFormat::PowerWorld => "PowerWorld .aux",
             TargetFormat::PandapowerJson => "pandapower JSON",
             TargetFormat::Matpower => "MATPOWER .m",
+            TargetFormat::MatpowerAcDc => "MATPOWER AC/DC .m",
             TargetFormat::Pslf => "PSLF .epc",
             TargetFormat::Goc3Json => "GO Challenge 3 JSON",
             TargetFormat::SurgeJson => "Surge JSON",
@@ -215,6 +219,7 @@ impl TargetFormat {
             TargetFormat::PowerWorld => "powerworld",
             TargetFormat::PandapowerJson => "pandapower-json",
             TargetFormat::Matpower => "matpower",
+            TargetFormat::MatpowerAcDc => "matpower-acdc",
             TargetFormat::Pslf => "pslf",
             TargetFormat::Goc3Json => "goc3-json",
             TargetFormat::SurgeJson => "surge-json",
@@ -268,6 +273,7 @@ pub fn parse_target_format(name: &str) -> Option<TargetFormat> {
     }
     Some(match routing::parse_transmission_format(name)? {
         TransmissionFormat::Matpower => TargetFormat::Matpower,
+        TransmissionFormat::MatpowerAcDc => TargetFormat::MatpowerAcDc,
         TransmissionFormat::PowerModelsJson => TargetFormat::PowerModelsJson,
         TransmissionFormat::EgretJson => TargetFormat::EgretJson,
         TransmissionFormat::Psse => TargetFormat::Psse { rev: 33 },
@@ -478,33 +484,27 @@ pub fn parse_with_json_class(
             // Record the detected format on the retained source before the
             // common constructor builds descriptors and the coarse root
             // source map. RAWX aliases normalize to the one public token.
-            let source = if is_rawx {
-                source.with_format(
-                    powerio_core::FormatId::new("psse-rawx")
-                        .expect("the canonical RAWX token is valid"),
-                )
+            let canonical = if network.source_format() == SourceFormat::MatpowerAcDc {
+                Some("matpower-acdc")
+            } else if is_rawx {
+                Some("psse-rawx")
             } else if is_jiidm {
-                source.with_format(
-                    powerio_core::FormatId::new("jiidm")
-                        .expect("the canonical JIIDM token is valid"),
-                )
+                Some("jiidm")
             } else if is_xiidm {
-                source.with_format(
-                    powerio_core::FormatId::new("xiidm")
-                        .expect("the canonical XIIDM token is valid"),
-                )
+                Some("xiidm")
             } else if is_cgmes {
-                source.with_format(
-                    powerio_core::FormatId::new("cgmes")
-                        .expect("the canonical CGMES token is valid"),
-                )
-            } else if source.format().is_some() {
-                source
+                Some("cgmes")
             } else {
-                match powerio_core::FormatId::new(network.source_format().name()) {
-                    Ok(format) => source.with_format(format),
-                    Err(_) => source,
-                }
+                source
+                    .format()
+                    .is_none()
+                    .then(|| network.source_format().name())
+            };
+            let source = match canonical {
+                Some(token) => source.with_format(
+                    powerio_core::FormatId::new(token).expect("canonical format token"),
+                ),
+                None => source,
             };
             let mut module = PioModule::parsed(network, source, warnings.into_records())?;
             if let Some((namespace, document)) = extension {
@@ -741,7 +741,16 @@ fn parse_to_network(
         // through `cgmes::parse_source`, and keeps the same byte limit.
         cgmes::check_text_budget(source, text)?;
     }
-    read_source(text, fmt, stem, warnings)
+    let net = read_source(text, fmt, stem, warnings)?;
+    if from.is_some_and(|f| {
+        routing::parse_transmission_format(f) == Some(TransmissionFormat::Matpower)
+    }) && net.network.ac_dc_equivalent().is_some()
+    {
+        return Err(crate::acdc::invalid(
+            "extended MATPOWER input requires matpower-acdc or automatic detection",
+        ));
+    }
+    Ok(net)
 }
 
 /// The primary buffer of a file or memory source.
@@ -775,7 +784,12 @@ fn read_source(
 ) -> Result<ParsedNetwork> {
     let mut extension = None;
     let net = match fmt {
-        TargetFormat::Matpower => matpower::parse_matpower_source(text, name_hint, warnings),
+        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => matpower::parse_matpower_source(
+            text,
+            name_hint,
+            fmt == TargetFormat::MatpowerAcDc,
+            warnings,
+        ),
         TargetFormat::PowerModelsJson => {
             powermodels::parse_powermodels_json_source(text, name_hint, warnings)
         }
@@ -989,7 +1003,7 @@ pub(crate) fn reject_empty_case(net: &BalancedNetwork, format: &'static str) -> 
 /// every alias through [`routing::parse_transmission_format`] so it
 /// cannot drift from the matcher. `pypsa-csv` names a directory source and
 /// `pwb` a binary one; every other name reads file and memory sources alike.
-pub const SOURCE_FORMAT_NAMES: &str = "matpower/m, powermodels-json/powermodels/pm, \
+pub const SOURCE_FORMAT_NAMES: &str = "matpower/m, matpower-acdc, powermodels-json/powermodels/pm, \
      egret-json/egret, psse/raw, psse34, psse35, psse-rawx/rawx, powerworld/aux, \
      pandapower-json/pandapower/pp, pslf/epc, pypsa-csv/pypsa, pwb, goc3-json/goc3, \
      surge-json/surge, ravens-json/ravens/mg-ravens, opfdata-json/opfdata/gridopt, xiidm/iidm, \
@@ -1080,6 +1094,8 @@ pub(crate) struct TextEmission {
     pub(crate) text: String,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) fidelity: powerio_core::Fidelity,
+    /// The rows the writer recorded, finished when the emission commits.
+    pub(crate) element_map: Option<powerio_core::__implementation::ElementMapBuilder>,
 }
 
 impl TextEmission {
@@ -1088,7 +1104,17 @@ impl TextEmission {
             text,
             diagnostics: diagnostics.into_records(),
             fidelity: powerio_core::Fidelity::Canonical,
+            element_map: None,
         }
+    }
+
+    /// The same emission carrying the element map its writer recorded.
+    pub(crate) fn with_element_map(
+        mut self,
+        map: powerio_core::__implementation::ElementMapBuilder,
+    ) -> Self {
+        self.element_map = Some(map);
+        self
     }
 
     /// An emission that dropped nothing, e.g. a same format echo.
@@ -1189,6 +1215,9 @@ pub(crate) fn core_error(error: Error) -> powerio_core::Error {
 /// the echo that reproduces the input byte for byte. `None` sends the emission
 /// down the semantic serialization path.
 fn echo_text(module: &PioModule<BalancedNetwork>, target: TargetFormat) -> Option<String> {
+    if module.value().ac_dc_equivalent().is_some() && target != TargetFormat::MatpowerAcDc {
+        return None;
+    }
     let source = module.source()?;
     let buffer = source.primary_buffer().ok()?;
     let source_format = source
@@ -1254,9 +1283,17 @@ fn sincal_source_omitted(net: &BalancedNetwork) -> Option<Diagnostic> {
     ))
 }
 
+fn check_acdc_target(net: &BalancedNetwork, format: TargetFormat) -> Result<()> {
+    if net.ac_dc_equivalent().is_some() && format != TargetFormat::MatpowerAcDc {
+        return Err(Error::UnsupportedAcDc);
+    }
+    Ok(())
+}
+
 /// Serialize a typed network to `format` with no source echo.
 pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Result<TextEmission> {
     net.check_thermal_limits()?;
+    check_acdc_target(net, format)?;
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
         TargetFormat::EgretJson => write_egret_json(net),
@@ -1282,6 +1319,7 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
         // the folded model, which itemizes what it can't carry (HVDC, gen caps,
         // extras, a partial-cost case).
         TargetFormat::Matpower => matpower::write_matpower_conversion(net),
+        TargetFormat::MatpowerAcDc => matpower::acdc::write(net)?,
         TargetFormat::Pslf => write_pslf(net),
         TargetFormat::SurgeJson => write_surge_json(net),
         TargetFormat::SiennaJson { version } => sienna::write(net, version, None)?,
@@ -1311,7 +1349,7 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
 /// Shared post-writer checks for scalar and time-series canonical emission.
 fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
     let legacy_family = match format {
-        TargetFormat::Matpower => Some(&codes::EMIT_MATPOWER),
+        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
         TargetFormat::PowerModelsJson => Some(&codes::EMIT_POWERMODELS),
         TargetFormat::Psse { .. } | TargetFormat::PsseRawx => Some(&codes::EMIT_PSSE),
         TargetFormat::PowerWorld => Some(&codes::EMIT_POWERWORLD),
@@ -1411,6 +1449,7 @@ pub fn emit_with_options(
     options: &EmitOptions,
     destination: powerio_core::Destination,
 ) -> std::result::Result<powerio_core::EmitResult, powerio_core::Error> {
+    check_acdc_target(module.value(), format).map_err(core_error)?;
     if format == TargetFormat::Cgmes
         && options.is_default()
         && let Some(source) = module.source()
@@ -1502,11 +1541,14 @@ pub fn emit_with_options(
         &mut conv.diagnostics,
         "EMIT.SINCAL.RETAINED_SOURCE_OMITTED",
     )?;
+    let map = element_map::finish(conv.element_map.take(), &mut conv.diagnostics)?;
     let artifact = powerio_core::MemoryArtifact::new(
         powerio_core::ArtifactPath::new("case").expect("static name is a valid artifact path"),
         conv.text.into_bytes(),
     );
-    destination.__commit_artifacts(false, conv.fidelity, vec![artifact], conv.diagnostics)
+    destination
+        .__commit_artifacts(false, conv.fidelity, vec![artifact], conv.diagnostics)
+        .map(|result| element_map::attach(result, map))
 }
 
 /// Emit a parsed module as a PyPSA CSV folder through a destination. Either
@@ -1536,6 +1578,9 @@ pub fn __emit_pypsa_csv_with_options(
     destination: powerio_core::Destination,
 ) -> std::result::Result<powerio_core::EmitResult, powerio_core::Error> {
     module.value().check_thermal_limits().map_err(core_error)?;
+    if module.value().ac_dc_equivalent().is_some() {
+        return Err(core_error(Error::UnsupportedAcDc));
+    }
     let (working, mut diagnostics) = if options.is_default() {
         (None, Vec::new())
     } else {
@@ -1543,8 +1588,8 @@ pub fn __emit_pypsa_csv_with_options(
             apply_emit_cost_policy(module.value(), options).map_err(core_error)?;
         (Some(network), diagnostics)
     };
-    let (artifacts, format_diagnostics) =
-        pypsa::pypsa_csv_artifacts(working.as_ref().unwrap_or(module.value()));
+    let (artifacts, format_diagnostics, map) =
+        pypsa::pypsa_csv_artifacts_with_map(working.as_ref().unwrap_or(module.value()));
     diagnostics.extend(format_diagnostics);
     diagnostics.extend(sincal_source_omitted(module.value()));
     powerio_core::attach_retention_details(
@@ -1561,12 +1606,15 @@ pub fn __emit_pypsa_csv_with_options(
             )
         })
         .collect();
-    destination.__commit_artifacts(
-        true,
-        powerio_core::Fidelity::Canonical,
-        artifacts,
-        diagnostics,
-    )
+    let map = element_map::finish(Some(map), &mut diagnostics)?;
+    destination
+        .__commit_artifacts(
+            true,
+            powerio_core::Fidelity::Canonical,
+            artifacts,
+            diagnostics,
+        )
+        .map(|result| element_map::attach(result, map))
 }
 
 /// Prepare a parsed module with emission policies. The plain
@@ -1812,6 +1860,7 @@ fn warn_dropped_exchange_context(
     if !matches!(
         format,
         TargetFormat::Matpower
+            | TargetFormat::MatpowerAcDc
             | TargetFormat::PowerModelsJson
             | TargetFormat::EgretJson
             | TargetFormat::PowerWorld
@@ -2292,6 +2341,7 @@ fn warn_missing_reference(net: &BalancedNetwork, format: TargetFormat, conv: &mu
     let needs_ref = matches!(
         format,
         TargetFormat::Matpower
+            | TargetFormat::MatpowerAcDc
             | TargetFormat::Psse { .. }
             | TargetFormat::PsseRawx
             | TargetFormat::PowerModelsJson
@@ -2329,7 +2379,7 @@ pub(super) fn missing_reference_warning(net: &BalancedNetwork) -> Option<String>
 // `0.0 * DEG_TO_RAD` (exactly `0.0`), so an epsilon compare would be wrong here.
 #[allow(clippy::float_cmp)]
 fn warn_normalized_tap(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
-    if matches!(format, TargetFormat::Matpower) {
+    if matches!(format, TargetFormat::Matpower | TargetFormat::MatpowerAcDc) {
         return;
     }
     if let Some(message) = normalized_tap_warning(net) {
@@ -2656,6 +2706,7 @@ mod tests {
         // with no parse_file arm (datasets go through the read_dir surface).
         for format in [
             TF::Matpower,
+            TF::MatpowerAcDc,
             TF::PowerModelsJson,
             TF::EgretJson,
             TF::Psse,
@@ -2888,6 +2939,7 @@ mpc.branch = [
         // Every writable source format must resolve.
         for (sf, want) in [
             (SourceFormat::Matpower, TargetFormat::Matpower),
+            (SourceFormat::MatpowerAcDc, TargetFormat::MatpowerAcDc),
             (SourceFormat::PowerModelsJson, TargetFormat::PowerModelsJson),
             (SourceFormat::EgretJson, TargetFormat::EgretJson),
             (SourceFormat::Psse, TargetFormat::Psse { rev: 33 }),

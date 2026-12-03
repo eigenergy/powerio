@@ -252,7 +252,7 @@ fn plan(
 /// A located assignment is not necessarily a literal: the legacy locator also
 /// returns `[rows] / scale` and ignored metadata expressions. Never suppress
 /// diagnostics unless the entire RHS is a literal we can prove inert.
-fn literal_assignment(raw: &str, field: &str) -> bool {
+pub(super) fn literal_assignment(raw: &str, field: &str) -> bool {
     let Some((_, rhs)) = raw.split_once('=') else {
         return false;
     };
@@ -262,6 +262,9 @@ fn literal_assignment(raw: &str, field: &str) -> bool {
             tokens.len() == 1 && tokens[0].parse::<f64>().is_ok_and(f64::is_finite)
         }),
         "version" => matlab::scalar_from_assignment(raw, field).is_ok_and(|value| value.is_some()),
+        "bus_name" | "gentype" | "genfuel" if rhs.contains('%') => {
+            string_cell_literal(&tokens::strip_comments(rhs))
+        }
         "bus_name" | "gentype" | "genfuel" => string_cell_literal(rhs),
         _ => {
             if !rhs.starts_with('[') {
@@ -366,6 +369,9 @@ fn skip_trivia(source: &str, mut at: usize) -> Option<usize> {
                 match source[at..end].trim() {
                     "%{" => depth += 1,
                     "%}" => depth -= 1,
+                    // Preserve the conservative indexed-conversion profile for
+                    // cases with alternate whole-field declarations in comments.
+                    line if super::locate::parse_assignment_start(line).is_some() => return None,
                     _ => {}
                 }
                 if depth > LIMIT {
