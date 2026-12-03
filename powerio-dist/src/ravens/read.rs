@@ -1554,16 +1554,18 @@ impl Mapper<'_> {
             // MG-RAVENS carries positive- and zero-sequence values separately.
             // Older documents omit b0/g0; defaulting them to b1/g1 retains the
             // former diagonal interpretation for those files.
-            let b0_per_section =
-                f_or(obj, "LinearShuntCompensator.b0PerSection", b_per_section);
-            let g0_per_section =
-                f_or(obj, "LinearShuntCompensator.g0PerSection", g_per_section);
+            let b0_per_section = f_or(obj, "LinearShuntCompensator.b0PerSection", b_per_section);
+            let g0_per_section = f_or(obj, "LinearShuntCompensator.g0PerSection", g_per_section);
             let b_phase = b_per_section * sections;
             let g_phase = g_per_section * sections;
             let b0_phase = b0_per_section * sections;
             let g0_phase = g0_per_section * sections;
-            let has_sequence_fields = obj.props.contains_key("LinearShuntCompensator.b0PerSection")
-                || obj.props.contains_key("LinearShuntCompensator.g0PerSection");
+            let has_sequence_fields = obj
+                .props
+                .contains_key("LinearShuntCompensator.b0PerSection")
+                || obj
+                    .props
+                    .contains_key("LinearShuntCompensator.g0PerSection");
             let sequence_map_supported = n == 3 && crate::sequence::is_abc_terminal_map(&map);
             let diag = |v: f64| -> ConductorMatrix {
                 (0..n)
@@ -1643,8 +1645,7 @@ impl Mapper<'_> {
             }
 
             self.use_terminals(&at.node, &map);
-            let mut shunt =
-                DistShunt::new(name, at.node.clone(), map, g_matrix, b_matrix);
+            let mut shunt = DistShunt::new(name, at.node.clone(), map, g_matrix, b_matrix);
             shunt.extras = extras;
             self.net.shunts_mut().push(shunt);
         }

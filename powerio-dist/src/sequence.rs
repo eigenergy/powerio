@@ -233,7 +233,11 @@ pub(crate) fn sequence_projection_matches(
         projection.zero,
         SequenceThird::Divide,
     );
-    if reconstructed.iter().flatten().any(|value| !value.is_finite()) {
+    if reconstructed
+        .iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
         return false;
     }
     let scale = matrix
@@ -627,7 +631,10 @@ mod tests {
             vec![-1.0, -1.0, 2.0],
         ];
         let delta_projection = sequence_diagonal_projection(&balanced_delta).unwrap();
-        assert!(sequence_projection_matches(&balanced_delta, delta_projection));
+        assert!(sequence_projection_matches(
+            &balanced_delta,
+            delta_projection
+        ));
 
         let coupled = vec![
             vec![4.0, 1.0, 2.0],

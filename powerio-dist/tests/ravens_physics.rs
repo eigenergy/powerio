@@ -547,8 +547,8 @@ fn ravens_roundtrips_a_zero_sequence_only_coupled_shunt() {
         out.warnings
     );
     let document: Value = serde_json::from_str(&out.text).unwrap();
-    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]
-        ["EnergyConnection"]["RegulatingCondEq"]["ShuntCompensator"]["zero_seq_only"];
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["zero_seq_only"];
     assert_eq!(
         object["LinearShuntCompensator.bPerSection"].as_f64(),
         Some(0.0)
