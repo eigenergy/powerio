@@ -941,6 +941,7 @@ fn multiconductor_calculation_network(
     match value {
         PioValue::McAcPfInstance(instance) => Some(instance.network()),
         PioValue::McAcOpfInstance(instance) => Some(instance.network()),
+        PioValue::McSequentialSimulation(sim) => Some(sim.network()),
         // The source network, not the prepared formulation network: emitting
         // the latter would silently drop lowered and omitted components.
         PioValue::LinDist3FlowPfInstance(instance) => Some(instance.source_network()),
@@ -1287,6 +1288,7 @@ fn emit_dynamic(
         | PioValue::AcOpfInstance(_)
         | PioValue::McAcPfInstance(_)
         | PioValue::McAcOpfInstance(_)
+        | PioValue::McSequentialSimulation(_)
         | PioValue::LinDist3FlowPfInstance(_)
         | PioValue::LinDist3FlowOpfInstance(_)
         | PioValue::AcScucInstance(_) => emit_network_or_calculation(module, format, destination),

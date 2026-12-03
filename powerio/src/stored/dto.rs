@@ -381,6 +381,72 @@ fn bounded_three_winding_transformer_terminal_active_powers<'de, D: Deserializer
     )
 }
 
+pub(super) const MAX_STORED_PROFILE_POINTS: usize = 1_048_576;
+
+fn bounded_profile_samples<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<StoredF64>, D::Error> {
+    limits::bounded_vec(deserializer, "profile samples", MAX_STORED_PROFILE_POINTS)
+}
+
+fn bounded_opt_profile_samples<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<StoredF64>>, D::Error> {
+    struct OptSamples;
+    impl<'de> Visitor<'de> for OptSamples {
+        type Value = Option<Vec<StoredF64>>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded profile sample array or null")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            bounded_profile_samples(deserializer).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptSamples)
+}
+
+fn bounded_growth_years<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<i32>, D::Error> {
+    limits::bounded_vec(
+        deserializer,
+        "growth profile years",
+        MAX_STORED_COLLECTION_ENTRIES,
+    )
+}
+
+fn bounded_opt_identifier<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    struct OptId;
+    impl<'de> Visitor<'de> for OptId {
+        type Value = Option<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded identifier string or null")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            bounded_identifier(deserializer).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptId)
+}
+
 fn bounded_optional_values<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<StoredF64>>, D::Error> {
@@ -747,6 +813,235 @@ pub struct LinDist3FlowOpfInstance {
 #[serde(deny_unknown_fields)]
 pub struct LinDist3FlowPfInstance {
     pub formulation: LinDist3FlowOpfInstance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McSimulationDuration {
+    pub seconds: u64,
+    pub nanoseconds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McSimulationInstant {
+    pub seconds: u64,
+    pub nanoseconds: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McProfileSchedule {
+    FixedInterval {
+        step: McSimulationDuration,
+    },
+    ExplicitHours {
+        #[serde(deserialize_with = "bounded_profile_samples")]
+        hours: Vec<StoredF64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McProfileMeaning {
+    Multiplier,
+    ActualKilowattsKilovars,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McProfilePrecision {
+    Float64,
+    Float32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McSamplingPolicy {
+    OpenDssCapiV014,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McLoadProfile {
+    #[serde(deserialize_with = "bounded_identifier")]
+    pub name: String,
+    pub schedule: McProfileSchedule,
+    #[serde(deserialize_with = "bounded_profile_samples")]
+    pub p: Vec<StoredF64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "bounded_opt_profile_samples"
+    )]
+    pub q: Option<Vec<StoredF64>>,
+    pub meaning: McProfileMeaning,
+    pub precision: McProfilePrecision,
+    pub sampling: McSamplingPolicy,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McGrowthProfile {
+    #[serde(deserialize_with = "bounded_identifier")]
+    pub name: String,
+    #[serde(deserialize_with = "bounded_growth_years")]
+    pub years: Vec<i32>,
+    #[serde(deserialize_with = "bounded_profile_samples")]
+    pub multipliers: Vec<StoredF64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McLoadReactiveSpec {
+    Kilovars { kvar: StoredF64 },
+    PowerFactor { pf: StoredF64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McLoadStatus {
+    Variable,
+    Fixed,
+    Exempt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McLoadSimulationBinding {
+    #[serde(deserialize_with = "bounded_identifier")]
+    pub load: String,
+    pub enabled: bool,
+    pub base_kw: StoredF64,
+    pub base_kvar: StoredF64,
+    pub reactive_spec: McLoadReactiveSpec,
+    pub status: McLoadStatus,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "bounded_opt_identifier"
+    )]
+    pub daily_profile: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "bounded_opt_identifier"
+    )]
+    pub yearly_profile: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "bounded_opt_identifier"
+    )]
+    pub duty_profile: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "bounded_opt_identifier"
+    )]
+    pub growth_profile: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McSimulationMode {
+    Daily,
+    Yearly,
+    Dutycycle,
+    Time,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McShapeClass {
+    Daily,
+    Yearly,
+    Duty,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McLoadLawPolicy {
+    QualifiedDssSubset,
+    NativeSolverLaws,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McSimulationSettings {
+    pub mode: McSimulationMode,
+    pub shape_class: McShapeClass,
+    pub initial_time: McSimulationInstant,
+    pub step: McSimulationDuration,
+    pub step_count: u64,
+    pub year: i32,
+    pub load_multiplier: StoredF64,
+    pub default_growth_percent: StoredF64,
+    pub controls_off: bool,
+    pub control_mode_override_recorded: bool,
+    pub load_law_policy: McLoadLawPolicy,
+    #[serde(deserialize_with = "bounded_identifier")]
+    pub compatibility_engine: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(tag = "channel", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McObservationRequest {
+    AllTerminalVoltages,
+    TerminalVoltages {
+        #[serde(deserialize_with = "bounded_collection_entries")]
+        terminals: Vec<(String, String)>,
+    },
+    SourcePowers {
+        #[serde(deserialize_with = "bounded_collection_entries")]
+        sources: Vec<String>,
+    },
+    LoadPowers {
+        #[serde(deserialize_with = "bounded_collection_entries")]
+        loads: Vec<String>,
+    },
+    LineFlows {
+        #[serde(deserialize_with = "bounded_collection_entries")]
+        lines: Vec<String>,
+    },
+    TransformerFlows {
+        #[serde(deserialize_with = "bounded_collection_entries")]
+        transformers: Vec<String>,
+    },
+    SummaryEnergyAndLosses,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct McSequentialSimulation {
+    pub network: Box<MulticonductorNetwork>,
+    #[serde(deserialize_with = "bounded_collection_entries")]
+    pub load_profiles: Vec<McLoadProfile>,
+    #[serde(deserialize_with = "bounded_collection_entries")]
+    pub growth_profiles: Vec<McGrowthProfile>,
+    #[serde(deserialize_with = "bounded_collection_entries")]
+    pub bindings: Vec<McLoadSimulationBinding>,
+    pub settings: McSimulationSettings,
+    #[serde(deserialize_with = "bounded_collection_entries")]
+    pub observations: Vec<McObservationRequest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1394,6 +1689,8 @@ pub enum StoredValue {
     McAcPfInstance(McAcPfInstance),
     #[serde(rename = "powerio.McAcOpfInstance")]
     McAcOpfInstance(McAcOpfInstance),
+    #[serde(rename = "powerio.McSequentialSimulation")]
+    McSequentialSimulation(Box<McSequentialSimulation>),
     #[serde(rename = "powerio.LinDist3FlowPfInstance")]
     LinDist3FlowPfInstance(LinDist3FlowPfInstance),
     #[serde(rename = "powerio.LinDist3FlowOpfInstance")]
@@ -2143,7 +2440,8 @@ fn validate_value(value: &StoredValue) -> Result<(), String> {
         StoredValue::BalancedNetwork(_)
         | StoredValue::MulticonductorNetwork(_)
         | StoredValue::AcScucInstance(_)
-        | StoredValue::AcScucSolution(_) => Ok(()),
+        | StoredValue::AcScucSolution(_)
+        | StoredValue::McSequentialSimulation(_) => Ok(()),
         StoredValue::GeoLayer(layer) => validate_geo_layer(layer),
         StoredValue::ContingencySet(set) => validate_contingency_set(set),
         StoredValue::SubsystemSet(set) => validate_subsystem_set(set),

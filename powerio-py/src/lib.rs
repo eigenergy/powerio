@@ -420,6 +420,35 @@ fn apply_dss_limits(options: &mut powerio::ParseOptions, limits: Option<DssLimit
     options.dss_limits = Some(limits);
 }
 
+fn dss_simulation_import_options(
+    override_controls_off: bool,
+    load_law_policy: &str,
+    limits: Option<DssLimits>,
+) -> PyResult<powerio::DssSimulationImportOptions> {
+    let policy = match load_law_policy {
+        "qualified_dss_subset" => powerio::LoadLawQualificationPolicy::QualifiedDssSubset,
+        "native_solver_laws" => powerio::LoadLawQualificationPolicy::NativeSolverLaws,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown load_law_policy `{other}`; expected `qualified_dss_subset` or `native_solver_laws`"
+            )));
+        }
+    };
+    let mut read_limits = powerio_dist::DssReadLimits::default();
+    if let Some((include_bytes, properties)) = limits {
+        if let Some(bytes) = include_bytes {
+            read_limits = read_limits.max_include_bytes(bytes);
+        }
+        if let Some(count) = properties {
+            read_limits = read_limits.max_properties(count);
+        }
+    }
+    Ok(powerio::DssSimulationImportOptions::default()
+        .with_controls_off_override(override_controls_off)
+        .with_load_law_policy(policy)
+        .with_read_limits(read_limits))
+}
+
 fn parse_options(
     format: Option<&str>,
     sincal: Option<SincalSelection>,
@@ -3911,6 +3940,7 @@ impl PyPioModule {
         match value {
             powerio::PioValue::McAcPfInstance(instance) => Ok(instance.network()),
             powerio::PioValue::McAcOpfInstance(instance) => Ok(instance.network()),
+            powerio::PioValue::McSequentialSimulation(sim) => Ok(sim.network()),
             powerio::PioValue::LinDist3FlowPfInstance(instance) => Ok(instance.network()),
             powerio::PioValue::LinDist3FlowOpfInstance(instance) => Ok(instance.network()),
             powerio::PioValue::McAcPfSolution(solution) => Ok(solution.network()),
@@ -3919,6 +3949,16 @@ impl PyPioModule {
             powerio::PioValue::LinDist3FlowOpfSolution(solution) => Ok(solution.network()),
             other => Err(PyTypeError::new_err(format!(
                 "{} does not contain a multiconductor calculation",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn mc_sequential_simulation(&self) -> PyResult<&powerio::McSequentialSimulation> {
+        match &self.module()?.value() {
+            powerio::PioValue::McSequentialSimulation(sim) => Ok(sim),
+            other => Err(PyTypeError::new_err(format!(
+                "{} is not powerio.McSequentialSimulation",
                 other.type_name()
             ))),
         }
@@ -4424,6 +4464,57 @@ impl PyPioModule {
         powerio::parse_with_options(source, &options)
             .map(|module| Self {
                 module: Some(module),
+            })
+            .map_err(|error| core_error_pyerr(&error))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (path, override_controls_off=false, load_law_policy="qualified_dss_subset", acquisition_root=None, dss_limits=None))]
+    fn _import_dss_simulation_path(
+        path: &str,
+        override_controls_off: bool,
+        load_law_policy: &str,
+        acquisition_root: Option<&str>,
+        dss_limits: Option<DssLimits>,
+    ) -> PyResult<Self> {
+        let mut source = powerio_core::Source::open(Path::new(path))
+            .map_err(|error| core_open_pyerr(Path::new(path), &error))?;
+        if let Some(root) = acquisition_root {
+            source = source
+                .with_acquisition_root(std::path::PathBuf::from(root))
+                .map_err(|error| core_error_pyerr(&error))?;
+        }
+        let options =
+            dss_simulation_import_options(override_controls_off, load_law_policy, dss_limits)?;
+        powerio::import_dss_sequential_simulation_with_options(source, &options)
+            .map(|module| Self {
+                module: Some(module.map_value(powerio::PioValue::McSequentialSimulation)),
+            })
+            .map_err(|error| core_error_pyerr(&error))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (data, name, override_controls_off=false, load_law_policy="qualified_dss_subset", named_buffers=None, dss_limits=None))]
+    fn _import_dss_simulation_memory(
+        data: &[u8],
+        name: &str,
+        override_controls_off: bool,
+        load_law_policy: &str,
+        named_buffers: Option<Vec<(String, Vec<u8>)>>,
+        dss_limits: Option<DssLimits>,
+    ) -> PyResult<Self> {
+        let mut source = powerio_core::Source::from_memory(name, data.to_vec())
+            .map_err(|error| core_error_pyerr(&error))?;
+        for (buf_name, bytes) in named_buffers.unwrap_or_default() {
+            source = source
+                .with_named_buffer(buf_name, bytes)
+                .map_err(|error| core_error_pyerr(&error))?;
+        }
+        let options =
+            dss_simulation_import_options(override_controls_off, load_law_policy, dss_limits)?;
+        powerio::import_dss_sequential_simulation_with_options(source, &options)
+            .map(|module| Self {
+                module: Some(module.map_value(powerio::PioValue::McSequentialSimulation)),
             })
             .map_err(|error| core_error_pyerr(&error))
     }
@@ -4981,6 +5072,167 @@ impl PyPioModule {
             result.append(entry)?;
         }
         Ok(result)
+    }
+
+    fn _mc_sequential_settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let sim = self.mc_sequential_simulation()?;
+        let s = sim.settings();
+        let result = PyDict::new(py);
+        result.set_item(
+            "mode",
+            match s.mode {
+                powerio::McSimulationMode::Daily => "daily",
+                powerio::McSimulationMode::Yearly => "yearly",
+                powerio::McSimulationMode::Dutycycle => "dutycycle",
+                powerio::McSimulationMode::Time => "time",
+                _ => "unknown",
+            },
+        )?;
+        result.set_item(
+            "shape_class",
+            match s.shape_class {
+                powerio::McShapeClass::Daily => "daily",
+                powerio::McShapeClass::Yearly => "yearly",
+                powerio::McShapeClass::Duty => "duty",
+                powerio::McShapeClass::None => "none",
+                _ => "unknown",
+            },
+        )?;
+        result.set_item("initial_time_seconds", s.initial_time.as_seconds_f64())?;
+        result.set_item("step_seconds", s.step.as_seconds_f64())?;
+        result.set_item("step_count", s.step_count)?;
+        result.set_item(
+            "clock_after_run_seconds",
+            sim.clock_after_run().as_seconds_f64(),
+        )?;
+        result.set_item("year", s.year)?;
+        result.set_item("load_multiplier", s.load_multiplier)?;
+        result.set_item("default_growth_percent", s.default_growth_percent)?;
+        result.set_item("controls_off", s.controls_off)?;
+        result.set_item(
+            "control_mode_override_recorded",
+            s.control_mode_override_recorded,
+        )?;
+        result.set_item(
+            "load_law_policy",
+            match s.load_law_policy {
+                powerio::LoadLawQualificationPolicy::QualifiedDssSubset => "qualified_dss_subset",
+                powerio::LoadLawQualificationPolicy::NativeSolverLaws => "native_solver_laws",
+                _ => "unknown",
+            },
+        )?;
+        result.set_item("compatibility_engine", &s.compatibility_engine)?;
+        result.set_item("load_profile_count", sim.load_profiles().len())?;
+        result.set_item("growth_profile_count", sim.growth_profiles().len())?;
+        Ok(result)
+    }
+
+    fn _mc_sequential_capability_report<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let report = self.mc_sequential_simulation()?.capability_report();
+        let result = PyDict::new(py);
+        result.set_item("qualified", report.is_qualified())?;
+        let findings = PyList::empty(py);
+        for f in &report.findings {
+            let item = PyDict::new(py);
+            item.set_item(
+                "severity",
+                match f.severity {
+                    powerio::dist::ReadinessSeverity::Blocker => "blocker",
+                    powerio::dist::ReadinessSeverity::Warning => "warning",
+                },
+            )?;
+            item.set_item("code", &f.code)?;
+            item.set_item("component", f.component.as_ref().map(ToString::to_string))?;
+            item.set_item("message", &f.message)?;
+            item.set_item("action", &f.action)?;
+            findings.append(item)?;
+        }
+        result.set_item("findings", findings)?;
+        let inactive = PyList::empty(py);
+        for rec in &report.inactive_controls {
+            let item = PyDict::new(py);
+            item.set_item("class", &rec.class)?;
+            item.set_item("name", &rec.name)?;
+            item.set_item("target_element", &rec.target_element)?;
+            inactive.append(item)?;
+        }
+        result.set_item("inactive_controls", inactive)?;
+        let sources = PyList::empty(py);
+        for src in &report.source_equivalents {
+            let item = PyDict::new(py);
+            item.set_item("name", &src.name)?;
+            item.set_item("physical_bus", &src.physical_bus)?;
+            item.set_item("emf_bus", &src.emf_bus)?;
+            item.set_item("impedance_line", &src.impedance_line)?;
+            item.set_item("ideal_sources", &src.ideal_sources)?;
+            sources.append(item)?;
+        }
+        result.set_item("source_equivalents", sources)?;
+        Ok(result)
+    }
+
+    fn _mc_sequential_load_branches<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let sim = self.mc_sequential_simulation()?;
+        let out = PyList::empty(py);
+        for b in sim.load_branches() {
+            let item = PyDict::new(py);
+            item.set_item("load", b.id.load())?;
+            item.set_item("branch_index", b.id.branch_index())?;
+            item.set_item("from_terminal", b.id.from_terminal())?;
+            item.set_item("to_terminal", b.id.to_terminal())?;
+            item.set_item("bus", &b.bus)?;
+            item.set_item("return_is_grounded", b.return_is_grounded)?;
+            out.append(item)?;
+        }
+        Ok(out)
+    }
+
+    fn _mc_sequential_step_schedule<'py>(
+        &self,
+        py: Python<'py>,
+        step_index: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let sim = self.mc_sequential_simulation()?;
+        let sched = sim
+            .step_schedule(step_index)
+            .map_err(|error| core_error_pyerr(&error))?;
+        let out = PyDict::new(py);
+        out.set_item("step_index", sched.step_index)?;
+        out.set_item("sample_time_seconds", sched.sample_time.as_seconds_f64())?;
+        out.set_item(
+            "interval_duration_seconds",
+            sched.interval_duration.as_seconds_f64(),
+        )?;
+        out.set_item("next_clock_seconds", sched.next_clock.as_seconds_f64())?;
+        Ok(out)
+    }
+
+    fn _mc_sequential_evaluate_loads_at<'py>(
+        &self,
+        py: Python<'py>,
+        seconds: f64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let sim = self.mc_sequential_simulation()?;
+        let instant = powerio::SimulationInstant::from_seconds_f64(seconds)
+            .map_err(|error| core_error_pyerr(&error))?;
+        let evaluated = sim
+            .evaluate_loads_at(instant)
+            .map_err(|error| core_error_pyerr(&error))?;
+        let out = PyList::empty(py);
+        for entry in evaluated {
+            let item = PyDict::new(py);
+            item.set_item("load", entry.branch.load())?;
+            item.set_item("branch_index", entry.branch.branch_index())?;
+            item.set_item("from_terminal", entry.branch.from_terminal())?;
+            item.set_item("to_terminal", entry.branch.to_terminal())?;
+            item.set_item("p_w", entry.p_w)?;
+            item.set_item("q_var", entry.q_var)?;
+            out.append(item)?;
+        }
+        Ok(out)
     }
 
     /// The exact typed instance solved by a calculation solution.

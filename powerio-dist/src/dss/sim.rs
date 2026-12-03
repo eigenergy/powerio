@@ -316,8 +316,11 @@ impl OrderedOptionState {
                 self.sec = s;
             }
             Some("year") => {
+                // DSS C-API 0.14.5 Solution.Set_Year resets DynaVars.intHour := 0 and t := 0.0.
                 let yr = parse_i32_exact(f64_val, trimmed, "year", location)?;
                 self.year = yr;
+                self.hour = 0;
+                self.sec = 0.0;
             }
             Some("stepsize" | "h") => {
                 self.stepsize = parse_stepsize(trimmed, f64_val, location)?;
@@ -715,10 +718,8 @@ fn extract_bindings_and_profiles(
 
         // Reactive provenance for UseActual profiles that omit Q:
         // In OpenDSS Load.pas, when QMult is absent under UseActual, Q derives
-        // from PF iff `!spec_kvar` (`PFSpecified` or default PF), otherwise Q = 0.
-        let reactive_spec = if power.spec_kvar {
-            DssLoadReactiveSpec::Kilovars { kvar: power.kvar }
-        } else {
+        // from PF iff `PFSpecified` is true, otherwise Q = 0.
+        let reactive_spec = if power.pf_specified {
             if !power.pf.is_finite() || power.pf == 0.0 || power.pf.abs() > 1.0 {
                 return Err(sim_err(format!(
                     "load `{}` has invalid power factor `{}`",
@@ -726,6 +727,8 @@ fn extract_bindings_and_profiles(
                 )));
             }
             DssLoadReactiveSpec::PowerFactor { pf: power.pf }
+        } else {
+            DssLoadReactiveSpec::Kilovars { kvar: power.kvar }
         };
 
         let status = match sim.status {

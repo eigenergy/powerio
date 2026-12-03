@@ -59,6 +59,7 @@ __all__ = [
     "McAcOpfSolution",
     "McAcPfInstance",
     "McAcPfSolution",
+    "McSequentialSimulation",
     "MonitoredSet",
     "MulticonductorNetwork",
     "NetworkUpdate",
@@ -111,6 +112,7 @@ __all__ = [
     "emit",
     "features",
     "from_ppc",
+    "import_dss_sequential_simulation",
     "parse",
     "parse_geo",
     "powerworld",
@@ -1194,6 +1196,15 @@ class AcOtsInstance(_BalancedCalculation):
 
 class McAcPfInstance(_MulticonductorCalculation): ...
 class McAcOpfInstance(_MulticonductorCalculation): ...
+class McSequentialSimulation(_MulticonductorCalculation):
+    @property
+    def settings(self) -> dict[str, Any]: ...
+    @property
+    def capability_report(self) -> dict[str, Any]: ...
+    @property
+    def load_branches(self) -> list[dict[str, Any]]: ...
+    def step_schedule(self, step_index: int) -> dict[str, Any]: ...
+    def evaluate_loads_at(self, seconds: float) -> list[dict[str, Any]]: ...
 class LinDist3FlowPfInstance(_MulticonductorCalculation):
     @property
     def metadata(self) -> dict[str, Any]: ...
@@ -1383,6 +1394,17 @@ def parse(
     dss_max_include_bytes: Optional[int] = ...,
     dss_max_properties: Optional[int] = ...,
 ) -> PioModule[Any]: ...
+def import_dss_sequential_simulation(
+    source: Any,
+    *,
+    name: Optional[str] = ...,
+    acquisition_root: Optional[Any] = ...,
+    named_buffers: Optional[Mapping[str, bytes]] = ...,
+    override_controls_off: bool = ...,
+    load_law_policy: str = ...,
+    dss_max_include_bytes: Optional[int] = ...,
+    dss_max_properties: Optional[int] = ...,
+) -> PioModule[McSequentialSimulation]: ...
 def emit(
     module: PioModule[Any], format: Format, destination: Optional[Any] = ...
 ) -> EmitResult: ...

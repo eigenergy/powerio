@@ -1,0 +1,535 @@
+//! End-to-end J01 OpenDSS conformance and PowerIO IR portability tests for
+//! `McSequentialSimulation` (`PIO07`, `PIO08`, Gates `A01`–`A06` and `A11`).
+//!
+//! Reference oracle: `OpenDSSDirect.py 0.9.4` (`DSS-Python 0.15.7`,
+//! `DSS C-API 0.14.5 rev 87d85c2622c8281b92255335bc7c09b11191b21d`).
+
+use powerio::{
+    Destination, DssSimulationImportOptions, EmittedOutput, FormatId, LoadLawQualificationPolicy,
+    McSequentialSimulation, PioValue, Source, deserialize, emit, import_dss_sequential_simulation,
+    import_dss_sequential_simulation_with_options, parse, serialize,
+};
+
+const J01_BASE_CIRCUIT: &str = "\
+Clear
+New Circuit.j01ref basekv=12.47 pu=1.0 phases=3 bus1=src r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001
+New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001 length=0.001 units=km
+New LoadShape.s_fixed npts=4 interval=1 mult=(0.6 0.9 1.2 0.75) qmult=(0.5 0.8 1.1 0.7)
+New LoadShape.s_interp npts=3 interval=0 hour=(0.5 1.5 3.0) mult=(0.4 1.0 0.7) qmult=(0.2 0.8 0.5)
+New LoadShape.s_duty npts=3 sinterval=10 mult=(1.1 0.8 1.3)
+New LoadShape.s_act_pf npts=4 interval=1 mult=(12.0 18.0 24.0 15.0) useactual=yes
+New LoadShape.s_act_kvar npts=4 interval=1 mult=(12.0 18.0 24.0 15.0) useactual=yes
+New GrowthShape.g1 npts=2 year=(1 2) mult=(1.05 1.10)
+New Load.wye3 bus1=b1.1.2.3.0 phases=3 conn=wye kv=12.47 kw=30 kvar=12 vminpu=0.8 vmaxpu=1.2 daily=s_fixed duty=s_duty growth=g1
+New Load.delta3 bus1=b1.1.2.3 phases=3 conn=delta kv=12.47 kw=45 kvar=18 vminpu=0.8 vmaxpu=1.2 status=exempt daily=s_interp
+New Load.fixed1 bus1=b1.1.0 phases=1 conn=wye kv=7.2 kw=9 kvar=3 vminpu=0.8 vmaxpu=1.2 status=fixed daily=s_fixed
+New Load.act_pf bus1=b1.2.0 phases=1 conn=wye kv=7.2 kw=10 pf=0.8 vminpu=0.8 vmaxpu=1.2 daily=s_act_pf
+New Load.act_kvar bus1=b1.3.0 phases=1 conn=wye kv=7.2 kw=10 kvar=4 vminpu=0.8 vmaxpu=1.2 daily=s_act_kvar
+Set voltagebases=(12.47)
+CalcVoltageBases
+";
+
+struct ExpectedStep<'a> {
+    next_clock_s: f64,
+    loads_w_var: &'a [(&'a str, f64, f64)],
+}
+
+fn assert_j01_case(name: &str, set_cmd: &str, expected_steps: &[ExpectedStep<'_>]) {
+    let script = format!("{J01_BASE_CIRCUIT}{set_cmd}\nSolve\n");
+    let source = Source::from_memory("j01.dss", script.into_bytes())
+        .unwrap()
+        .with_format(FormatId::new("dss").unwrap());
+    let sim = import_dss_sequential_simulation(source)
+        .unwrap_or_else(|e| panic!("{name} failed to import: {e}"))
+        .into_value();
+    assert_eq!(sim.settings().step_count as usize, expected_steps.len());
+
+    for (idx, exp) in expected_steps.iter().enumerate() {
+        let sched = sim.step_schedule(idx as u64).unwrap();
+        assert!(
+            (sched.next_clock.as_seconds_f64() - exp.next_clock_s).abs() < 1e-9,
+            "{name} step {idx} next_clock: got {}, expected {}",
+            sched.next_clock.as_seconds_f64(),
+            exp.next_clock_s
+        );
+        let branch_powers = sim.evaluate_loads_at(sched.sample_time).unwrap();
+        for &(load_name, exp_p_w, exp_q_var) in exp.loads_w_var {
+            let (sum_p, sum_q) = branch_powers
+                .iter()
+                .filter(|b| b.branch.load() == load_name)
+                .fold((0.0_f64, 0.0_f64), |(acc_p, acc_q), b| {
+                    (acc_p + b.p_w, acc_q + b.q_var)
+                });
+            assert!(
+                (sum_p - exp_p_w).abs() < 1e-3,
+                "{name} step {idx} load {load_name} P: got {sum_p}, expected {exp_p_w}"
+            );
+            assert!(
+                (sum_q - exp_q_var).abs() < 1e-3,
+                "{name} step {idx} load {load_name} Q: got {sum_q}, expected {exp_q_var}"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn j01_oracle_matches_all_sequential_modes_ties_to_even_and_option_ordering() {
+    // 1. Daily mode with nonzero t0=1800s (0.5h): samples at 1.5h, 2.5h, 3.5h, 4.5h ->
+    // exercises IEEE round-ties-to-even on fixed-interval midpoints (1.5->2, 2.5->2, 3.5->4, 4.5->4->wrap)!
+    assert_j01_case(
+        "daily_offset_t0",
+        "Set mode=daily year=3 hour=0 sec=1800 stepsize=3600s number=4 loadmult=1.25 %growth=4.0 controlmode=off",
+        &[
+            ExpectedStep {
+                next_clock_s: 5400.0,
+                loads_w_var: &[
+                    ("wye3", 38_981.25, 13_860.0),
+                    ("delta3", 48_672.0, 15_575.04),
+                    ("fixed1", 9_734.4, 3_244.8),
+                    ("act_pf", 18_000.0, 13_500.0),
+                    ("act_kvar", 18_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 9000.0,
+                loads_w_var: &[
+                    ("wye3", 38_981.25, 13_860.0),
+                    ("delta3", 38_937.6, 11_681.28),
+                    ("fixed1", 9_734.4, 3_244.8),
+                    ("act_pf", 18_000.0, 13_500.0),
+                    ("act_kvar", 18_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 12_600.0,
+                loads_w_var: &[
+                    ("wye3", 32_484.375, 12_127.5),
+                    ("delta3", 19_468.8, 3_893.76),
+                    ("fixed1", 9_734.4, 3_244.8),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 16_200.0,
+                loads_w_var: &[
+                    ("wye3", 32_484.375, 12_127.5),
+                    ("delta3", 48_672.0, 15_575.04),
+                    ("fixed1", 9_734.4, 3_244.8),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+        ],
+    );
+
+    // 2. Setting `year=` after `hour=`/`sec=` resets clock to 0 in DSS C-API 0.14.5.
+    assert_j01_case(
+        "daily_year_resets_clock",
+        "Set mode=daily hour=0 sec=1800 stepsize=3600s number=2 year=3 loadmult=1.25 %growth=4.0 controlmode=off",
+        &[
+            ExpectedStep {
+                next_clock_s: 3600.0,
+                loads_w_var: &[
+                    ("wye3", 25_987.5, 8_662.5),
+                    ("delta3", 34_070.4, 9_734.4),
+                    ("fixed1", 9_734.4, 3_244.8),
+                    ("act_pf", 12_000.0, 9_000.0),
+                    ("act_kvar", 12_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 7200.0,
+                loads_w_var: &[
+                    ("wye3", 38_981.25, 13_860.0),
+                    ("delta3", 43_804.8, 13_628.16),
+                    ("fixed1", 9_734.4, 3_244.8),
+                    ("act_pf", 18_000.0, 13_500.0),
+                    ("act_kvar", 18_000.0, 0.0),
+                ],
+            },
+        ],
+    );
+
+    // 3. Yearly mode: `daily=` populates `yearly=` when `yearly=` was unset, and `Exempt` still multiplies `LoadMult`.
+    assert_j01_case(
+        "yearly_run",
+        "Set mode=yearly year=2 hour=0 sec=0 stepsize=1h number=3 loadmult=1.20 %growth=3.0 controlmode=off",
+        &[
+            ExpectedStep {
+                next_clock_s: 3600.0,
+                loads_w_var: &[
+                    ("wye3", 22_680.0, 7_560.0),
+                    ("delta3", 38_934.0, 11_124.0),
+                    ("fixed1", 9_270.0, 3_090.0),
+                    ("act_pf", 12_000.0, 9_000.0),
+                    ("act_kvar", 12_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 7200.0,
+                loads_w_var: &[
+                    ("wye3", 34_020.0, 12_096.0),
+                    ("delta3", 50_058.0, 15_573.6),
+                    ("fixed1", 9_270.0, 3_090.0),
+                    ("act_pf", 18_000.0, 13_500.0),
+                    ("act_kvar", 18_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 10_800.0,
+                loads_w_var: &[
+                    ("wye3", 45_360.0, 16_632.0),
+                    ("delta3", 38_934.0, 11_124.0),
+                    ("fixed1", 9_270.0, 3_090.0),
+                    ("act_pf", 24_000.0, 18_000.0),
+                    ("act_kvar", 24_000.0, 0.0),
+                ],
+            },
+        ],
+    );
+
+    // 4. Dutycycle mode: uses `duty=` when present and falls back to `daily=` when `duty=` is absent.
+    assert_j01_case(
+        "duty_run",
+        "Set mode=dutycycle controlmode=off year=2 stepsize=5s number=4 loadmult=1.15 %growth=2.0",
+        &[
+            ExpectedStep {
+                next_clock_s: 5.0,
+                loads_w_var: &[
+                    ("wye3", 47_092.5, 18_837.0),
+                    ("delta3", 51.0, 10.2),
+                    ("fixed1", 9_180.0, 3_060.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 10.0,
+                loads_w_var: &[
+                    ("wye3", 39_847.5, 15_939.0),
+                    ("delta3", 102.0, 20.4),
+                    ("fixed1", 9_180.0, 3_060.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 15.0,
+                loads_w_var: &[
+                    ("wye3", 28_980.0, 11_592.0),
+                    ("delta3", 153.0, 30.6),
+                    ("fixed1", 9_180.0, 3_060.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 20.0,
+                loads_w_var: &[
+                    ("wye3", 28_980.0, 11_592.0),
+                    ("delta3", 204.0, 40.8),
+                    ("fixed1", 9_180.0, 3_060.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+        ],
+    );
+
+    // 5. Time mode with `loadshapeclass=duty` and `t0 = 5s`: samples at `5s, 15s, 25s`, advances clock to `15s, 25s, 35s`.
+    assert_j01_case(
+        "time_duty_offset_t0",
+        "Set mode=time loadshapeclass=duty year=2 hour=0 sec=5 stepsize=10s number=3 loadmult=1.10 %growth=2.5 controlmode=off",
+        &[
+            ExpectedStep {
+                next_clock_s: 15.0,
+                loads_w_var: &[
+                    ("wye3", 45_045.0, 18_018.0),
+                    ("delta3", 51.25, 10.25),
+                    ("fixed1", 9_225.0, 3_075.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 25.0,
+                loads_w_var: &[
+                    ("wye3", 27_720.0, 11_088.0),
+                    ("delta3", 153.75, 30.75),
+                    ("fixed1", 9_225.0, 3_075.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 35.0,
+                loads_w_var: &[
+                    ("wye3", 27_720.0, 11_088.0),
+                    ("delta3", 256.25, 51.25),
+                    ("fixed1", 9_225.0, 3_075.0),
+                    ("act_pf", 15_000.0, 11_250.0),
+                    ("act_kvar", 15_000.0, 0.0),
+                ],
+            },
+        ],
+    );
+
+    // 6. Time mode with `loadshapeclass=none`: unshaped run uses static base kW/kvar (including UseActual peak capture).
+    assert_j01_case(
+        "time_none_offset_t0",
+        "Set mode=time loadshapeclass=none year=2 hour=1 sec=0 stepsize=1800s number=2 loadmult=1.40 %growth=2.5 controlmode=off",
+        &[
+            ExpectedStep {
+                next_clock_s: 5400.0,
+                loads_w_var: &[
+                    ("wye3", 44_100.0, 17_640.0),
+                    ("delta3", 46_125.0, 18_450.0),
+                    ("fixed1", 9_225.0, 3_075.0),
+                    ("act_pf", 34_440.0, 25_830.0),
+                    ("act_kvar", 34_440.0, 0.0),
+                ],
+            },
+            ExpectedStep {
+                next_clock_s: 7200.0,
+                loads_w_var: &[
+                    ("wye3", 44_100.0, 17_640.0),
+                    ("delta3", 46_125.0, 18_450.0),
+                    ("fixed1", 9_225.0, 3_075.0),
+                    ("act_pf", 34_440.0, 25_830.0),
+                    ("act_kvar", 34_440.0, 0.0),
+                ],
+            },
+        ],
+    );
+}
+
+#[test]
+fn portable_ir_survives_deleting_all_dss_csv_and_binary_profile_files_and_static_parse_stays_guarded()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    // External CSV, sngfile (f32), dblfile (f64), and Redirect sub-deck.
+    std::fs::write(root.join("p_daily.csv"), "0.5\n1.0\n1.5\n").unwrap();
+    let sng_bytes: Vec<u8> = [0.25_f32, 0.5_f32, 0.75_f32]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    std::fs::write(root.join("q_daily.sng"), sng_bytes).unwrap();
+    let dbl_bytes: Vec<u8> = [1.2_f64, 0.8_f64, 1.0_f64]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    std::fs::write(root.join("p_duty.dbl"), dbl_bytes).unwrap();
+    std::fs::write(
+        root.join("shapes.dss"),
+        "New LoadShape.csv_sng npts=3 interval=1 mult=(file=p_daily.csv) qmult=(sngfile=q_daily.sng)\n\
+         New LoadShape.dbl_duty npts=3 sinterval=10 mult=(dblfile=p_duty.dbl)\n",
+    )
+    .unwrap();
+    let main_path = root.join("master.dss");
+    std::fs::write(
+        &main_path,
+        "Clear\n\
+         New Circuit.porttest basekv=12.47 pu=1.0 phases=3 bus1=src\n\
+         Redirect shapes.dss\n\
+         New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.02 x1=0.05 length=1 units=km\n\
+         New Load.ld1 bus1=b1.1.2.3 phases=3 conn=wye kv=12.47 kw=30 kvar=12 vminpu=0.8 vmaxpu=1.2 daily=csv_sng duty=dbl_duty\n\
+         Set mode=daily stepsize=1h number=3 controlmode=off\n\
+         Solve\n",
+    )
+    .unwrap();
+
+    // Gate A01: ordinary `powerio::parse` refuses non-snapshot OpenDSS solution modes.
+    let static_err = parse(&main_path).expect_err("static parse must reject mode=daily");
+    assert!(
+        static_err
+            .diagnostics()
+            .iter()
+            .any(|d| d.code() == "READ.DSS.SOURCE_UNRESOLVED"
+                && d.message().contains("solution mode daily")),
+        "unexpected static parse error: {static_err:?}"
+    );
+
+    // Explicit simulation import succeeds.
+    let imported = import_dss_sequential_simulation(&main_path).expect("simulation imports");
+    let before_steps: Vec<_> = (0..3)
+        .map(|k| {
+            let sched = imported.value().step_schedule(k).unwrap();
+            let loads = imported
+                .value()
+                .evaluate_loads_at(sched.sample_time)
+                .unwrap();
+            (sched, loads)
+        })
+        .collect();
+
+    // Serialize to PowerIO IR in memory, then DELETE the entire source directory!
+    let ir_out = serialize(&imported, Destination::memory("sim.pio.json").unwrap()).unwrap();
+    let EmittedOutput::Memory { artifacts } = ir_out.output() else {
+        panic!("expected memory artifact");
+    };
+    let ir_bytes = artifacts[0].bytes().to_vec();
+    drop(dir);
+    assert!(!main_path.exists(), "source files must be deleted");
+
+    // Deserialize without any external files and verify exact equivalence & byte stability.
+    let restored_mod =
+        deserialize(Source::from_memory("sim.pio.json", ir_bytes.clone()).unwrap()).unwrap();
+    assert_eq!(
+        restored_mod.value().type_name(),
+        "powerio.McSequentialSimulation"
+    );
+    let reserialized =
+        serialize(&restored_mod, Destination::memory("sim2.pio.json").unwrap()).unwrap();
+    let EmittedOutput::Memory {
+        artifacts: artifacts2,
+    } = reserialized.output()
+    else {
+        panic!("expected memory artifact");
+    };
+    assert_eq!(artifacts2[0].bytes(), ir_bytes.as_slice());
+
+    let PioValue::McSequentialSimulation(restored_sim) = restored_mod.value() else {
+        panic!("expected McSequentialSimulation");
+    };
+    for (k, (exp_sched, exp_loads)) in before_steps.iter().enumerate() {
+        let got_sched = restored_sim.step_schedule(k as u64).unwrap();
+        let got_loads = restored_sim
+            .evaluate_loads_at(got_sched.sample_time)
+            .unwrap();
+        assert_eq!(&got_sched, exp_sched);
+        assert_eq!(&got_loads, exp_loads);
+    }
+
+    // Gate A04: emitting McSequentialSimulation to a static grid format emits its network with EMIT.CALCULATION.DATA_OMITTED.
+    let emitted = emit(
+        &restored_mod,
+        "bmopf-json",
+        Destination::memory("case.json").unwrap(),
+    )
+    .unwrap();
+    assert!(
+        emitted
+            .diagnostics()
+            .iter()
+            .any(|d| d.code() == "EMIT.CALCULATION.DATA_OMITTED"),
+        "expected EMIT.CALCULATION.DATA_OMITTED, got {:?}",
+        emitted.diagnostics()
+    );
+}
+
+#[test]
+fn ieee13_controls_off_qualification_reports_unsupported_load_law_and_retains_inactive_controls() {
+    let ieee13_dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/data/dist/opendss/ieee13"
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    for entry in std::fs::read_dir(ieee13_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+        }
+    }
+
+    // 1. Wrapping unmodified IEEE13Nodeckt.dss (which contains a preliminary snapshot `Solve`)
+    // is rejected explicitly rather than silently discarding the setup solve.
+    let multi_solve_path = dir.path().join("multi_solve.dss");
+    std::fs::write(
+        &multi_solve_path,
+        "Redirect IEEE13Nodeckt.dss\n\
+         Set mode=daily stepsize=1h number=2 controlmode=off\n\
+         Solve\n",
+    )
+    .unwrap();
+    let err_setup = import_dss_sequential_simulation(&multi_solve_path)
+        .expect_err("multi-Solve setup script must be rejected");
+    assert_eq!(
+        err_setup.diagnostics()[0].code(),
+        "READ.DSS.SIMULATION_UNSUPPORTED"
+    );
+
+    // 2. Replace the preliminary snapshot Solve with EPRI's fixed-tap declarations.
+    let base_text = std::fs::read_to_string(dir.path().join("IEEE13Nodeckt.dss")).unwrap();
+    let fixed_tap_base = base_text.replace(
+        "\nSolve\r\n",
+        "\nTransformer.Reg1.Taps=[1.0 1.0625]\nTransformer.Reg2.Taps=[1.0 1.0500]\nTransformer.Reg3.Taps=[1.0 1.06875]\n",
+    ).replace(
+        "\nSolve\n",
+        "\nTransformer.Reg1.Taps=[1.0 1.0625]\nTransformer.Reg2.Taps=[1.0 1.0500]\nTransformer.Reg3.Taps=[1.0 1.06875]\n",
+    );
+    std::fs::write(dir.path().join("IEEE13FixedTap.dss"), fixed_tap_base).unwrap();
+
+    let run_path = dir.path().join("run_daily.dss");
+    std::fs::write(
+        &run_path,
+        "Redirect IEEE13FixedTap.dss\n\
+         Set mode=daily stepsize=1h number=2\n\
+         Solve\n",
+    )
+    .unwrap();
+    let source_no_off = Source::open(&run_path).unwrap();
+
+    // Without controlmode=off or explicit override, IEEE-13 RegControls reject import.
+    let err = import_dss_sequential_simulation(source_no_off.clone())
+        .expect_err("active controlmode must fail without override");
+    assert_eq!(
+        err.diagnostics()[0].code(),
+        "READ.DSS.SIMULATION_UNSUPPORTED"
+    );
+
+    // With override_controls_off under strict QualifiedDssSubset, IEEE-13's `model=5` load is reported!
+    let err_law = import_dss_sequential_simulation_with_options(
+        source_no_off.clone(),
+        &DssSimulationImportOptions::default().with_controls_off_override(true),
+    )
+    .expect_err("IEEE-13 model=5 load must fail strict QualifiedDssSubset");
+    assert_eq!(
+        err_law.diagnostics()[0].code(),
+        "BUILD.DIST.SIMULATION_CAPABILITY_BLOCKED"
+    );
+    assert!(
+        err_law
+            .to_string()
+            .contains("SIM_READINESS.LOAD.MODEL_UNQUALIFIED"),
+        "got {err_law}"
+    );
+
+    // Under NativeSolverLaws with explicit controls_off override, IEEE-13 qualifies and retains RegControls as inactive!
+    let qualified: powerio::PioModule<McSequentialSimulation> =
+        import_dss_sequential_simulation_with_options(
+            source_no_off,
+            &DssSimulationImportOptions::default()
+                .with_controls_off_override(true)
+                .with_load_law_policy(LoadLawQualificationPolicy::NativeSolverLaws),
+        )
+        .expect("IEEE-13 qualifies under NativeSolverLaws with controls_off override");
+
+    assert!(qualified.value().settings().controls_off);
+    assert!(qualified.value().settings().control_mode_override_recorded);
+    assert!(
+        qualified
+            .diagnostics()
+            .iter()
+            .any(|d| d.code() == "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN")
+    );
+    assert!(
+        !qualified
+            .value()
+            .capability_report()
+            .inactive_controls
+            .is_empty(),
+        "IEEE-13 RegControls must be retained as inactive control provenance"
+    );
+    assert!(
+        !qualified
+            .value()
+            .capability_report()
+            .source_equivalents
+            .is_empty(),
+        "IEEE-13 Vsource decomposition must be recorded"
+    );
+}
