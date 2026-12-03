@@ -63,8 +63,6 @@ pub(crate) fn annotate(schema: &mut schemars::Schema) {
         return;
     };
     let groups: &[(&str, &str, &[&str])] = &[
-        ("BalancedNetwork", "MVA", &["base_mva"]),
-        ("BalancedNetwork", "Hz", &["base_frequency"]),
         ("Bus", "kV", &["base_kv"]),
         ("Bus", "deg", &["va"]),
         ("Bus", "pu", &["vm", "vmin", "vmax", "evhi", "evlo"]),
