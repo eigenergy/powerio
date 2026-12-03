@@ -2,10 +2,34 @@
 //! string literals. Preserves line numbering so subsequent regex field
 //! extraction stays simple.
 
+/// A MATLAB block delimiter occupies a whole physical line. Nested blocks are
+/// permitted, and no brackets or quoted values inside a block are active.
+#[derive(Default)]
+pub(super) struct BlockComments {
+    depth: usize,
+}
+
+impl BlockComments {
+    pub(super) fn skips(&mut self, line: &str) -> bool {
+        match line.trim() {
+            "%{" => self.depth += 1,
+            "%}" if self.depth != 0 => {
+                self.depth -= 1;
+                return true;
+            }
+            _ => {}
+        }
+        self.depth != 0
+    }
+}
+
 pub(crate) fn strip_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut blocks = BlockComments::default();
     for line in input.lines() {
-        out.push_str(strip_line_comment(line));
+        if !blocks.skips(line) {
+            out.push_str(strip_line_comment(line));
+        }
         out.push('\n');
     }
     out
