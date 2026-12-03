@@ -568,10 +568,12 @@ fn ravens_roundtrips_a_zero_sequence_only_coupled_shunt() {
 
     let back = parse_str(&out.text, "ravens-json").unwrap();
     assert_eq!(back.shunts().len(), 1);
-    for i in 0..3 {
-        for j in 0..3 {
-            assert!((back.shunts()[0].b[i][j] + 5.1667).abs() < 1e-12);
-            assert_eq!(back.shunts()[0].g[i][j], 0.0);
+    let matrix_b = &back.shunts()[0].b;
+    let matrix_g = &back.shunts()[0].g;
+    for (row_b, row_g) in matrix_b.iter().zip(matrix_g) {
+        for (value_b, value_g) in row_b.iter().zip(row_g) {
+            assert!((value_b + 5.1667).abs() < 1e-12);
+            assert_eq!(*value_g, 0.0);
         }
     }
 }
@@ -633,10 +635,14 @@ fn ravens_writes_the_positive_sequence_equivalent_of_a_coupled_shunt() {
     assert_eq!(back.shunts().len(), 1);
     let expected_g = [[4.0, 1.0, 1.0], [1.0, 4.0, 1.0], [1.0, 1.0, 4.0]];
     let expected_b = [[2.0, 0.5, 0.5], [0.5, 2.0, 0.5], [0.5, 0.5, 2.0]];
-    for i in 0..3 {
-        for j in 0..3 {
-            assert!((back.shunts()[0].g[i][j] - expected_g[i][j]).abs() < 1e-12);
-            assert!((back.shunts()[0].b[i][j] - expected_b[i][j]).abs() < 1e-12);
+    for (actual_g_row, expected_g_row) in back.shunts()[0].g.iter().zip(&expected_g) {
+        for (actual_g, expected_g) in actual_g_row.iter().zip(expected_g_row) {
+            assert!((actual_g - expected_g).abs() < 1e-12);
+        }
+    }
+    for (actual_b_row, expected_b_row) in back.shunts()[0].b.iter().zip(&expected_b) {
+        for (actual_b, expected_b) in actual_b_row.iter().zip(expected_b_row) {
+            assert!((actual_b - expected_b).abs() < 1e-12);
         }
     }
 }
@@ -737,9 +743,9 @@ fn ravens_emits_zero_sequence_zero_for_a_balanced_delta_shunt() {
     let back = parse_str(&out.text, "ravens-json").unwrap();
     assert_eq!(back.shunts().len(), 1);
     let expected = [[2.0, -1.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, -1.0, 2.0]];
-    for i in 0..3 {
-        for j in 0..3 {
-            assert!((back.shunts()[0].b[i][j] - expected[i][j]).abs() < 1e-12);
+    for (actual_row, expected_row) in back.shunts()[0].b.iter().zip(&expected) {
+        for (actual, expected) in actual_row.iter().zip(expected_row) {
+            assert!((actual - expected).abs() < 1e-12);
         }
     }
 }
