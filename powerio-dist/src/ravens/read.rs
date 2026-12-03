@@ -1596,10 +1596,8 @@ impl Mapper<'_> {
         let n = map.len();
         let b_per_section = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0);
         let g_per_section = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0);
-        let b0_per_section =
-            f_or(obj, "LinearShuntCompensator.b0PerSection", b_per_section);
-        let g0_per_section =
-            f_or(obj, "LinearShuntCompensator.g0PerSection", g_per_section);
+        let b0_per_section = f_or(obj, "LinearShuntCompensator.b0PerSection", b_per_section);
+        let g0_per_section = f_or(obj, "LinearShuntCompensator.g0PerSection", g_per_section);
         let b_phase = b_per_section * sections;
         let g_phase = g_per_section * sections;
         let b0_phase = b0_per_section * sections;
