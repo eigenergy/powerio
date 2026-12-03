@@ -1,0 +1,226 @@
+use powerio_core::{SimulationDuration, SimulationInstant, Source};
+use powerio_dist::{
+    DistProfileMeaning, DistProfilePrecision, DssShapeClass, DssSimulationImportOptions,
+    DssSimulationMode, LoadLawQualificationPolicy, extract_dss_simulation, parse,
+    project_fixed_state_network,
+};
+
+#[test]
+fn all_four_sequential_modes_import_and_ordinary_parse_remains_static() {
+    let base_circuit = "\
+new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3 r1=0.01 x1=0.05 r0=0.02 x0=0.08
+new loadshape.sd npts=4 minterval=15 mult=[0.2 0.4 0.6 0.8]
+new loadshape.sy npts=2 interval=1 mult=[0.5 0.9]
+new loadshape.su npts=3 sinterval=30 mult=[0.1 0.3 0.7]
+new growthshape.g1 npts=2 year=[1 3] mult=[1.05 1.10]
+new load.l1 phases=1 bus1=src.1 kv=0.24 kva=100 pf=0.8 model=1 daily=sd yearly=sy duty=su growth=g1
+";
+
+    for (commands, exp_mode, exp_class, exp_dt_s, exp_n, exp_t0_s) in [
+        (
+            "set stepsize=120s number=7\nset mode=daily controlmode=off\nsolve\n",
+            DssSimulationMode::Daily,
+            DssShapeClass::Daily,
+            3_600,
+            24,
+            0,
+        ),
+        (
+            "set mode=yearly\nset controlmode=off stepsize=15m number=96 year=2\nsolve\n",
+            DssSimulationMode::Yearly,
+            DssShapeClass::Yearly,
+            900,
+            96,
+            0,
+        ),
+        (
+            // Dutycycle preserves earlier `number=7`, resets stepsize=1s and controlmode=time;
+            // setting controlmode=off AFTER mode=dutycycle makes it valid!
+            "set number=7 controlmode=off\nset mode=dutycycle\nset controlmode=off\nsolve\n",
+            DssSimulationMode::Dutycycle,
+            DssShapeClass::Duty,
+            1,
+            7,
+            0,
+        ),
+        (
+            "set mode=time controlmode=off loadshapeclass=daily time=(2, 300) stepsize=30m number=4\nsolve\n",
+            DssSimulationMode::Time,
+            DssShapeClass::Daily,
+            1_800,
+            4,
+            7_500,
+        ),
+    ] {
+        let deck = format!("{base_circuit}{commands}");
+        let src = Source::from_memory("sim.dss", deck.as_bytes()).unwrap();
+
+        // Ordinary static `parse` refuses non-snapshot modes and never claims to solve!
+        assert!(parse(src.clone()).is_err());
+
+        let (sim, _diags) =
+            extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap();
+        assert_eq!(sim.mode, exp_mode);
+        assert_eq!(sim.shape_class, exp_class);
+        assert_eq!(sim.step, SimulationDuration::new(exp_dt_s, 0).unwrap());
+        assert_eq!(sim.step_count, exp_n);
+        assert_eq!(
+            sim.initial_time,
+            SimulationInstant::from_parts(exp_t0_s, 0).unwrap()
+        );
+        assert!(sim.controls_off);
+        assert!(!sim.control_mode_override_recorded);
+        assert!(sim.capability_report.is_qualified());
+        assert!((sim.bindings[0].base_kw - 80.0).abs() < 1e-9);
+        assert!((sim.bindings[0].base_kvar - 60.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn non_off_controlmode_requires_explicit_override_and_records_it() {
+    let deck = "\
+new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3
+new load.l1 phases=1 bus1=src.1 kv=0.24 kw=50 kvar=20 model=1
+set controlmode=off
+set mode=dutycycle
+solve
+";
+    let src = Source::from_memory("duty_ctrl.dss", deck.as_bytes()).unwrap();
+    // `mode=dutycycle` resets `controlmode=time` AFTER `set controlmode=off`!
+    let err = extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("controlmode"), "{err}");
+
+    let (sim, diags) = extract_dss_simulation(
+        &src,
+        &DssSimulationImportOptions::default().with_controls_off_override(true),
+    )
+    .unwrap();
+    assert!(sim.controls_off);
+    assert!(sim.control_mode_override_recorded);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code() == "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN")
+    );
+}
+
+#[test]
+fn file_and_inline_profiles_evaluate_identically_and_share_storage() {
+    let csv_pq = "0.0, 10.0, 4.0\n0.5, 20.0, 8.0\n1.0, 30.0, 12.0\n";
+    let sng_pairs: Vec<u8> = [(0.0_f32, 0.25_f32), (0.5, 0.75), (1.0, 1.25)]
+        .into_iter()
+        .flat_map(|(h, m)| [h.to_le_bytes(), m.to_le_bytes()].concat())
+        .collect();
+
+    let deck = "\
+new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3
+new loadshape.inline_pq npts=3 interval=0 hour=[0.0 0.5 1.0] mult=[10.0 20.0 30.0] qmult=[4.0 8.0 12.0] useactual=yes
+new loadshape.file_pq npts=3 interval=0 pqcsvfile=pq.csv useactual=yes
+new loadshape.sng_irr npts=3 interval=0 sngfile=irreg.sng
+new load.la phases=1 bus1=src.1 kv=0.24 kw=1 kvar=0 model=1 daily=inline_pq
+new load.lb phases=1 bus1=src.2 kv=0.24 kw=1 kvar=0 model=1 daily=file_pq
+new load.lc phases=1 bus1=src.3 kv=0.24 kw=100 kvar=40 model=2 daily=sng_irr
+new load.ld like=lc bus1=src.1
+set mode=daily controlmode=off stepsize=15m number=4
+solve
+";
+    let src = Source::from_memory("files.dss", deck.as_bytes())
+        .unwrap()
+        .with_named_buffer("pq.csv", csv_pq.as_bytes().to_vec())
+        .unwrap()
+        .with_named_buffer("irreg.sng", sng_pairs)
+        .unwrap();
+
+    let (sim, _) = extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap();
+    // 3 distinct shapes (`inline_pq`, `file_pq`, `sng_irr`) even though 4 loads reference them!
+    assert_eq!(sim.load_profiles.len(), 3);
+
+    let by_name = |name: &str| sim.load_profiles.iter().find(|p| p.name() == name).unwrap();
+    let p_inline = by_name("inline_pq");
+    let p_file = by_name("file_pq");
+    let p_sng = by_name("sng_irr");
+    assert_eq!(
+        p_inline.meaning(),
+        DistProfileMeaning::ActualKilowattsKilovars
+    );
+    assert_eq!(p_sng.precision(), DistProfilePrecision::Float32);
+
+    for mins in [0_u64, 15, 30, 45, 60, 75] {
+        let t = SimulationInstant::from_parts(mins * 60, 0).unwrap();
+        assert_eq!(p_inline.evaluate(t), p_file.evaluate(t));
+    }
+    let sng_t = SimulationInstant::from_parts(15 * 60, 0).unwrap();
+    assert!((p_sng.evaluate(sng_t).p - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn unsupported_sequences_and_missing_references_report_locations() {
+    for (bad_tail, expected_substr) in [
+        (
+            "set mode=daily controlmode=off\nsolve\nedit load.l1 kw=99\n",
+            "after `Solve`",
+        ),
+        (
+            "set mode=snapshot controlmode=off\nsolve\nset mode=daily controlmode=off\nsolve\n",
+            "multi-stage Solve",
+        ),
+        (
+            "set mode=daily controlmode=off\nsolve\nsolve\n",
+            "multiple `Solve`",
+        ),
+        (
+            "set mode=daily controlmode=off\nsample\nsolve\n",
+            "executive command `sample`",
+        ),
+        (
+            "edit load.l1 daily=missing_shape\nset mode=daily controlmode=off\nsolve\n",
+            "missing LoadShape `missing_shape`",
+        ),
+        (
+            "edit load.l1 daily=none\nset mode=daily controlmode=off\nsolve\n",
+            "missing LoadShape `none`",
+        ),
+        (
+            "new monitor.m1 element=load.l1 terminal=1\nset mode=daily controlmode=off\nsolve\n",
+            "SIM_READINESS.OBSERVATION.NATIVE_METER_UNSUPPORTED",
+        ),
+    ] {
+        let deck = format!(
+            "new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n\
+             new load.l1 phases=1 bus1=src.1 kv=0.24 kw=50 kvar=20 model=1\n\
+             {bad_tail}"
+        );
+        let src = Source::from_memory("bad.dss", deck.as_bytes()).unwrap();
+        let err = extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap_err();
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}`"
+        );
+    }
+}
+
+#[test]
+fn inactive_regcontrol_and_capcontrol_project_reversibly() {
+    let deck = "\
+new circuit.c basekv=12.47 pu=1.0 phases=3 bus1=src.1.2.3 r1=0.05 x1=0.20 r0=0.10 x0=0.40
+new transformer.t1 phases=3 windings=2 buses=[src.1.2.3 b2.1.2.3.0] conns=[delta wye] kvs=[12.47 0.4156921938] kvas=[500 500] taps=[1.0 1.0125] xhl=4
+new regcontrol.r1 transformer=t1 winding=2 vreg=122 band=2 ptratio=2
+new capacitor.cap1 phases=3 bus1=b2.1.2.3 kvar=150 kv=0.4156921938
+new capcontrol.cc1 element=transformer.t1 terminal=2 capacitor=cap1 type=voltage
+new load.l1 phases=3 conn=wye bus1=b2.1.2.3.0 kv=0.4156921938 kw=120 kvar=40 model=1
+set mode=daily controlmode=off stepsize=1h number=24
+solve
+";
+    let src = Source::from_memory("ctrl.dss", deck.as_bytes()).unwrap();
+    let (sim, _) = extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap();
+    assert_eq!(sim.capability_report.inactive_controls.len(), 2);
+
+    let (proj, _) = project_fixed_state_network(
+        &sim.network,
+        true,
+        LoadLawQualificationPolicy::QualifiedDssSubset,
+    )
+    .unwrap();
+    assert_eq!(proj.network().untyped_objects().as_slice(), []);
+    assert_eq!(proj.restore_network().untyped_objects().len(), 2);
+}

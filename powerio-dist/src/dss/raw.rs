@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use super::lex::{Scanner, Value, VarMap};
 use super::prop::{self, DssClass};
 
-mod static_loads;
+pub(super) mod static_loads;
 use crate::diagnostics::codes as C;
 use crate::error::{Error, Result};
 
@@ -243,6 +243,10 @@ pub struct RawDss {
     pub(super) dependencies: Vec<powerio_core::SourceId>,
     load_powers: BTreeMap<usize, super::load_power::LoadPower>,
     load_shapes: BTreeMap<usize, super::loadshape::Shape>,
+    growth_shapes: BTreeMap<usize, super::growthshape::GrowthShapeRaw>,
+    load_sim: BTreeMap<usize, static_loads::RawLoadSimBinding>,
+    pub(super) sim_events: Vec<super::sim::RawSimEvent>,
+    solve_seen: bool,
     /// AutoTrans MakeLike copies derived winding state not reconstructed yet.
     pub(super) autotrans_copies: std::collections::BTreeSet<String>,
     /// Capacitor MakeLike copies connection and step state not reconstructed yet.
@@ -757,7 +761,7 @@ impl<L: Loader> Executor<'_, L> {
             Some("more" | "m" | "~") => self.do_more(scan, ctx),
             Some("select") => self.do_select(scan, ctx),
             Some(canonical @ ("open" | "close")) => self.do_terminal_state(canonical, scan, ctx),
-            Some("set") => self.do_set(scan),
+            Some("set") => self.do_set(scan, ctx),
             Some("redirect") => self.do_redirect(scan, false, ctx),
             Some("compile") => self.do_redirect(scan, true, ctx),
             Some("buscoords") => self.do_buscoords(scan, ctx),
@@ -771,16 +775,37 @@ impl<L: Loader> Executor<'_, L> {
                     let args = scan.remainder().to_string();
                     if canonical == "solve" {
                         let mut position = 0;
+                        let mut inline_options = Vec::new();
                         while let Some(p) = scan.next_param() {
                             if p.value.text.is_empty() {
                                 break;
                             }
-                            self.raw.option_assignment(
-                                &mut position,
-                                &p.name.unwrap_or_default().to_ascii_lowercase(),
+                            let key_lc = p.name.unwrap_or_default().to_ascii_lowercase();
+                            self.raw.option_assignment(&mut position, &key_lc, &p.value);
+                            inline_options.push(super::sim::InlineSolveOption::capture(
+                                position,
                                 &p.value,
-                            );
+                                &self.raw.vars,
+                            ));
                         }
+                        self.raw.solve_seen = true;
+                        self.raw.sim_events.push(super::sim::RawSimEvent::Solve {
+                            inline_options,
+                            location: ctx("Solve".into()),
+                        });
+                    } else if matches!(canonical, "calcvoltagebases" | "buildy") {
+                        self.raw
+                            .sim_events
+                            .push(super::sim::RawSimEvent::CalcVoltageBases {
+                                location: ctx(canonical.to_owned()),
+                            });
+                    } else {
+                        self.raw
+                            .sim_events
+                            .push(super::sim::RawSimEvent::UnsupportedCommand {
+                                verb: canonical.to_owned(),
+                                location: ctx(canonical.to_owned()),
+                            });
                     }
                     if matches!(
                         canonical,
@@ -805,6 +830,12 @@ impl<L: Loader> Executor<'_, L> {
                     ctx(format!("unknown command `{verb}`; line preserved verbatim")),
                 );
                 if self.raw.charge_preserved() {
+                    self.raw
+                        .sim_events
+                        .push(super::sim::RawSimEvent::UnsupportedCommand {
+                            verb: verb.clone(),
+                            location: ctx(verb.clone()),
+                        });
                     self.raw.commands.push(RawCommand {
                         verb,
                         args: scan.remainder().to_string(),
@@ -969,6 +1000,8 @@ impl<L: Loader> Executor<'_, L> {
             self.raw.circuit_name = Some(name);
             self.raw.frequency.new_circuit();
             self.raw.solution_mode = super::solution_mode::SolutionMode::default();
+            self.raw.sim_events.clear();
+            self.raw.solve_seen = false;
             let idx = self.make_object("vsource", "source".into());
             self.consume_and_apply(idx, scan, ctx);
             return;
@@ -1260,6 +1293,12 @@ impl<L: Loader> Executor<'_, L> {
                     closed: verb == "close",
                 });
         }
+        if self.raw.solve_seen {
+            self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                command: format!("{verb} {class}.{name}"),
+                location: ctx(verb.to_owned()),
+            });
+        }
         self.raw.active = Some(idx);
     }
 
@@ -1277,7 +1316,7 @@ impl<L: Loader> Executor<'_, L> {
         }
     }
 
-    fn do_set(&mut self, scan: &mut Scanner) {
+    fn do_set(&mut self, scan: &mut Scanner, ctx: &dyn Fn(String) -> String) {
         let mut position = 0;
         while let Some(p) = scan.next_param() {
             if p.value.text.is_empty() && p.name.is_none() {
@@ -1286,6 +1325,18 @@ impl<L: Loader> Executor<'_, L> {
             let name = p.name.unwrap_or_default().to_ascii_lowercase();
             if self.raw.charge_preserved() {
                 self.raw.option_assignment(&mut position, &name, &p.value);
+                let f64_val = p.value.to_f64(Some(&self.raw.vars)).ok();
+                let vec_val = p.value.to_vector(Some(&self.raw.vars)).ok();
+                self.raw
+                    .sim_events
+                    .push(super::sim::RawSimEvent::SetOption {
+                        position,
+                        name: name.clone(),
+                        text: p.value.text.clone(),
+                        f64_val,
+                        vec_val,
+                        location: ctx("Set".into()),
+                    });
                 self.raw.options.push((name, p.value));
             }
         }
@@ -1317,6 +1368,12 @@ impl<L: Loader> Executor<'_, L> {
         let Some((class, name)) = parameter.value.text.split_once('.') else {
             return; // Native Enable/Disable requires an explicit class.
         };
+        if self.raw.solve_seen {
+            self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                command: format!("{canonical} {class}.{name}"),
+                location: ctx(canonical.to_owned()),
+            });
+        }
         if class.eq_ignore_ascii_case("fault") {
             self.raw.warn(
                 &C::READ_DSS_FAULT_UNRESOLVED,
@@ -1328,6 +1385,23 @@ impl<L: Loader> Executor<'_, L> {
         }
         if class.eq_ignore_ascii_case("line") {
             self.do_line_enabled(name, canonical == "enable", ctx);
+            return;
+        }
+        if class.eq_ignore_ascii_case("load") {
+            let enabled = canonical == "enable";
+            if name == "*" {
+                for (idx, obj) in self.raw.objects.iter().enumerate() {
+                    if obj.class == "load" {
+                        self.raw.load_sim.entry(idx).or_default().enabled = enabled;
+                    }
+                }
+            } else if let Some(&idx) = self
+                .raw
+                .index
+                .get(&("load".into(), name.to_ascii_lowercase()))
+            {
+                self.raw.load_sim.entry(idx).or_default().enabled = enabled;
+            }
             return;
         }
         if !class.eq_ignore_ascii_case("vsource") {
@@ -2190,6 +2264,13 @@ impl<L: Loader> Executor<'_, L> {
         ctx: &dyn Fn(String) -> String,
     ) {
         self.raw.active = Some(idx);
+        if self.raw.solve_seen {
+            let obj = &self.raw.objects[idx];
+            self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                command: format!("edit {}.{}", obj.class, obj.name),
+                location: ctx(format!("{}.{}", obj.class, obj.name)),
+            });
+        }
         if self.raw.line_history.contains_key(&idx) {
             if self.retained_property_count(idx) > MAX_OBJECT_PROPS
                 || self.raw.total_props >= self.limits.max_properties

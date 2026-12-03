@@ -1,6 +1,19 @@
-//! Native nominal Load power state, including UseActual assignment side effects.
+//! Native nominal Load power state (`kw`, `kvar`, `pf`, `kva`), including
+//! `UseActual` assignment side effects.
+
 use super::defaults::load;
 use super::lex::{Value, VarMap};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LoadPowerSpec {
+    /// `kW` and `PF` (`LoadSpecType = 0`).
+    #[default]
+    KwPf,
+    /// `kW` and `kvar` (`LoadSpecType = 1`).
+    KwKvar,
+    /// `kVA` and `PF` (`LoadSpecType = 2`).
+    KvaPf,
+}
 
 #[allow(
     clippy::struct_excessive_bools,
@@ -10,7 +23,9 @@ use super::lex::{Value, VarMap};
 pub(super) struct LoadPower {
     pub kw: f64,
     pub kvar: f64,
+    pub kva: f64,
     pub pf: f64,
+    pub spec: LoadPowerSpec,
     pub spec_kvar: bool,
     pub kw_written: bool,
     pub pf_written: bool,
@@ -22,7 +37,9 @@ impl Default for LoadPower {
         let mut value = Self {
             kw: load::KW,
             kvar: 0.0,
+            kva: 0.0,
             pf: load::PF,
+            spec: LoadPowerSpec::KwPf,
             spec_kvar: false,
             kw_written: false,
             pf_written: false,
@@ -41,13 +58,21 @@ impl LoadPower {
         match key {
             "kw" => {
                 self.kw = value;
+                self.spec = LoadPowerSpec::KwPf;
                 self.spec_kvar = false;
                 self.kw_written = true;
             }
             "kvar" => {
                 self.kvar = value;
+                self.spec = LoadPowerSpec::KwKvar;
                 self.spec_kvar = true;
                 self.pf_specified = false;
+            }
+            "kva" => {
+                self.kva = value;
+                self.spec = LoadPowerSpec::KvaPf;
+                self.spec_kvar = false;
+                self.kw_written = true;
             }
             "pf" => {
                 self.pf = value;
@@ -62,6 +87,11 @@ impl LoadPower {
         self.kw = p;
         self.kvar = q;
         self.spec_kvar = !self.pf_specified;
+        self.spec = if self.spec_kvar {
+            LoadPowerSpec::KwKvar
+        } else {
+            LoadPowerSpec::KwPf
+        };
         self.kw_written = true;
     }
 
@@ -74,20 +104,33 @@ impl LoadPower {
     }
 
     pub fn finish(&mut self) {
-        if self.spec_kvar {
-            let kva = self.kw.hypot(self.kvar);
-            if kva > 0.0 {
-                self.pf = self.kw / kva;
-                if self.kw * self.kvar < 0.0 {
-                    self.pf = -self.pf;
+        match self.spec {
+            LoadPowerSpec::KwKvar => {
+                let kva = self.kw.hypot(self.kvar);
+                self.kva = kva;
+                if kva > 0.0 {
+                    self.pf = self.kw / kva;
+                    if self.kw * self.kvar < 0.0 {
+                        self.pf = -self.pf;
+                    }
                 }
             }
-        } else {
-            self.kvar = self.kw
-                * crate::electrical::calc_reactive_ratio(
-                    self.pf,
-                    crate::electrical::ReactiveRatioForm::OpenDss,
-                );
+            LoadPowerSpec::KvaPf => {
+                self.kw = self.kva * self.pf.abs();
+                self.kvar = self.kw
+                    * crate::electrical::calc_reactive_ratio(
+                        self.pf,
+                        crate::electrical::ReactiveRatioForm::OpenDss,
+                    );
+            }
+            LoadPowerSpec::KwPf => {
+                self.kvar = self.kw
+                    * crate::electrical::calc_reactive_ratio(
+                        self.pf,
+                        crate::electrical::ReactiveRatioForm::OpenDss,
+                    );
+                self.kva = self.kw.hypot(self.kvar);
+            }
         }
     }
 }
