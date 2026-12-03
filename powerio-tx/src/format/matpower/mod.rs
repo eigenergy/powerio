@@ -1,5 +1,6 @@
 //! MATPOWER `.m` case file parser. Standard MATPOWER 7.x format.
 
+pub(crate) mod acdc;
 mod conversions;
 mod locate;
 mod matlab;
@@ -34,13 +35,14 @@ use crate::{Error, Result};
 pub(crate) fn parse_matpower_source(
     source: &str,
     name_hint: Option<&str>,
+    explicit_acdc: bool,
     warnings: &mut Diagnostics,
 ) -> Result<BalancedNetwork> {
     let name = name_hint
         .map(str::to_owned)
         .or_else(|| matpower_function_name(source).map(str::to_owned))
         .unwrap_or_else(|| "case".to_string());
-    parse_matpower_named(source, &name, warnings)
+    parse_matpower_named(source, &name, explicit_acdc, warnings)
 }
 
 fn matpower_function_name(source: &str) -> Option<&str> {
@@ -70,6 +72,7 @@ fn matpower_function_name(source: &str) -> Option<&str> {
 fn parse_matpower_named(
     source: &str,
     name: &str,
+    explicit_acdc: bool,
     warnings: &mut Diagnostics,
 ) -> Result<BalancedNetwork> {
     // Locate each assignment's text directly in `source` and build the network
@@ -86,10 +89,36 @@ fn parse_matpower_named(
         },
         warnings,
     )?;
-    if !indexed_assignment_spans(source).is_empty()
-        && !conversions::apply(source, &located, &mut net)
-    {
-        warn_indexed_assignments(source, warnings);
+    acdc::read(source, &located, &mut net, explicit_acdc, warnings)?;
+    let extended = explicit_acdc || located.iter().any(|a| acdc::dc_field(a.field));
+    let indexed = scan_assignments(source, |start, field| {
+        if extended || acdc::dc_field(field) {
+            // The literal reader consumes one complete assignment per line. A
+            // second statement or an alternative MATLAB spelling must not vanish.
+            let previous = located.partition_point(|a| a.start <= start);
+            let found = previous.checked_sub(1).is_some_and(|i| {
+                let a = located[i];
+                a.field == field && source[a.start..start].trim().is_empty()
+            });
+            if !found {
+                warnings.enter_record(start, matlab_statement_end(source, start));
+                return Err(crate::acdc::invalid(format!(
+                    "mpc.{field} requires a separate literal assignment"
+                )));
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(&(start, end, _)) = indexed.iter().find(|(_, _, field)| {
+        explicit_acdc || net.ac_dc_equivalent().is_some() || acdc::dc_field(field)
+    }) {
+        warnings.enter_record(start, end);
+        return Err(crate::acdc::invalid(
+            "indexed MATLAB modifications are unsupported for the AC/DC profile",
+        ));
+    }
+    if !indexed.is_empty() && !conversions::apply(source, &located, &mut net) {
+        warn_indexed_assignments(&indexed, warnings);
     }
     // The other format readers validate references; the MATPOWER path must too,
     // or a duplicate or dangling bus id reaches `IndexedNetwork` as silently
@@ -101,11 +130,10 @@ fn parse_matpower_named(
 /// Warn when the bounded conversion profile cannot interpret every statement.
 /// No conversions are applied to an ambiguous case; the original literal values
 /// remain available, accompanied by one diagnostic per indexed assignment.
-fn warn_indexed_assignments(source: &str, warnings: &mut Diagnostics) {
+fn warn_indexed_assignments(spans: &[(usize, usize, &str)], warnings: &mut Diagnostics) {
     // One diagnostic per assignment, up to a bound; a crafted file of millions
     // of assignments must not exceed the module's diagnostic cap.
     const LISTED: usize = 1_000;
-    let spans = indexed_assignment_spans(source);
     if spans.len() > LISTED {
         warnings.push(
             &READ_MATPOWER_INDEXED_ASSIGNMENT,
@@ -115,7 +143,7 @@ fn warn_indexed_assignments(source: &str, warnings: &mut Diagnostics) {
             ),
         );
     }
-    for (start, end, field) in spans.into_iter().take(LISTED) {
+    for &(start, end, field) in spans.iter().take(LISTED) {
         warnings.enter_record(start, end);
         warnings.push(
             &READ_MATPOWER_INDEXED_ASSIGNMENT,
@@ -128,7 +156,15 @@ fn warn_indexed_assignments(source: &str, warnings: &mut Diagnostics) {
 }
 
 /// Lexically find indexed assignments while retaining offsets into the original source.
+#[cfg(test)]
 fn indexed_assignment_spans(source: &str) -> Vec<(usize, usize, &str)> {
+    scan_assignments(source, |_, _| Ok(())).unwrap()
+}
+
+fn scan_assignments(
+    source: &str,
+    mut literal: impl FnMut(usize, &str) -> Result<()>,
+) -> Result<Vec<(usize, usize, &str)>> {
     let b = source.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut line_start) = (0, 0);
@@ -211,11 +247,12 @@ fn indexed_assignment_spans(source: &str) -> Vec<(usize, usize, &str)> {
             continue;
         }
 
-        if fresh
-            && mpc_field_start(b, i).is_some()
-            && let Some((lhs_end, field)) = indexed_assignment_at(source, i)
-        {
-            out.push((i, matlab_statement_end(source, i).max(lhs_end), field));
+        if fresh && let Some((field, after)) = mpc_field_at(source, i) {
+            if b.get(after) == Some(&b'=') && b.get(after + 1) != Some(&b'=') {
+                literal(i, field)?;
+            } else if let Some(lhs_end) = indexed_assignment_end(b, after) {
+                out.push((i, matlab_statement_end(source, i).max(lhs_end), field));
+            }
         }
 
         match c {
@@ -237,7 +274,7 @@ fn indexed_assignment_spans(source: &str) -> Vec<(usize, usize, &str)> {
         }
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 fn is_transpose_quote(b: &[u8], at: usize, in_array: bool) -> bool {
@@ -297,7 +334,7 @@ fn mpc_field_start(b: &[u8], start: usize) -> Option<usize> {
     Some(skip_matlab_assignment_trivia(b, dot + 1))
 }
 
-fn indexed_assignment_at(source: &str, start: usize) -> Option<(usize, &str)> {
+fn mpc_field_at(source: &str, start: usize) -> Option<(&str, usize)> {
     let b = source.as_bytes();
     let mut i = mpc_field_start(b, start)?;
     let field_start = i;
@@ -308,7 +345,10 @@ fn indexed_assignment_at(source: &str, start: usize) -> Option<(usize, &str)> {
         return None;
     }
     let field = &source[field_start..i];
-    i = skip_matlab_assignment_trivia(b, i);
+    Some((field, skip_matlab_assignment_trivia(b, i)))
+}
+
+fn indexed_assignment_end(b: &[u8], mut i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'(') {
         return None;
     }
@@ -363,7 +403,7 @@ fn indexed_assignment_at(source: &str, start: usize) -> Option<(usize, &str)> {
                     && b.get(i + 1) == Some(&b'=')
                     && b.get(i + 2) != Some(&b'=')
                 {
-                    return Some((end, field));
+                    return Some(end);
                 }
                 if b.get(i) == Some(&b'=')
                     && b.get(i + 1) != Some(&b'=')
@@ -372,7 +412,7 @@ fn indexed_assignment_at(source: &str, start: usize) -> Option<(usize, &str)> {
                         Some(b'=' | b'<' | b'>' | b'~')
                     )
                 {
-                    return Some((end, field));
+                    return Some(end);
                 }
                 return None;
             }
@@ -506,6 +546,7 @@ fn build_case<'a>(
         base_frequency: crate::network::DEFAULT_BASE_FREQUENCY,
         geo: None,
         case_metadata: crate::network::CaseMetadata::default(),
+        ac_dc_equivalent: None,
         detailed_connectivity: None,
         generated_uids: std::sync::Arc::default(),
         buses: buses.into(),

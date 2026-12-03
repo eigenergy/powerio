@@ -109,6 +109,12 @@ also preserves nondefault flags while the whole transformer is off, so a later
 status change cannot lose the individual winding state. A bare legacy body with
 nondefault winding flags is rejected with a diagnostic requiring the new type.
 
+IR 0.12.6 adds the nested `powerio.BalancedAcDcNetwork` record for a network
+that declares a DC equivalent. Raw networks, operating points and collection
+elements use the same record. Its tagged body contains both the original AC
+network layout and the typed DC equipment. A historical reader refuses the
+record, including when the equipment is disabled.
+
 ## Checks
 
 - `powerio/tests/frozen_schemas.rs` compares the current schema with every
@@ -147,7 +153,7 @@ cargo run -p powerio --example generate_schemas --features schema -- docs/schema
 ```
 
 The generator writes the path named by `powerio::IR_SCHEMA_ID`,
-`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.0/schema.json`. It
+`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.6/schema.json`. It
 leaves every other file untouched.
 
 `IR_VERSION` runs ahead of the workspace version between releases, and a
