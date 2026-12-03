@@ -15,6 +15,10 @@ pub mod codes {
         BUILD_OPERATING_POINT_IDENTITY_UNKNOWN = "BUILD.OPERATING_POINT.IDENTITY_UNKNOWN", Error,
             "an operating point names an element identity the network does not declare",
             category = Data;
+        BUILD_OPERATING_POINT_BRANCH_CONVERSION_AMBIGUOUS =
+            "BUILD.OPERATING_POINT.BRANCH_CONVERSION_AMBIGUOUS", Error,
+            "conductor-addressed operating-point load powers cannot be mapped unambiguously to electrical load branches",
+            category = Data;
         VALIDATE_UPDATE_COMPONENT_TYPE = "VALIDATE.UPDATE.COMPONENT_TYPE", Error,
             "an update names the wrong component type for its field", category = Data;
         VALIDATE_UPDATE_COMPONENT_UNKNOWN = "VALIDATE.UPDATE.COMPONENT_UNKNOWN", Error,
@@ -43,6 +47,9 @@ pub mod codes {
             category = Data;
         BUILD_INSTANCE_SHAPE_MISMATCH = "BUILD.INSTANCE.SHAPE_MISMATCH", Error,
             "a calculation input disagrees with the network's element tables",
+            category = Data;
+        BUILD_INSTANCE_SIMULATION_INVALID = "BUILD.INSTANCE.SIMULATION_INVALID", Error,
+            "a sequential simulation specification has invalid time, profile, binding, or control settings",
             category = Data;
         BUILD_INSTANCE_NOMINAL_VOLTAGE_UNRESOLVED =
             "BUILD.INSTANCE.NOMINAL_VOLTAGE_UNRESOLVED", Error,
