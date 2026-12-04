@@ -750,7 +750,6 @@ fn ravens_emits_zero_sequence_zero_for_a_balanced_delta_shunt() {
     }
 }
 
-
 #[test]
 fn ravens_keeps_equal_sequence_shunts_bit_stable() {
     let mut net = MulticonductorNetwork::new();
@@ -771,8 +770,8 @@ fn ravens_keeps_equal_sequence_shunts_bit_stable() {
 
     let first = emit_value(&net, DistTargetFormat::RavensJson);
     let document: Value = serde_json::from_str(&first.text).unwrap();
-    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]
-        ["EnergyConnection"]["RegulatingCondEq"]["ShuntCompensator"]["balanced_wye"];
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["balanced_wye"];
     assert_eq!(
         object["LinearShuntCompensator.bPerSection"].as_f64(),
         Some(admittance)
