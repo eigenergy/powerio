@@ -749,3 +749,45 @@ fn ravens_emits_zero_sequence_zero_for_a_balanced_delta_shunt() {
         }
     }
 }
+
+
+#[test]
+fn ravens_keeps_equal_sequence_shunts_bit_stable() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    let admittance = 0.000_483_863_163_497_362_85;
+    net.shunts_mut().push(DistShunt::new(
+        "balanced_wye",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![
+            vec![admittance, 0.0, 0.0],
+            vec![0.0, admittance, 0.0],
+            vec![0.0, 0.0, admittance],
+        ],
+    ));
+
+    let first = emit_value(&net, DistTargetFormat::RavensJson);
+    let document: Value = serde_json::from_str(&first.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]
+        ["EnergyConnection"]["RegulatingCondEq"]["ShuntCompensator"]["balanced_wye"];
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(admittance)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(admittance)
+    );
+
+    let back = parse_str(&first.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    assert_eq!(back.shunts()[0].b[0][0].to_bits(), admittance.to_bits());
+    assert_eq!(back.shunts()[0].b[1][1].to_bits(), admittance.to_bits());
+    assert_eq!(back.shunts()[0].b[2][2].to_bits(), admittance.to_bits());
+
+    let second = emit_value(&back, DistTargetFormat::RavensJson);
+    assert_eq!(first.text, second.text);
+}
