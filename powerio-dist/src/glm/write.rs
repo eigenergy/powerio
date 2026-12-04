@@ -187,11 +187,7 @@ fn dss_same_frequency(value: &str, frequency: f64) -> bool {
         .is_some_and(|number| (number - frequency).abs() <= 1e-9 * frequency.abs().max(1.0))
 }
 
-fn dss_static_profile_option_is_droppable(
-    name: &str,
-    value: &str,
-    base_frequency: f64,
-) -> bool {
+fn dss_static_profile_option_is_droppable(name: &str, value: &str, base_frequency: f64) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "voltagebases" => dss_positive_number_list(value),
         "mode" => dss_option_value(value).eq_ignore_ascii_case("snapshot"),
@@ -419,11 +415,8 @@ impl Writer<'_> {
             // Retained frequency options are safe only when aligned with
             // the final frequency already materialized in the typed network.
             for (name, value) in options {
-                if !dss_static_profile_option_is_droppable(
-                    &name,
-                    &value,
-                    self.net.base_frequency(),
-                ) {
+                if !dss_static_profile_option_is_droppable(&name, &value, self.net.base_frequency())
+                {
                     return Err(unsupported(format!(
                         "OpenDSS Set {name}={value} may change the solved electrical circuit and is not materialized in the typed network"
                     )));
