@@ -170,8 +170,8 @@ fn dss_positive_number(value: &str) -> Option<f64> {
 
 fn dss_positive_number_list(value: &str) -> bool {
     let value = dss_option_value(value)
-        .trim_start_matches(|character| matches!(character, '[' | '('))
-        .trim_end_matches(|character| matches!(character, ']' | ')'));
+        .trim_start_matches(['[', '('])
+        .trim_end_matches([']', ')']);
     let values = value
         .split(|character: char| character == ',' || character.is_ascii_whitespace())
         .filter(|part| !part.is_empty())
@@ -418,10 +418,10 @@ impl Writer<'_> {
             // value; never discard a circuit-changing option.
             let mut configured_base_frequency = 60.0;
             for (name, value) in &options {
-                if matches!(name.as_str(), "basefrequency" | "defaultbasefrequency") {
-                    if let Some(frequency) = dss_positive_number(value) {
-                        configured_base_frequency = frequency;
-                    }
+                if matches!(name.as_str(), "basefrequency" | "defaultbasefrequency")
+                    && let Some(frequency) = dss_positive_number(value)
+                {
+                    configured_base_frequency = frequency;
                 }
             }
             for (name, value) in options {
