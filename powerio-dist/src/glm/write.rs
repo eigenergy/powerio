@@ -187,7 +187,12 @@ fn dss_same_frequency(value: &str, frequency: f64) -> bool {
         .is_some_and(|number| (number - frequency).abs() <= 1e-9 * frequency.abs().max(1.0))
 }
 
-fn dss_static_profile_option_is_droppable(name: &str, value: &str, base_frequency: f64) -> bool {
+fn dss_static_profile_option_is_droppable(
+    name: &str,
+    value: &str,
+    base_frequency: f64,
+    configured_base_frequency: f64,
+) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "voltagebases" => dss_positive_number_list(value),
         "mode" => dss_option_value(value).eq_ignore_ascii_case("snapshot"),
@@ -197,8 +202,12 @@ fn dss_static_profile_option_is_droppable(name: &str, value: &str, base_frequenc
         "maxiterations" => dss_option_value(value)
             .parse::<u64>()
             .is_ok_and(|iterations| iterations > 0),
-        "basefrequency" | "defaultbasefrequency" | "frequency" => {
+        "basefrequency" | "defaultbasefrequency" => {
             dss_same_frequency(value, base_frequency)
+        }
+        "frequency" => {
+            dss_same_frequency(value, configured_base_frequency)
+                && dss_same_frequency(value, base_frequency)
         }
         _ => false,
     }
@@ -412,11 +421,25 @@ impl Writer<'_> {
     fn inventory_source_settings(&mut self, dss_source: bool) -> Result<(), Error> {
         if dss_source {
             let options = self.net.options().clone();
-            // Retained frequency options are safe only when aligned with
-            // the final frequency already materialized in the typed network.
-            for (name, value) in options {
-                if !dss_static_profile_option_is_droppable(&name, &value, self.net.base_frequency())
+            // The reader's typed base frequency records the final solution
+            // frequency. Retained BaseFrequency/DefaultBaseFrequency options
+            // preserve the circuit fundamental; use their final value (or
+            // OpenDSS's 60 Hz default) to reject a differing solution Set.
+            let mut configured_base_frequency = 60.0;
+            for (name, value) in &options {
+                if matches!(name.as_str(), "basefrequency" | "defaultbasefrequency")
+                    && let Some(frequency) = dss_positive_number(value)
                 {
+                    configured_base_frequency = frequency;
+                }
+            }
+            for (name, value) in options {
+                if !dss_static_profile_option_is_droppable(
+                    &name,
+                    &value,
+                    self.net.base_frequency(),
+                    configured_base_frequency,
+                ) {
                     return Err(unsupported(format!(
                         "OpenDSS Set {name}={value} may change the solved electrical circuit and is not materialized in the typed network"
                     )));
