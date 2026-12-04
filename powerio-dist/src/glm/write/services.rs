@@ -1,6 +1,7 @@
 //! Canonical grounded service circuits derived from current typed coefficients.
 use super::{
-    METERS_PER_MILE, Writer, complex_literal, phase_name, unsupported, validate_line_matrices,
+    METERS_PER_MILE, Writer, complex_literal, phase_name, unsupported,
+    validate_line_matrices, validate_load_source_metadata,
 };
 use crate::{
     Configuration, DistLine, DistLineCode, DistLoad, DistLoadVoltageModel, DistLocationTarget,
@@ -212,7 +213,11 @@ fn center<'a>(
         || load.p_nom.len() != 1
         || load.q_nom.len() != 1
         || v_nom.len() != 1
-        || !load.extras.is_empty()
+        || validate_load_source_metadata(
+            *net.source_format() == Some(crate::DistSourceFormat::Dss),
+            load,
+        )
+        .is_err()
         || [load.p_nom[0], load.q_nom[0], v_nom[0]]
             .iter()
             .any(|v| !v.is_finite() || *v <= 0.0)
@@ -291,7 +296,6 @@ impl Writer<'_> {
                 || load.q_nom.len() != channels.len()
                 || v_nom.len() != channels.len()
                 || v_nom.iter().any(|v| !v.is_finite() || *v <= 0.0)
-                || !load.extras.is_empty()
             {
                 return Err(unsupported(
                     "triplex current loads require complete finite coefficients",
@@ -418,9 +422,6 @@ impl Writer<'_> {
                 load.name
             ))
         };
-        if !load.extras.is_empty() {
-            return Err(fail());
-        }
         if matches!(
             load.voltage_model,
             DistLoadVoltageModel::ConstantCurrent { .. }
