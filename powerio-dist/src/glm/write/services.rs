@@ -1,7 +1,7 @@
 //! Canonical grounded service circuits derived from current typed coefficients.
 use super::{
-    METERS_PER_MILE, Writer, complex_literal, phase_name, unsupported,
-    validate_line_matrices, validate_load_source_metadata,
+    METERS_PER_MILE, Writer, complex_literal, phase_name, unsupported, validate_line_matrices,
+    validate_load_source_metadata,
 };
 use crate::{
     Configuration, DistLine, DistLineCode, DistLoad, DistLoadVoltageModel, DistLocationTarget,
