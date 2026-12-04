@@ -202,9 +202,7 @@ fn dss_static_profile_option_is_droppable(
         "maxiterations" => dss_option_value(value)
             .parse::<u64>()
             .is_ok_and(|iterations| iterations > 0),
-        "basefrequency" | "defaultbasefrequency" => {
-            dss_same_frequency(value, base_frequency)
-        }
+        "basefrequency" | "defaultbasefrequency" => dss_same_frequency(value, base_frequency),
         "frequency" => {
             dss_same_frequency(value, configured_base_frequency)
                 && dss_same_frequency(value, base_frequency)
