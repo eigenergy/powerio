@@ -1628,7 +1628,7 @@ impl Mapper<'_> {
             // Avoid expanding and dividing by three: the resulting rounding
             // noise makes a read→write cycle change otherwise unchanged values.
             let reconstruct = |positive: f64, zero: f64| {
-                if positive == zero {
+                if positive.to_bits() == zero.to_bits() {
                     diag(positive)
                 } else {
                     crate::sequence::calc_phase_from_sequence(
