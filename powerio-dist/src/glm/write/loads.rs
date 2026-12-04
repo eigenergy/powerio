@@ -1,4 +1,6 @@
-use super::{Writer, complex_literal, flags, phases, unsupported};
+use super::{
+    Writer, complex_literal, flags, phases, unsupported, validate_load_source_metadata,
+};
 use crate::glm::connections::{EXPLICIT, reference};
 use crate::{Configuration, DistLoad, DistLoadVoltageModel, DistLocationTarget};
 use num_complex::Complex64;
@@ -15,6 +17,10 @@ impl Writer<'_> {
         load: &DistLoad,
         target: DistLocationTarget,
     ) -> Result<(), Error> {
+        validate_load_source_metadata(
+            *self.net.source_format() == Some(crate::DistSourceFormat::Dss),
+            load,
+        )?;
         let connections = connections(load, self.neutral_last(&load.bus, &load.terminal_map))?;
         let active = phases(&self.phase_terminals(&load.bus, &load.terminal_map))?;
         let available = self
