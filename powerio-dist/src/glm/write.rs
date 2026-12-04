@@ -159,6 +159,106 @@ fn unsupported(message: impl Into<String>) -> Error {
     Error::new(&codes::EMIT_GLM_UNSUPPORTED, message)
 }
 
+fn dss_option_value(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
+}
+
+fn dss_positive_number(value: &str) -> Option<f64> {
+    let number = dss_option_value(value).parse::<f64>().ok()?;
+    (number.is_finite() && number > 0.0).then_some(number)
+}
+
+fn dss_positive_number_list(value: &str) -> bool {
+    let value = dss_option_value(value)
+        .trim_start_matches(|character| matches!(character, '[' | '('))
+        .trim_end_matches(|character| matches!(character, ']' | ')'));
+    let values = value
+        .split(|character: char| character == ',' || character.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    !values.is_empty() && values.iter().all(|part| dss_positive_number(part).is_some())
+}
+
+fn dss_same_frequency(value: &str, frequency: f64) -> bool {
+    dss_positive_number(value).is_some_and(|number| {
+        (number - frequency).abs() <= 1e-9 * frequency.abs().max(1.0)
+    })
+}
+
+fn dss_static_profile_option_is_droppable(
+    name: &str,
+    value: &str,
+    base_frequency: f64,
+    configured_base_frequency: f64,
+) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "voltagebases" => dss_positive_number_list(value),
+        "mode" => dss_option_value(value).eq_ignore_ascii_case("snapshot"),
+        // The static writer does not reproduce a control queue; only OFF is inert.
+        "controlmode" => dss_option_value(value).eq_ignore_ascii_case("off"),
+        "tolerance" => dss_positive_number(value).is_some(),
+        "maxiterations" => dss_option_value(value)
+            .parse::<u64>()
+            .is_ok_and(|iterations| iterations > 0),
+        "basefrequency" | "defaultbasefrequency" => {
+            dss_same_frequency(value, base_frequency)
+        }
+        "frequency" => {
+            dss_same_frequency(value, configured_base_frequency)
+                && dss_same_frequency(value, base_frequency)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn validate_load_source_metadata(
+    dss_source: bool,
+    load: &crate::DistLoad,
+) -> Result<(), Error> {
+    for (key, value) in &load.extras {
+        let droppable = dss_source
+            && match key.as_str() {
+                // These OpenDSS properties are retained verbatim by the reader;
+                // their qualified values must agree with the typed load.
+                "kv" => value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    .is_some_and(|number: f64| number.is_finite() && number > 0.0),
+                "phases" => value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    .and_then(|phases: u64| usize::try_from(phases).ok())
+                    .is_some_and(|phases| {
+                        phases == load.p_nom.len() && load.q_nom.len() == load.p_nom.len()
+                    }),
+                "pf" => value
+                    .as_f64()
+                    .is_some_and(|pf| pf.is_finite() && pf != 0.0 && pf.abs() <= 1.0),
+                // The reader does not retain the default model=1. Only accept
+                // retained model codes when their voltage law is represented.
+                "model" => value.as_u64().is_some_and(|model| match model {
+                    2 => matches!(
+                        &load.voltage_model,
+                        DistLoadVoltageModel::ConstantImpedance { .. }
+                    ),
+                    5 => matches!(
+                        &load.voltage_model,
+                        DistLoadVoltageModel::ConstantCurrent { .. }
+                    ),
+                    _ => false,
+                }),
+                _ => false,
+            };
+        if !droppable {
+            return Err(unsupported(format!(
+                "load {} has uninterpreted electrical extra {key}",
+                load.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn dss_static_profile_command_is_droppable(verb: &str) -> bool {
     matches!(
         verb.to_ascii_lowercase().as_str(),
@@ -312,9 +412,31 @@ impl Writer<'_> {
     fn inventory_source_settings(&mut self, dss_source: bool) -> Result<(), Error> {
         if dss_source {
             let options = self.net.options().clone();
+            // OpenDSS defaults its circuit fundamental to 60 Hz. The reader
+            // retains options, but only materializes frequency in the typed
+            // network. Require retained frequency options to agree with that
+            // value; never discard a circuit-changing option.
+            let mut configured_base_frequency = 60.0;
+            for (name, value) in &options {
+                if matches!(name.as_str(), "basefrequency" | "defaultbasefrequency") {
+                    if let Some(frequency) = dss_positive_number(value) {
+                        configured_base_frequency = frequency;
+                    }
+                }
+            }
             for (name, value) in options {
+                if !dss_static_profile_option_is_droppable(
+                    &name,
+                    &value,
+                    self.net.base_frequency(),
+                    configured_base_frequency,
+                ) {
+                    return Err(unsupported(format!(
+                        "OpenDSS Set {name}={value} may change the solved electrical circuit and is not materialized in the typed network"
+                    )));
+                }
                 self.dropped(format!(
-                    "OpenDSS Set {name}={value} is a solution option outside the static GLM circuit profile"
+                    "OpenDSS Set {name}={value} is a validated non-circuit option outside the static GLM profile"
                 ));
             }
             let commands = self.net.commands().clone();
@@ -379,9 +501,17 @@ impl Writer<'_> {
                         && bus.terminal_role(grounded, self.net.terminal_conventions())
                             == crate::TerminalRole::Neutral
                 });
-            if !grounded_neutral {
+            let non_phase_terminals = bus
+                .terminals
+                .iter()
+                .filter(|terminal| {
+                    bus.terminal_role(terminal, self.net.terminal_conventions())
+                        != crate::TerminalRole::Phase
+                })
+                .count();
+            if !grounded_neutral || non_phase_terminals != 1 {
                 return Err(unsupported(format!(
-                    "bus {} requires exactly one grounded neutral as its final terminal",
+                    "bus {} requires one grounded neutral as its final terminal and rejects additional neutral/earth terminals",
                     bus.id
                 )));
             }
@@ -845,6 +975,7 @@ impl Writer<'_> {
 
     fn loads(&mut self) -> Result<(), Error> {
         for load in self.net.loads() {
+            self.load_source_metadata(load)?;
             if self.services.core_loads.contains(load.name.as_str()) {
                 continue;
             }
@@ -864,7 +995,6 @@ impl Writer<'_> {
                     load.name
                 )));
             }
-            self.load_source_metadata(load)?;
             let phase_order = phases(&load.terminal_map[..load.terminal_map.len() - 1])?;
             let available = self.phases.get(load.bus.as_str()).ok_or_else(|| {
                 unsupported(format!("load {} has no exact bus identity", load.name))
@@ -934,33 +1064,13 @@ impl Writer<'_> {
     }
 
     fn load_source_metadata(&mut self, load: &crate::DistLoad) -> Result<(), Error> {
-        for (key, value) in &load.extras {
-            let droppable = *self.net.source_format() == Some(crate::DistSourceFormat::Dss)
-                && match key.as_str() {
-                    // These source properties are materialized in the typed load.
-                    "kv" => value
-                        .as_f64()
-                        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-                        .is_some_and(|number: f64| number.is_finite() && number > 0.0),
-                    "phases" => value
-                        .as_u64()
-                        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-                        .and_then(|phases: u64| usize::try_from(phases).ok())
-                        .is_some_and(|phases| phases == load.p_nom.len()),
-                    "pf" => value
-                        .as_f64()
-                        .is_some_and(|pf| pf.is_finite() && pf != 0.0 && pf.abs() <= 1.0),
-                    "model" => value.as_u64().is_some_and(|model| matches!(model, 1 | 2)),
-                    _ => false,
-                };
-            if !droppable {
-                return Err(unsupported(format!(
-                    "load {} has uninterpreted electrical extra {key}",
-                    load.name
-                )));
-            }
+        validate_load_source_metadata(
+            *self.net.source_format() == Some(crate::DistSourceFormat::Dss),
+            load,
+        )?;
+        for key in load.extras.keys() {
             self.dropped(format!(
-                "load {}: retained OpenDSS {key} metadata is not emitted; its qualified electrical effect is materialized in the typed load",
+                "load {}: retained OpenDSS {key} metadata is not emitted; its validated electrical effect is materialized in the typed load",
                 load.name
             ));
         }
