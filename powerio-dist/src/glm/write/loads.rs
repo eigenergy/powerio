@@ -22,12 +22,11 @@ impl Writer<'_> {
             .get(load.bus.as_str())
             .ok_or_else(|| unsupported(format!("load {} has no exact bus identity", load.name)))?;
         if active.iter().any(|p| !available.contains(p))
-            || !load.extras.is_empty()
             || load.p_nom.len() != connections.len()
             || load.q_nom.len() != connections.len()
         {
             return Err(unsupported(format!(
-                "load {} has incomplete terminal/power vectors or uninterpreted extras",
+                "load {} has incomplete terminal/power vectors",
                 load.name
             )));
         }
