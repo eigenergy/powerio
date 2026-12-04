@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- GridLAB-D static emission validates retained OpenDSS line-unit codes (0 through 8) before omitting them; malformed or unknown codes remain blocking rather than being silently discarded.
+- GridLAB-D canonical emission from an OpenDSS static snapshot treats retained LineCode declarations and validated `nominal_phase_kv`/`basemva` source metadata as source-only only after their electrical values have been materialized in the typed network. Only validated, electrically inert or frequency-aligned `Set` options are diagnosed and omitted; circuit-changing options remain blocking. Retained `kv`/`phases`/`pf`/`model` load metadata is accepted across qualified load configurations only when it agrees with the typed values and voltage law. Retained Open/Close/Enable/Disable commands, unrecognized commands, extra neutral/earth conductors and untyped electrical equipment remain blocking (#836).
+
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
 
