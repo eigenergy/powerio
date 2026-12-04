@@ -250,6 +250,8 @@ New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.
 New Load.ld bus1=p1.1.2.3.0 phases=3 kv=7.62 kw=50 kvar=10 model=2
 Set VoltageBases=[13.2]
 Set Mode=snapshot
+Set ControlMode=OFF
+Set tolerance=0.0001 maxiterations=15
 Set Frequency=50
 Solve
 CalcVoltageBases
@@ -268,6 +270,9 @@ Show Voltages LN
         "voltagebases",
         "mode",
         "frequency",
+        "controlmode",
+        "tolerance",
+        "maxiterations",
         "solve",
         "calcvoltagebases",
         "show",
@@ -278,6 +283,127 @@ Show Voltages LN
         );
     }
     assert!(findings.contains("EMIT.GLM.FIELD_DROPPED"));
+}
+
+#[test]
+fn opendss_circuit_changing_set_options_remain_blocking() {
+    let base = r"New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
+New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
+New Load.ld bus1=p1.1.2.3.0 phases=3 kv=7.62 kw=50 kvar=10 model=1
+";
+    for option in [
+        "loadmult=0.5",
+        "genmult=0.5",
+        "loadmodel=admittance",
+        "allocationfactors=yes",
+        "frequency=50",
+        "mode=daily",
+        "controlmode=static",
+    ] {
+        let source = format!("{base}Set {option}\n");
+        let net = dss_network(&source);
+        let error = emit_canonical(&net, Destination::memory("case.glm").unwrap())
+            .unwrap_err();
+        let name = option.split('=').next().unwrap();
+        assert!(
+            error.to_string().contains(name),
+            "Set {option} must block static emission, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn opendss_single_phase_and_delta_loads_accept_materialized_source_metadata() {
+    let net = dss_network(
+        r"New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
+New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
+New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10
+New Load.delta bus1=p1.1.2.3 phases=3 conn=delta kv=12.47 kw=50 kvar=10
+",
+    );
+    assert!(
+        net.loads().iter().any(|load| load.configuration == Configuration::SinglePhase),
+        "the fixture must include a single-phase load"
+    );
+    assert!(
+        net.loads().iter().any(|load| load.configuration == Configuration::Delta),
+        "the fixture must include a delta load"
+    );
+
+    let output = emit_canonical(&net, Destination::memory("case.glm").unwrap()).unwrap();
+    let findings = format!("{:?}", output.diagnostics());
+    for name in ["single", "delta"] {
+        assert!(
+            findings.contains(&format!("load {name}: retained OpenDSS kv metadata")),
+            "missing kv diagnostic for {name}: {findings}"
+        );
+        assert!(
+            findings.contains(&format!("load {name}: retained OpenDSS phases metadata")),
+            "missing phases diagnostic for {name}: {findings}"
+        );
+    }
+}
+
+#[test]
+fn opendss_load_model_metadata_must_match_the_typed_voltage_law() {
+    let source = r"New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
+New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
+New Load.ld bus1=p1.1.2.3.0 phases=3 kv=7.62 kw=50 kvar=10 model=2
+";
+    let mut mismatched = dss_network(source);
+    mismatched.loads_mut()[0]
+        .extras
+        .insert("model".into(), serde_json::json!(5));
+    let error = emit_canonical(&mismatched, Destination::memory("case.glm").unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("model"), "{error}");
+
+    let mut matching = dss_network(&source.replace("model=2", "model=1"));
+    matching.loads_mut()[0].voltage_model = DistLoadVoltageModel::ConstantCurrent {
+        v_nom: vec![7_620.0 / 3.0_f64.sqrt(); 3],
+    };
+    matching.loads_mut()[0]
+        .extras
+        .insert("model".into(), serde_json::json!(5));
+    let output = emit_canonical(&matching, Destination::memory("case.glm").unwrap()).unwrap();
+    let findings = format!("{:?}", output.diagnostics());
+    assert!(
+        findings.contains("load ld: retained OpenDSS model metadata"),
+        "missing model diagnostic: {findings}"
+    );
+}
+
+#[test]
+fn opendss_bus_with_an_additional_neutral_or_earth_is_rejected() {
+    let source = r"New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
+New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
+New Load.ld bus1=p1.1.2.3.0 phases=3 kv=7.62 kw=50 kvar=10 model=1
+";
+    for additional_terminal in ["N", "0"] {
+        let mut net = dss_network(source);
+        let bus = net
+            .buses_mut()
+            .iter_mut()
+            .find(|bus| bus.id == "p1")
+            .expect("fixture bus p1");
+        let neutral = bus.grounded.first().cloned().expect("one grounded neutral");
+        let neutral_position = bus
+            .terminals
+            .iter()
+            .position(|terminal| terminal == &neutral)
+            .expect("grounded neutral is in the terminal list");
+        assert_eq!(neutral_position, bus.terminals.len() - 1);
+        bus.terminals[neutral_position] = "n".into();
+        bus.grounded[0] = "n".into();
+        bus.terminals.insert(neutral_position, additional_terminal.into());
+
+        let error = emit_canonical(&net, Destination::memory("case.glm").unwrap())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("additional neutral/earth terminals"),
+            "bus with extra {additional_terminal:?} conductor must block emission: {error}"
+        );
+    }
 }
 
 #[test]
