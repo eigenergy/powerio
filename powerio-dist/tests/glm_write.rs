@@ -317,8 +317,8 @@ fn opendss_single_phase_and_delta_loads_accept_materialized_source_metadata() {
     let net = dss_network(
         r"New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
 New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
-New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10
-New Load.delta bus1=p1.1.2.3 phases=3 conn=delta kv=12.47 kw=50 kvar=10
+New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10 model=2
+New Load.delta bus1=p1.1.2.3 phases=3 conn=delta kv=12.47 kw=50 kvar=10 model=2
 ",
     );
     assert!(
@@ -328,6 +328,13 @@ New Load.delta bus1=p1.1.2.3 phases=3 conn=delta kv=12.47 kw=50 kvar=10
     assert!(
         net.loads().iter().any(|load| load.configuration == Configuration::Delta),
         "the fixture must include a delta load"
+    );
+    assert!(
+        net.loads().iter().all(|load| matches!(
+            load.voltage_model,
+            DistLoadVoltageModel::ConstantImpedance { .. }
+        )),
+        "the fixtures must use the writer-supported constant-impedance law"
     );
 
     let output = emit_canonical(&net, Destination::memory("case.glm").unwrap()).unwrap();
