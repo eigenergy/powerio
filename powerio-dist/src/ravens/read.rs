@@ -1546,26 +1546,11 @@ impl Mapper<'_> {
             let delta = kind == Some("D");
             // `Yn`: the bank's neutral is grounded at its node.
             let grounded = kind == Some("Yn");
-            if delta {
-                self.warn(
-                    &C::READ_RAVENS_DIST_VALUE_COLLAPSED,
-                    format!(
-                        "shunt {name}: delta connection kept as per-phase diagonal susceptance; \
-                     the off-diagonal geometry is not reconstructed"
-                    ),
-                );
-            }
             let sections = fnum(obj, "ShuntCompensator.sections")
                 .or_else(|| fnum(obj, "ShuntCompensator.normalSections"))
                 .unwrap_or(1.0);
-            let b_phase = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0) * sections;
-            let g_phase = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0) * sections;
-            let diag = |v: f64| -> ConductorMatrix {
-                (0..n)
-                    .map(|i| (0..n).map(|j| if i == j { v } else { 0.0 }).collect())
-                    .collect()
-            };
-
+            let (g_matrix, b_matrix, b_phase) =
+                self.shunt_admittance_matrices(obj, &name, &map, delta, sections);
             let mut extras = extras_with_mrid(obj);
             let nom_u = fnum(obj, "ShuntCompensator.nomU");
             if let Some(nom_u) = nom_u {
@@ -1591,11 +1576,102 @@ impl Mapper<'_> {
             }
 
             self.use_terminals(&at.node, &map);
-            let mut shunt =
-                DistShunt::new(name, at.node.clone(), map, diag(g_phase), diag(b_phase));
+            let mut shunt = DistShunt::new(name, at.node.clone(), map, g_matrix, b_matrix);
             shunt.extras = extras;
             self.net.shunts_mut().push(shunt);
         }
+    }
+
+    /// Reconstruct the conductor matrix from MG-RAVENS positive/zero sequence
+    /// shunt fields. Old documents without b0/g0 retain the former diagonal
+    /// interpretation; distinct sequence values require an ABC terminal map.
+    fn shunt_admittance_matrices(
+        &mut self,
+        obj: &Obj,
+        name: &str,
+        map: &[String],
+        delta: bool,
+        sections: f64,
+    ) -> (ConductorMatrix, ConductorMatrix, f64) {
+        let n = map.len();
+        let b_per_section = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0);
+        let g_per_section = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0);
+        let b0_per_section = f_or(obj, "LinearShuntCompensator.b0PerSection", b_per_section);
+        let g0_per_section = f_or(obj, "LinearShuntCompensator.g0PerSection", g_per_section);
+        let b_phase = b_per_section * sections;
+        let g_phase = g_per_section * sections;
+        let b0_phase = b0_per_section * sections;
+        let g0_phase = g0_per_section * sections;
+        let has_sequence_fields = obj
+            .props
+            .contains_key("LinearShuntCompensator.b0PerSection")
+            || obj
+                .props
+                .contains_key("LinearShuntCompensator.g0PerSection");
+        let sequence_map_supported = n == 3 && crate::sequence::is_abc_terminal_map(map);
+        let diag = |v: f64| -> ConductorMatrix {
+            (0..n)
+                .map(|i| (0..n).map(|j| if i == j { v } else { 0.0 }).collect())
+                .collect()
+        };
+        let (g_matrix, b_matrix) = if sequence_map_supported {
+            if delta && !has_sequence_fields {
+                self.warn(
+                    &C::READ_RAVENS_DIST_VALUE_COLLAPSED,
+                    format!(
+                        "shunt {name}: legacy delta record has no zero-sequence fields; \
+                         retained as per-phase diagonal susceptance"
+                    ),
+                );
+            }
+            // Equal sequence values produce an exact diagonal phase matrix.
+            // Avoid expanding and dividing by three: the resulting rounding
+            // noise makes a read→write cycle change otherwise unchanged values.
+            let reconstruct = |positive: f64, zero: f64| {
+                if positive.to_bits() == zero.to_bits() {
+                    diag(positive)
+                } else {
+                    crate::sequence::calc_phase_from_sequence(
+                        3,
+                        positive,
+                        zero,
+                        crate::sequence::SequenceThird::Divide,
+                    )
+                }
+            };
+            (
+                reconstruct(g_phase, g0_phase),
+                reconstruct(b_phase, b0_phase),
+            )
+        } else {
+            let sequence_values_differ = |a: f64, b: f64| {
+                let scale = a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
+                ((a / scale) - (b / scale)).abs() > 64.0 * f64::EPSILON
+            };
+            if has_sequence_fields
+                && (sequence_values_differ(b0_phase, b_phase)
+                    || sequence_values_differ(g0_phase, g_phase))
+            {
+                self.warn(
+                    &C::READ_RAVENS_DIST_VALUE_COLLAPSED,
+                    format!(
+                        "shunt {name}: distinct positive- and zero-sequence values require \
+                         exactly one A, B, and C terminal; zero-sequence values are not reconstructed"
+                    ),
+                );
+            }
+            if delta {
+                self.warn(
+                    &C::READ_RAVENS_DIST_VALUE_COLLAPSED,
+                    format!(
+                        "shunt {name}: delta connection kept as per-phase diagonal susceptance; \
+                         the off-diagonal geometry is not reconstructed"
+                    ),
+                );
+            }
+            (diag(g_phase), diag(b_phase))
+        };
+        (g_matrix, b_matrix, b_phase)
     }
 
     // ----- rotating machines ---------------------------------------------

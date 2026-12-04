@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records rather than inventing a positive-sequence injection. MG-RAVENS preserves both positive- and zero-sequence diagonals in `bPerSection`/`b0PerSection` and `gPerSection`/`g0PerSection`, including zero-sequence-only shunts; unsupported inter-sequence coupling is diagnosed (#865).
+- The locked Arrow/Parquet dependency set is updated to 60.2.0 to resolve RUSTSEC-2026-0595 affecting encrypted Parquet Bloom-filter metadata.
+
 
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.

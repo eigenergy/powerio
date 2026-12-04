@@ -2247,29 +2247,25 @@ fn distribution_target_projection(
                 .map(|problem| format!("{label}: {problem}")),
         );
         if label == "pandapower three-phase" {
-            // A measured, documented loss of this fixture: the zero-sequence
-            // correction is a full (Y/3) * ones(3, 3) matrix.
+            // MG-RAVENS has explicit positive- and zero-sequence shunt fields.
+            // The transformer correction is a pure zero-sequence matrix and
+            // must survive as bPerSection=0 / b0PerSection!=0.
             let name = "trafo_0_zero_sequence_lv";
-            if let Some(shunt) = held.shunts_mut().iter_mut().find(|s| s.name == name) {
-                let prefix = format!("shunt {name}: off-diagonal susceptance");
-                if !emission.diagnostics.iter().any(|d| {
-                    d.code() == "EMIT.RAVENS_DIST.VALUE_COLLAPSED"
-                        && d.message().starts_with(&prefix)
+            if held.shunts().iter().any(|shunt| shunt.name == name) {
+                if emission.diagnostics.iter().any(|finding| {
+                    finding.code() == "EMIT.RAVENS_DIST.RECORD_DROPPED"
+                        && finding.message().contains(name)
                 }) {
                     cell.failures.push(format!(
-                        "{label}: missing named off-diagonal shunt loss finding for {name}"
+                        "{label}: zero-sequence-only shunt {name} must be represented by RAVENS b0/g0 fields"
                     ));
                 }
-                for matrix in [&mut shunt.g, &mut shunt.b] {
-                    for (i, row) in matrix.iter_mut().enumerate() {
-                        for (j, value) in row.iter_mut().enumerate() {
-                            if i != j {
-                                *value = 0.0;
-                            }
-                        }
-                    }
-                }
-                cell.verification_notes.push((label, format!("known RAVENS projection: shunt {name} off-diagonal G and B -> 0; the finding names the susceptance only; exact projected diagonal checked; electrical equivalence is not claimed")));
+                cell.verification_notes.push((
+                    label,
+                    format!(
+                        "MG-RAVENS positive/zero sequence projection: shunt {name} is preserved through bPerSection/b0PerSection and the corresponding readback matrix is compared against the source; inter-sequence coupling is not assumed"
+                    ),
+                ));
             }
             let name = "asymmetric_sgen_0";
             if let Some(generator) = held.generators_mut().iter_mut().find(|g| g.name == name) {
