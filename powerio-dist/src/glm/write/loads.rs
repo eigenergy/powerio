@@ -1,6 +1,4 @@
-use super::{
-    Writer, complex_literal, flags, phases, unsupported, validate_load_source_metadata,
-};
+use super::{Writer, complex_literal, flags, phases, unsupported, validate_load_source_metadata};
 use crate::glm::connections::{EXPLICIT, reference};
 use crate::{Configuration, DistLoad, DistLoadVoltageModel, DistLocationTarget};
 use num_complex::Complex64;
