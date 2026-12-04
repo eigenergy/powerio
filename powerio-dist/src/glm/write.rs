@@ -176,13 +176,15 @@ fn dss_positive_number_list(value: &str) -> bool {
         .split(|character: char| character == ',' || character.is_ascii_whitespace())
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
-    !values.is_empty() && values.iter().all(|part| dss_positive_number(part).is_some())
+    !values.is_empty()
+        && values
+            .iter()
+            .all(|part| dss_positive_number(part).is_some())
 }
 
 fn dss_same_frequency(value: &str, frequency: f64) -> bool {
-    dss_positive_number(value).is_some_and(|number| {
-        (number - frequency).abs() <= 1e-9 * frequency.abs().max(1.0)
-    })
+    dss_positive_number(value)
+        .is_some_and(|number| (number - frequency).abs() <= 1e-9 * frequency.abs().max(1.0))
 }
 
 fn dss_static_profile_option_is_droppable(
@@ -200,9 +202,7 @@ fn dss_static_profile_option_is_droppable(
         "maxiterations" => dss_option_value(value)
             .parse::<u64>()
             .is_ok_and(|iterations| iterations > 0),
-        "basefrequency" | "defaultbasefrequency" => {
-            dss_same_frequency(value, base_frequency)
-        }
+        "basefrequency" | "defaultbasefrequency" => dss_same_frequency(value, base_frequency),
         "frequency" => {
             dss_same_frequency(value, configured_base_frequency)
                 && dss_same_frequency(value, base_frequency)
