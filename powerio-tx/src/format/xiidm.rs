@@ -16733,7 +16733,7 @@ mod tests {
 
         let transformer = &network.transformers_3w()[0];
         assert!((transformer.z[0].r - 0.11).abs() < 1e-12);
-        assert!((transformer.windings[1].tap - 1.05).abs() < 1e-12);
+        assert!((transformer.windings[1].tap - 1.0 / 1.05).abs() < 1e-12);
         assert_f64_close(transformer.windings[0].rate_a, 90.0);
 
         let hvdc = &network.hvdc()[0];
