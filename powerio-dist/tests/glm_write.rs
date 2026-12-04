@@ -312,44 +312,59 @@ New Load.ld bus1=p1.1.2.3.0 phases=3 kv=7.62 kw=50 kvar=10 model=1
 }
 
 #[test]
-fn opendss_single_phase_and_delta_loads_accept_materialized_source_metadata() {
-    let net = dss_network(
-        r"New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
+fn opendss_single_phase_and_delta_loads_validate_source_metadata_before_connection_lowering() {
+    let single = dss_network(
+        r"Set DefaultBaseFrequency=50
+New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
 New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
 New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10 model=2
+",
+    );
+    let single_load = &single.loads()[0];
+    assert_eq!(single_load.configuration, Configuration::SinglePhase);
+    assert!(matches!(
+        single_load.voltage_model,
+        DistLoadVoltageModel::ConstantImpedance { .. }
+    ));
+    let single_error = emit_canonical(
+        &single,
+        Destination::memory("single.glm").unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        single_error
+            .to_string()
+            .contains("phase-pair load has no native explicit connection"),
+        "single-phase metadata must pass validation before the independent earth/neutral connection limitation: {single_error}"
+    );
+    assert!(
+        !single_error.to_string().contains("uninterpreted electrical extra"),
+        "single-phase source metadata must not be rejected as an uninterpreted extra: {single_error}"
+    );
+
+    let delta = dss_network(
+        r"Set DefaultBaseFrequency=50
+New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
+New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
 New Load.delta bus1=p1.1.2.3 phases=3 conn=delta kv=12.47 kw=50 kvar=10 model=2
 ",
     );
-    assert!(
-        net.loads()
-            .iter()
-            .any(|load| load.configuration == Configuration::SinglePhase),
-        "the fixture must include a single-phase load"
-    );
-    assert!(
-        net.loads()
-            .iter()
-            .any(|load| load.configuration == Configuration::Delta),
-        "the fixture must include a delta load"
-    );
-    assert!(
-        net.loads().iter().all(|load| matches!(
-            load.voltage_model,
-            DistLoadVoltageModel::ConstantImpedance { .. }
-        )),
-        "the fixtures must use the writer-supported constant-impedance law"
-    );
-
-    let output = emit_canonical(&net, Destination::memory("case.glm").unwrap()).unwrap();
+    let delta_load = &delta.loads()[0];
+    assert_eq!(delta_load.configuration, Configuration::Delta);
+    assert!(matches!(
+        delta_load.voltage_model,
+        DistLoadVoltageModel::ConstantImpedance { .. }
+    ));
+    let output = emit_canonical(&delta, Destination::memory("delta.glm").unwrap()).unwrap();
     let findings = format!("{:?}", output.diagnostics());
-    for name in ["single", "delta"] {
+    for expected in [
+        "load delta: retained OpenDSS kv metadata",
+        "load delta: retained OpenDSS phases metadata",
+        "load delta: retained OpenDSS conn metadata",
+    ] {
         assert!(
-            findings.contains(&format!("load {name}: retained OpenDSS kv metadata")),
-            "missing kv diagnostic for {name}: {findings}"
-        );
-        assert!(
-            findings.contains(&format!("load {name}: retained OpenDSS phases metadata")),
-            "missing phases diagnostic for {name}: {findings}"
+            findings.contains(expected),
+            "missing validated delta metadata diagnostic {expected}: {findings}"
         );
     }
 }
