@@ -231,6 +231,13 @@ pub(super) fn validate_load_source_metadata(
                     .is_some_and(|phases| {
                         phases == load.p_nom.len() && load.q_nom.len() == load.p_nom.len()
                     }),
+                "conn" => value.as_str().is_some_and(|connection| {
+                    match connection.trim().to_ascii_lowercase().as_str() {
+                        "delta" | "ll" => load.configuration == Configuration::Delta,
+                        "wye" | "star" => load.configuration == Configuration::Wye,
+                        _ => false,
+                    }
+                }),
                 "pf" => value
                     .as_f64()
                     .is_some_and(|pf| pf.is_finite() && pf != 0.0 && pf.abs() <= 1.0),
