@@ -1624,19 +1624,24 @@ impl Mapper<'_> {
                     ),
                 );
             }
+            // Equal sequence values produce an exact diagonal phase matrix.
+            // Avoid expanding and dividing by three: the resulting rounding
+            // noise makes a read→write cycle change otherwise unchanged values.
+            let reconstruct = |positive: f64, zero: f64| {
+                if positive == zero {
+                    diag(positive)
+                } else {
+                    crate::sequence::calc_phase_from_sequence(
+                        3,
+                        positive,
+                        zero,
+                        crate::sequence::SequenceThird::Divide,
+                    )
+                }
+            };
             (
-                crate::sequence::calc_phase_from_sequence(
-                    3,
-                    g_phase,
-                    g0_phase,
-                    crate::sequence::SequenceThird::Divide,
-                ),
-                crate::sequence::calc_phase_from_sequence(
-                    3,
-                    b_phase,
-                    b0_phase,
-                    crate::sequence::SequenceThird::Divide,
-                ),
+                reconstruct(g_phase, g0_phase),
+                reconstruct(b_phase, b0_phase),
             )
         } else {
             let sequence_values_differ = |a: f64, b: f64| {
