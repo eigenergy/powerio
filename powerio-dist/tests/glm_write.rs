@@ -326,11 +326,8 @@ New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10 model=2
         single_load.voltage_model,
         DistLoadVoltageModel::ConstantImpedance { .. }
     ));
-    let single_error = emit_canonical(
-        &single,
-        Destination::memory("single.glm").unwrap(),
-    )
-    .unwrap_err();
+    let single_error =
+        emit_canonical(&single, Destination::memory("single.glm").unwrap()).unwrap_err();
     assert!(
         single_error
             .to_string()
@@ -338,7 +335,9 @@ New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10 model=2
         "single-phase metadata must pass validation before the independent earth/neutral connection limitation: {single_error}"
     );
     assert!(
-        !single_error.to_string().contains("uninterpreted electrical extra"),
+        !single_error
+            .to_string()
+            .contains("uninterpreted electrical extra"),
         "single-phase source metadata must not be rejected as an uninterpreted extra: {single_error}"
     );
 
