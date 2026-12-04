@@ -288,6 +288,10 @@ impl Writer<'_> {
             .get(&(DistLocationTarget::Bus, bus.id.as_str()))
             .copied();
         for load in &currents {
+            validate_load_source_metadata(
+                *self.net.source_format() == Some(crate::DistSourceFormat::Dss),
+                load,
+            )?;
             let channels = service_channels(load)?;
             let DistLoadVoltageModel::ConstantCurrent { v_nom } = &load.voltage_model else {
                 unreachable!()
@@ -416,6 +420,10 @@ impl Writer<'_> {
         load: &DistLoad,
         target: DistLocationTarget,
     ) -> Result<(), Error> {
+        validate_load_source_metadata(
+            *self.net.source_format() == Some(crate::DistSourceFormat::Dss),
+            load,
+        )?;
         let fail = || {
             unsupported(format!(
                 "service load {} needs another voltage-law/connection mapping",
