@@ -341,37 +341,27 @@ New Load.single bus1=p1.1 phases=1 kv=7.2 kw=10 model=2
         "single-phase source metadata must not be rejected as an uninterpreted extra: {single_error}"
     );
 
-    let mut delta = dss_network(
+    let delta = dss_network(
         r"Set DefaultBaseFrequency=50
 New Circuit.t basekv=13.2 pu=1.0 phases=3 bus1=src.1.2.3.0
 New Line.l1 bus1=src.1.2.3.0 bus2=p1.1.2.3.0 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=0.5 units=km
+New Load.anchor bus1=p1.1.2.3.0 phases=3 kv=7.62 kw=5 kvar=1 model=2
 New Load.delta bus1=p1.1.2.3 phases=3 conn=delta kv=12.47 kw=50 kvar=10 model=2
 ",
     );
-    // Keep one explicit, final, grounded neutral on the bus. The DSS reader
-    // names its synthesized neutral numerically; normalize this test fixture
-    // to the GLM writer's native neutral token without changing the delta
-    // load's three phase-only terminals.
     let delta_bus = delta
-        .buses_mut()
-        .iter_mut()
+        .buses()
+        .iter()
         .find(|bus| bus.id == "p1")
         .expect("delta fixture bus p1");
-    let neutral = delta_bus
-        .grounded
-        .first()
-        .cloned()
-        .expect("one grounded neutral");
-    let neutral_position = delta_bus
-        .terminals
-        .iter()
-        .position(|terminal| terminal == &neutral)
-        .expect("grounded neutral is mapped on the bus");
-    assert_eq!(neutral_position, delta_bus.terminals.len() - 1);
-    delta_bus.terminals[neutral_position] = "n".into();
-    delta_bus.grounded[0] = "n".into();
+    assert_eq!(delta_bus.grounded.len(), 1);
+    assert_eq!(delta_bus.terminals.last(), delta_bus.grounded.first());
 
-    let delta_load = &delta.loads()[0];
+    let delta_load = delta
+        .loads()
+        .iter()
+        .find(|load| load.name == "delta")
+        .expect("delta fixture load");
     assert_eq!(delta_load.configuration, Configuration::Delta);
     assert!(matches!(
         delta_load.voltage_model,
