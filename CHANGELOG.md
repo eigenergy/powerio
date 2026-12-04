@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- OpenDSS output now folds an isolated, balanced source-impedance branch into a native `Circuit` when the typed impedance reconstructs exactly. This includes MG-RAVENS sources without depending on source-line names or provenance.
+
 
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
