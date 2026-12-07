@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Study orchestration**
+
+- Add the `powerio-study` crate and facade exports for typed study plans.
+  The compiler validates dependency references, artifact types, input
+  cardinality and cycles, then produces a deterministic topological execution
+  order. A backend contract executes the compiled plan and routes dependency
+  artifacts between network import, normalization, admittance construction,
+  power flow, optimal power flow, contingency analysis and aggregation.
+
 - `serde_json` 1.0.157 is now the minimum required version, and the lockfile
   uses it. It resolves RUSTSEC-2026-0649, where deserializing a `RawValue`
   from a `Map` skipped JSON validation, and RUSTSEC-2026-0650, where crafted

@@ -54,6 +54,8 @@ public_paths=(
   powerio-dist/src
   powerio-prob/README.md
   powerio-prob/src
+  powerio-study/README.md
+  powerio-study/src
   powerio-matrix/README.md
   powerio-matrix/src
   powerio-capi/README.md
@@ -101,6 +103,7 @@ current_docs=(
   powerio-tx/README.md
   powerio-dist/README.md
   powerio-prob/README.md
+  powerio-study/README.md
   powerio-matrix/README.md
   powerio-capi/README.md
 )

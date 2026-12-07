@@ -198,6 +198,13 @@ pub use powerio_dist::{
 };
 
 pub use powerio_prob::solution::{SocwrOpfDuals, SocwrOpfSolution, SocwrOpfValues};
+
+/// Typed study graph, deterministic plan compiler, and backend execution interface.
+pub use powerio_study::{
+    ArtifactKind, CompiledStudy, StudyBackend, StudyError, StudyExecutionError, StudyOperation,
+    StudyPlan, StudyResults, StudyStep, StudyStepId,
+};
+
 /// The calculation types used by solver consumers. The full problem
 /// vocabulary lives in [`powerio_prob`]; these types sit at the facade root so
 /// a consumer does not need a second PowerIO dependency to name its boundary.

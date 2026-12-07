@@ -48,6 +48,7 @@ case "$target" in
       -p powerio-archive \
       -p powerio-matrix \
       -p powerio-prob \
+      -p powerio-study \
       -p powerio-synth \
       -p powerio-cli \
       -p powerio-capi \
