@@ -452,7 +452,11 @@ mod tests {
 
         assert!(equivalent(&net, &net.sources()[0]).is_none());
         let emitted = emit_staged_sources(&net).unwrap();
-        assert!(emitted.text.contains("New Line.feeder_head"), "{}", emitted.text);
+        assert!(
+            emitted.text.contains("New Line.feeder_head"),
+            "{}",
+            emitted.text
+        );
         assert!(emitted.text.contains(user_bus), "{}", emitted.text);
     }
 
