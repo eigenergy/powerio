@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+
+- `serde_json` 1.0.157 is now the minimum required version, and the lockfile
+  uses it. It resolves RUSTSEC-2026-0649, where deserializing a `RawValue`
+  from a `Map` skipped JSON validation, and RUSTSEC-2026-0650, where crafted
+  input could bypass the nesting limit and overflow the stack. The yanked
+  `pin-project-lite` 0.2.17 is updated to 0.2.19 in the lockfile.
+
 - Passthrough-bus reduction preserves current ratings on the equivalent branch,
   taking the lower A/B/C limit across series sections.
 
