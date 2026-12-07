@@ -554,6 +554,7 @@ pub fn parse(
 /// # Errors
 /// The input cannot be acquired, the format cannot be selected, or the routed
 /// family fails, each carrying its own diagnostic code.
+#[allow(clippy::too_many_lines)] // one dispatch over every option and routed family
 pub fn parse_with_options(
     input: impl powerio_core::IntoSource,
     options: &ParseOptions,
