@@ -1377,7 +1377,8 @@ fn write_psse_rev_inner(
     // Every branch between one bus pair gets its own circuit id, across both
     // sections and either direction (PSS/E names a branch or a two winding
     // transformer by (I, J, CKT) in either order); a captured source CKT wins.
-    let circuit_ids = branch_circuit_ids(net, &mut sanitized_quoted);
+    let (circuit_ids, renumbered_circuits) =
+        allocate_branch_circuit_ids(net, &mut sanitized_quoted);
     let mut restated_as_lines = Vec::new();
     for (row, (branch_index, br)) in net
         .branches()
@@ -2375,6 +2376,31 @@ fn write_psse_rev_inner(
             list_some(&restated_as_lines)
         ));
     }
+    // A record whose retained circuit id another record on its bus pair
+    // already holds takes a positional id. A `.con` written against the
+    // source ids then names the other record, so say which ids moved.
+    if !renumbered_circuits.is_empty() {
+        let moved = renumbered_circuits
+            .iter()
+            .map(|(row, retained)| {
+                let branch = &net.branches()[*row];
+                format!(
+                    "{}-{} '{}' written as '{}'",
+                    branch.from,
+                    branch.to,
+                    retained.trim(),
+                    circuit_ids[*row].trim()
+                )
+            })
+            .collect::<Vec<_>>();
+        warnings.push(&F.value_substituted, format!(
+            "{} branch circuit id(s) renumbered: PSS/E names a branch or two winding transformer by its \
+             two buses and circuit id, and an earlier record on the same bus pair already states the \
+             retained id ({})",
+            moved.len(),
+            list_some(&moved)
+        ));
+    }
     if net.generators().iter().any(Generator::has_caps) {
         warnings.push(
             &F.field_dropped,
@@ -2536,6 +2562,16 @@ pub(crate) fn branch_circuit_ids(
     net: &BalancedNetwork,
     sanitized_quoted: &mut usize,
 ) -> Vec<String> {
+    allocate_branch_circuit_ids(net, sanitized_quoted).0
+}
+
+/// [`branch_circuit_ids`], with the rows whose retained id another record on
+/// their pair already holds, each with that retained id. Those rows take a
+/// positional id, and the writer reports each one.
+fn allocate_branch_circuit_ids(
+    net: &BalancedNetwork,
+    sanitized_quoted: &mut usize,
+) -> (Vec<String>, Vec<(usize, String)>) {
     let branches = net.branches();
     let pair = |branch: &Branch| (branch.from.min(branch.to), branch.from.max(branch.to));
     let order: Vec<usize> = [true, false]
@@ -2550,6 +2586,7 @@ pub(crate) fn branch_circuit_ids(
         .collect();
     let mut ids: Vec<Option<String>> = vec![None; branches.len()];
     let mut used: BTreeMap<(BusId, BusId), BTreeSet<String>> = BTreeMap::new();
+    let mut lost = Vec::new();
     for &row in &order {
         let branch = &branches[row];
         let Some(retained) = retained_circuit_id(net, branch) else {
@@ -2567,6 +2604,8 @@ pub(crate) fn branch_circuit_ids(
             // The record states the id with the padding sanitation left
             // behind, which PSS/E reads as the id it trims to.
             ids[row] = Some(cleaned.into_owned());
+        } else {
+            lost.push((row, retained.to_owned()));
         }
     }
     for &row in &order {
@@ -2578,7 +2617,10 @@ pub(crate) fn branch_circuit_ids(
             ));
         }
     }
-    ids.into_iter().map(Option::unwrap_or_default).collect()
+    (
+        ids.into_iter().map(Option::unwrap_or_default).collect(),
+        lost,
+    )
 }
 
 /// The circuit id a branch retains from its source: its `extras["id"]`, or
@@ -8261,30 +8303,39 @@ Q
         transformer
             .extras
             .insert("id".into(), Value::from("1".to_owned()));
-        let raw = write_psse(&two_bus_network(vec![line, transformer.clone()])).text;
+        let conv = write_psse(&two_bus_network(vec![line, transformer.clone()]));
+        let raw = &conv.text;
+        assert!(section(raw, "BRANCH")[0].starts_with("1, 2, '2',"), "{raw}");
         assert!(
-            section(&raw, "BRANCH")[0].starts_with("1, 2, '2',"),
+            section(raw, "TRANSFORMER")[0].starts_with("1, 2, 0, '1',"),
             "{raw}"
         );
+        // No retained id moved, so nothing is reported.
+        let rendered = conv.render_diagnostics();
         assert!(
-            section(&raw, "TRANSFORMER")[0].starts_with("1, 2, 0, '1',"),
-            "{raw}"
+            !rendered.iter().any(|w| w.contains("renumbered")),
+            "{rendered:?}"
         );
 
         // Two records retaining one id: the first written, the line, keeps
-        // it and the transformer takes a positional id.
+        // it, the transformer takes a positional id, and the writer says so.
         let mut retaining_line = matpower_branch(1, 2, 0.0, 0.0);
         retaining_line
             .extras
             .insert("id".into(), Value::from("1".to_owned()));
-        let raw = write_psse(&two_bus_network(vec![transformer, retaining_line])).text;
+        let conv = write_psse(&two_bus_network(vec![transformer, retaining_line]));
+        let raw = &conv.text;
+        assert!(section(raw, "BRANCH")[0].starts_with("1, 2, '1',"), "{raw}");
         assert!(
-            section(&raw, "BRANCH")[0].starts_with("1, 2, '1',"),
+            section(raw, "TRANSFORMER")[0].starts_with("1, 2, 0, '2',"),
             "{raw}"
         );
+        let rendered = conv.render_diagnostics();
         assert!(
-            section(&raw, "TRANSFORMER")[0].starts_with("1, 2, 0, '2',"),
-            "{raw}"
+            rendered.iter().any(|w| w
+                .starts_with("EMIT.PSSE.VALUE_SUBSTITUTED: 1 branch circuit id(s) renumbered")
+                && w.contains("(1-2 '1' written as '2')")),
+            "{rendered:?}"
         );
     }
 

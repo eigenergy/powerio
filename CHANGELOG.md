@@ -13,7 +13,9 @@
   antiparallel branches of `case2869pegase` and `case_ACTIVSg2000`, and the
   line beside a transformer in `case_ACTIVSg2000`, were each written twice as
   circuit `1`. A retained circuit id is reserved before any positional one,
-  so a line without one never takes a transformer's source id. The `.con` and
+  so a line without one never takes a transformer's source id; when two
+  records retain one id, the second is renumbered and reported under
+  `EMIT.PSSE.VALUE_SUBSTITUTED`. The `.con` and
   `.mon` binding follows the same numbering, so a statement no longer names
   two branches (#939).
 

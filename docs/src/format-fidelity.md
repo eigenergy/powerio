@@ -487,7 +487,8 @@ PSS/E names a non-transformer branch and a two winding transformer alike by
 allocates circuit ids per unordered bus pair across the BRANCH and
 TRANSFORMER sections. Every retained id is reserved on its pair first, so a
 branch without one never takes it; when two records retain one id, the one
-written first keeps it. Every other branch then takes the lowest free number
+written first keeps it and `EMIT.PSSE.VALUE_SUBSTITUTED` names the other,
+its retained id, and the id it was written with. Every other branch then takes the lowest free number
 in the order the records are written, and RAWX states a detailed source id
 only where the record kept it. Two MATPOWER branches listed in opposite directions, or
 a line beside a transformer, become circuits `1` and `2`. The contingency and
