@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+
+- The locked `serde_json` is updated to 1.0.157 to resolve RUSTSEC-2026-0649,
+  where deserializing a `RawValue` from a `Map` skipped JSON validation, and the
+  yanked `pin-project-lite` 0.2.17 is updated to 0.2.19.
+
 - Passthrough-bus reduction preserves current ratings on the equivalent branch,
   taking the lower A/B/C limit across series sections.
 
