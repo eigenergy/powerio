@@ -3409,7 +3409,7 @@ mod tests {
 
         assert_eq!(phases, 2);
         assert_eq!(nconds_for("wye", phases), 3);
-        assert!(writer.warnings.iter().any(|finding| {
+        assert!(writer.warnings.records().iter().any(|finding| {
             finding.code() == C::EMIT_DSS_VALUE_DEFAULTED.code
                 && finding.message().contains("recorded phases=")
                 && finding.message().contains("emitted phases=2")
