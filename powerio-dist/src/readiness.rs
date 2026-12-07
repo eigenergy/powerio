@@ -75,11 +75,22 @@ pub fn require_earth_referenced_sources(
 pub(crate) fn require_resolved_geometry(
     net: &MulticonductorNetwork,
 ) -> Result<(), powerio_core::Error> {
+    require_geometry_for_output(net, false)
+}
+
+/// A native RAVENS line can also be restored from its source object. Its
+/// writer checks the emitted line and its dependencies before returning.
+pub(crate) fn require_geometry_for_output(
+    net: &MulticonductorNetwork,
+    native_ravens: bool,
+) -> Result<(), powerio_core::Error> {
     let report = audit_electrical_readiness(net);
-    if let Some(finding) = report
-        .blockers()
-        .find(|finding| CONVERSION_BLOCKERS.contains(&finding.code))
-    {
+    if let Some(finding) = report.blockers().find(|finding| {
+        CONVERSION_BLOCKERS.contains(&finding.code)
+            && !(native_ravens
+                && finding.code == "READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED"
+                && finding.element.starts_with("ACLineSegment "))
+    }) {
         return Err(powerio_core::Error::new(
             &crate::diagnostics::codes::BUILD_DIST_ELECTRICAL_INCOMPLETE,
             format!(

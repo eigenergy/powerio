@@ -446,6 +446,9 @@ pub struct ParseOptions {
     /// The limits an OpenDSS read works under, for a case too large for the
     /// defaults. `None` keeps the defaults. No effect on any other format.
     pub dss_limits: Option<powerio_dist::DssReadLimits>,
+    /// Explicit OpenDSS feeder supplying neutral conductor assignments missing
+    /// from a distribution MG-RAVENS input. Both files must describe the same lines.
+    pub ravens_opendss: Option<std::path::PathBuf>,
 }
 
 impl ParseOptions {
@@ -557,6 +560,9 @@ pub fn parse_with_options(
     if let Some(format) = &options.format {
         source = source.with_format(format.clone());
     }
+    if let Some(path) = &options.ravens_opendss {
+        return parse_ravens_with_opendss(source, path, options);
+    }
     #[cfg(not(feature = "sincal"))]
     if names_sincal_source(&source) {
         return Err(sincal_feature_disabled().with_source(source));
@@ -653,6 +659,41 @@ pub fn parse_with_options(
             }
         },
     }
+}
+
+fn parse_ravens_with_opendss(
+    source: powerio_core::Source,
+    path: &std::path::Path,
+    options: &ParseOptions,
+) -> std::result::Result<powerio_core::PioModule<PioValue>, powerio_core::Error> {
+    use powerio_tnd::formats::ravens::{Profile, profile_of};
+    #[cfg(feature = "sincal")]
+    if options.sincal_balanced.is_some() || options.sincal_multiconductor.is_some() {
+        return Err(powerio_core::Error::new(
+            &codes::REQUEST_SINCAL_OPTIONS_PROFILE,
+            "SINCAL selections cannot be combined with a RAVENS neutral conductor companion",
+        )
+        .with_source(source));
+    }
+    if !matches!(routed_family(&source)?, RoutedFamily::Ravens)
+        || profile_of(&source)? != Profile::Multiconductor
+    {
+        return Err(powerio_core::Error::new(
+            &codes::REQUEST_MODULE_WRONG_MODEL_KIND,
+            "an OpenDSS neutral conductor companion requires a distribution MG-RAVENS input",
+        )
+        .with_source(source));
+    }
+    let mut companion = powerio_core::Source::open(path)?;
+    if let Some(root) = &options.acquisition_root {
+        companion = companion.with_acquisition_root(root.clone())?;
+    }
+    powerio_dist::ravens::parse_with_opendss(
+        source,
+        &companion,
+        options.dss_limits.unwrap_or_default(),
+    )
+    .map(|m| m.map_value(PioValue::from))
 }
 
 /// The distribution parse under the caller's OpenDSS limits, which apply to

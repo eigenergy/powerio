@@ -44,10 +44,15 @@ lossless. That extra evidence remains in the original grade and
 | Data omitted | `dropped` | At least one piece of source data has no corresponding target field. |
 | Failed checks | `failed` | An error, invariant failure, or baseline mismatch needs attention. |
 
-For example, the PMD source parser can move inline line impedances into
-reusable internal line-code records; the PMD writer puts them inline again.
-This representation change produces a remark, not a report of omitted
-impedance values. An adjustment changes or infers a value; an omission leaves
+The **Original bytes** column reports whether the retained input was reproduced
+byte for byte. The diagonal grades a new file written from the parsed model.
+For BMOPF and PMD ENGINEERING, the IEEE13 fixture declares one phase on
+transformer `xfm2` but lists three ungrounded terminals on each winding.
+The test identifies that unchecked winding connection directly in the cell.
+
+PMD can store a line's impedance directly on its record. PowerIO keeps those
+values in a named line code and writes them back on the line when exporting
+PMD. The blue finding reports this change in representation. An adjustment changes or infers a value; an omission leaves
 some source data out. A limited comparison is uncertainty about verification
 and must remain visible separately from a known adjustment.
 

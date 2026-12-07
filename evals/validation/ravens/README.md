@@ -46,3 +46,21 @@ cargo build --locked -p powerio-cli
 Schema generation imports the native upstream package, including its large
 colour lookup table, and can use several GB of RAM. Generation runs in a
 separate process so this memory is released before conversion checks.
+
+To check canonical conversions among OpenDSS, MG-RAVENS, and BMOPF, run
+the native fixture matrix with the same PowerIO binary and upstream checkout.
+
+```sh
+python3 evals/validation/ravens/check_interchange.py \
+  --powerio target/debug/powerio --upstream /path/to/MG-RAVENS \
+  --report target/multiconductor-interchange.json
+```
+
+The report records diagnostics for each leg and checks the resulting IR type.
+The IEEE13 asset JSON omits nine neutral conductor assignments. For its OpenDSS
+and BMOPF outputs the script explicitly passes the matching `IEEE13_Assets.dss`
+with `--neutral-conductors-from` and checks that the reader reports all nine
+assignments. Its RAVENS output is tested from the JSON alone. All 18 outputs
+must parse successfully as multiconductor networks.
+The schema check validates the exported document structure. The Rust conversion
+matrix compares electrical quantities.

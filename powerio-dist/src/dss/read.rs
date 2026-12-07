@@ -239,6 +239,15 @@ fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnost
     // solve. A `.dss` script parse never claims a solve occurred.
     for (class, count) in outside_profile {
         if class == "loadshape" {
+            let count = rd
+                .net
+                .untyped_objects()
+                .iter()
+                .filter(|u| u.class == "loadshape" && u.regular_load_shape().is_none())
+                .count();
+            if count == 0 {
+                continue;
+            }
             rd.diags.push(&C::READ_DSS_RETAINED_SOURCE_ONLY, format!(
                 "{count} `loadshape` object(s): static Load UseActual assignments are resolved when referenced; time-varying simulation remains source-only"
             ));

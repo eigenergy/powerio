@@ -112,10 +112,11 @@ pub mod ravens {
     ];
 
     /// Classes only the multiconductor profile uses: per-phase equipment,
-    /// transformer tanks, per-length impedance matrices, and wire catalogs.
-    pub const MULTICONDUCTOR_MARKERS: [&str; 20] = [
+    /// transformer tanks, per-length impedance matrices, and conductor specifications.
+    pub const MULTICONDUCTOR_MARKERS: [&str; 21] = [
         "ACLineSegmentPhase",
         "EnergyConsumerPhase",
+        "SynchronousMachinePhase",
         "PowerElectronicsConnectionPhase",
         "SwitchPhase",
         "TransformerTank",
@@ -202,6 +203,15 @@ pub mod ravens {
                 if let Some(kind) = object.get("Ravens.cimObjectType").and_then(Value::as_str) {
                     *balanced |= BALANCED_MARKERS.contains(&kind);
                     *multiconductor |= MULTICONDUCTOR_MARKERS.contains(&kind);
+                    // The native generator example has no line or per-phase
+                    // child. Its explicit phase connection selects the model.
+                    *multiconductor |= matches!(
+                        kind,
+                        "SynchronousMachine" | "AsynchronousMachine" | "PowerElectronicsConnection"
+                    ) && object
+                        .get("EnergyConnection.PhaseConnectionDetail")
+                        .and_then(|detail| detail.get("PhaseConnectionDetail.phaseConnection"))
+                        .is_some_and(Value::is_string);
                 }
                 for child in object.values() {
                     visit_classes(child, balanced, multiconductor);
@@ -287,6 +297,22 @@ mod tests {
         // A pointer or a property key is not a class statement.
         assert_eq!(
             detect_profile(r#"{"a":"PerLengthPhaseImpedance::'lc'","PowerTransformerEnd.r":1}"#),
+            Profile::Balanced
+        );
+    }
+
+    #[test]
+    fn native_generator_connection_selects_the_multiconductor_reader() {
+        use ravens::{Profile, detect_profile};
+        assert_eq!(
+            detect_profile(
+                r#"{"Ravens.cimObjectType":"SynchronousMachine",
+                "EnergyConnection.PhaseConnectionDetail":{"PhaseConnectionDetail.phaseConnection":"PhaseShuntConnectionKind.D"}}"#
+            ),
+            Profile::Multiconductor
+        );
+        assert_eq!(
+            detect_profile(r#"{"Ravens.cimObjectType":"SynchronousMachine"}"#),
             Profile::Balanced
         );
     }

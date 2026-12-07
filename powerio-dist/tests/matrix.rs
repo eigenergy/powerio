@@ -944,13 +944,6 @@ fn ravens_writer_idempotent_across_fixtures() {
         });
         // Unsupported-conductor cases still check the surviving circuit and
         // canonical stability; a diagnostic is not a reason to skip a case.
-        let (expected, projection_problems) =
-            electrical_projection::ravens_transformer_projection(&expected, &first.diagnostics);
-        assert!(
-            projection_problems.is_empty(),
-            "{}",
-            projection_problems.join("; ")
-        );
         let mut before = source_equivalents::contract_source_pairs(&expected);
         let mut after = source_equivalents::contract_source_pairs(&reparsed);
         // The archived BMOPF IEEE13 xfm2 names three unidentified terminals

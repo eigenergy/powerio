@@ -11,6 +11,14 @@
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
 
+- OpenDSS, MG-RAVENS and BMOPF interchange preserves fixed-interval load
+  schedules with separate active and reactive multipliers. MG-RAVENS also
+  carries generator phase connections and dispatch, winding taps and pairwise
+  transformer tests, and coupled shunts. Canonical MG-RAVENS output preserves
+  lines with unknown impedance together with their conductor and spacing records.
+  `--neutral-conductors-from` reads missing neutral assignments from a matching
+  OpenDSS feeder for MG-RAVENS conversion (#969).
+
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.
 
@@ -860,7 +868,7 @@
   `CNData` and `TSData` cables is refused. A line on a tape-shielded geometry was
   `READ.DSS.GEOMETRY_UNRESOLVED` before.
 - Distribution CIM and MG-RAVENS segments without a `PerLengthImpedance` that name a
-  `WireSpacingInfo` take the impedance of their wire catalog entries (`OverheadWireInfo`,
+  `WireSpacingInfo` derive their impedance from conductor properties (`OverheadWireInfo`,
   `WireInfo`, `ConcentricNeutralCableInfo`, `TapeShieldCableInfo`) on their `WirePosition`s,
   calculated by the same OpenDSS line constants under OpenDSS's default earth (Deri, 100 ohm-m).
   A neutral phase the segment's terminals do not state is Kron reduced. A position no phase
@@ -907,7 +915,7 @@
   unresolvable branches, an X/Y phase) is blocked as
   `READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED`: numerical use and conversion to another format
   refuse it, as they refuse a CIM segment without impedance, instead of writing the feeder
-  without it. In 0.12.0, which calculated no wire catalog segment, converting the MG-RAVENS
+  without it. In 0.12.0, line impedance could not be computed from conductor properties and positions. Converting the MG-RAVENS
   `IEEE13_Assets` example to OpenDSS succeeded with ten of its eleven segments missing. The MG-RAVENS round trip keeps the equipment.
 - Fix: `powerio convert` reports the reader's findings before the error when the conversion is
   refused, in text and in the `--diagnostics-format json` array; it printed only the error, so

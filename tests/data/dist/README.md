@@ -174,8 +174,7 @@ so regenerate with 3.5.6 from `evals/validation/requirements.txt`.
 
 ## ravens/
 
-MG-RAVENS multiconductor JSON example from the schema project, vendored
-unchanged as the reader/writer round-trip fixture.
+MG-RAVENS multiconductor JSON examples from the schema project, vendored unchanged.
 
 - Source: <https://github.com/lanl-ansi/MG-RAVENS>, commit
   `094ad1163cb111df676884635aa03faa0538b688`, file
@@ -183,6 +182,10 @@ unchanged as the reader/writer round-trip fixture.
   three-single-phase-load feeder with a Thevenin `EnergySource`).
 - `case3_balanced.json` sha256
   `4a66f801aa2506562b8611215314d36d000055d4ac9a1bec7ee84693e0b9e6e7`
+- `GeneratorPhaseConnections.json` comes from
+  `examples/schema/GeneratorPhaseConnections.json` at MG-RAVENS commit
+  `a71aa2d02f51bbd999d30ce5047c0e7ebc52e4ed`. It defines a delta-connected
+  generator without other multiconductor equipment.
 
 ## Licensing
 
