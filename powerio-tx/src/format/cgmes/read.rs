@@ -6576,8 +6576,7 @@ mod tests {
                     route: None,
                     extras: BTreeMap::new(),
                 };
-                let mut branch_warnings =
-                    CgmesDiagnostics::new(&codes::READ_CGMES_FIELD_UNMAPPED);
+                let mut branch_warnings = CgmesDiagnostics::new(&codes::READ_CGMES_FIELD_UNMAPPED);
                 apply_limits_to_targets(
                     &store,
                     &["line"],
@@ -6588,13 +6587,12 @@ mod tests {
                 )
                 .unwrap();
                 if accepted && value != "0" {
-                    let expected =
-                        powerio_core::electrical::calc_line_apparent_power(
-                            10.0,
-                            value.parse::<f64>().unwrap(),
-                            powerio_core::electrical::SQRT_3,
-                            powerio_core::electrical::ApparentPowerOrder::FactorFirst,
-                        ) / 1000.0;
+                    let expected = powerio_core::electrical::calc_line_apparent_power(
+                        10.0,
+                        value.parse::<f64>().unwrap(),
+                        powerio_core::electrical::SQRT_3,
+                        powerio_core::electrical::ApparentPowerOrder::FactorFirst,
+                    ) / 1000.0;
                     assert!((branch.rate_a - expected).abs() < 1e-12);
                     assert!(branch_warnings.is_empty());
                 } else {
