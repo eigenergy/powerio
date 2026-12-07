@@ -191,6 +191,7 @@ depend on just the layer they use.
 | `powerio-dist` | `MulticonductorNetwork` and OpenDSS, PMD, BMOPF, CIM converters |
 | `powerio-tnd` | Integrated transmission/distribution models, cross-model transforms, SINCAL, MG-RAVENS and pandapower three-phase dispatch |
 | `powerio-prob` | Operating points, updates, calculation instances and solutions |
+| `powerio-study` | Typed study DAGs, deterministic compilation, and backend execution |
 | `powerio-matrix` | Sparse matrices, sensitivities, DC OPF bundles and graph data |
 | `powerio-synth` | Synthetic network generators for tests and benchmarks |
 | `powerio-cli` | The `powerio` command and its terminal interface |
@@ -199,7 +200,7 @@ depend on just the layer they use.
 
 `powerio-tx` and `powerio-dist` share `powerio-core` and nothing else, so a
 distribution consumer pulls in no transmission code. `powerio-prob` is matrix
-free. The `powerio` facade re-exports the component crates, with
+free. The `powerio` facade re-exports the component crates, including `powerio-study`, with
 `powerio-matrix` behind its `matrix` feature. Native SINCAL support is the
 `sincal` feature, on by default; it brings in SQLite, so a
 `wasm32-unknown-unknown` build with it needs a C compiler with a WebAssembly
