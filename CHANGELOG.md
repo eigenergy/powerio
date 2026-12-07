@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Passthrough-bus reduction preserves current ratings on the equivalent branch,
+  taking the lower A/B/C limit across series sections.
+
 
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
