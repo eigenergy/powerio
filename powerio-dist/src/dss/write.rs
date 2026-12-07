@@ -886,8 +886,29 @@ impl DssWriter {
         class: &str,
         name: &str,
     ) -> usize {
+        // A stashed phase count is only credible when the terminal map can
+        // represent it. Never let malformed metadata reach the writer and
+        // overflow the neutral-inclusive conductor count.
+        let maximum = match configuration {
+            Configuration::Delta => match terminal_map.len() {
+                2 => 1,
+                n => n.max(1),
+            },
+            Configuration::Wye => terminal_map.len().saturating_sub(1).max(1),
+            _ => 1,
+        };
         if let Some(p) = extras_usize(extras, "phases") {
-            return p.max(1);
+            let p = p.max(1);
+            if p > maximum {
+                self.warn(
+                    &C::EMIT_DSS_VALUE_DEFAULTED,
+                    format!(
+                        "{class} {name}: recorded phases={p} exceeds the terminal map capacity; emitted phases={maximum}"
+                    ),
+                );
+                return maximum;
+            }
+            return p;
         }
         match configuration {
             Configuration::Delta => match terminal_map.len() {
@@ -914,11 +935,9 @@ impl DssWriter {
                     n.max(1)
                 }
             },
-            Configuration::Wye => terminal_map.len().saturating_sub(1).max(1),
-            _ => 1,
+            _ => maximum,
         }
     }
-
     fn load_shapes(&mut self, net: &MulticonductorNetwork) {
         let mut seen = BTreeSet::new();
         let mut repeated = BTreeSet::new();
@@ -3360,6 +3379,42 @@ mod tests {
         IbrTopology, ReactivePowerReference, ReactivePowerUnit, VoltVarControl, VoltageSource,
     };
     use crate::testkit::parse_dss_str;
+
+    #[test]
+    fn element_phases_rejects_unbounded_stashed_counts() {
+        let network = MulticonductorNetwork::new();
+        let mut writer = DssWriter {
+            out: String::new(),
+            sidecars: Vec::new(),
+            warnings: crate::diagnostics::Diagnostics::new(),
+            options: DssEmitOptions::default(),
+            grounded: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            kv_estimate: estimate_bus_kv(&network),
+            terminal_kv: terminal_voltage::estimate(&network),
+            native_source_line: None,
+            shape_names: BTreeSet::new(),
+            native_source_code: None,
+        };
+        let extras = Extras::from([("phases".to_owned(), usize::MAX.into())]);
+        let terminal_map = vec!["1".to_owned(), "2".to_owned(), "0".to_owned()];
+
+        let phases = writer.element_phases(
+            &extras,
+            &terminal_map,
+            Configuration::Wye,
+            "load",
+            "malformed",
+        );
+
+        assert_eq!(phases, 2);
+        assert_eq!(nconds_for("wye", phases), 3);
+        assert!(writer.warnings.iter().any(|finding| {
+            finding.code() == C::EMIT_DSS_VALUE_DEFAULTED.code
+                && finding.message().contains("recorded phases=")
+                && finding.message().contains("emitted phases=2")
+        }));
+    }
 
     #[test]
     #[ignore = "writes diagnostic native replay files; requires pinned external four-wire inputs"]

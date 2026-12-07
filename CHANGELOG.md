@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- OpenDSS emission bounds stashed phase counts to the available terminal map and reports invalid counts instead of emitting an overflowing conductor count.
+
 - `serde_json` 1.0.157 is now the minimum required version, and the lockfile
   uses it. It resolves RUSTSEC-2026-0649, where deserializing a `RawValue`
   from a `Map` skipped JSON validation, and RUSTSEC-2026-0650, where crafted
