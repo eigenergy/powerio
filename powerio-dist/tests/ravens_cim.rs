@@ -464,7 +464,8 @@ fn dss_does_not_fold_a_user_named_source_feeder_into_a_circuit() {
 
     let dss = net.emit_value(DistTargetFormat::Dss).text;
     assert!(
-        dss.lines().any(|line| line.starts_with("New Line.feeder_head ")),
+        dss.lines()
+            .any(|line| line.starts_with("New Line.feeder_head ")),
         "a user-named feeder and source bus must remain explicit after emission: {dss}"
     );
 }
@@ -497,7 +498,8 @@ fn dss_helper_lines_name_the_same_nodes_at_both_ends() {
         impedance.i_max = Some(vec![100.0; impedance.terminal_map_from.len()]);
         let dss = split_path.emit_value(DistTargetFormat::Dss).text;
         assert!(
-            dss.lines().any(|line| line.starts_with("New Line._pio_ideal_")),
+            dss.lines()
+                .any(|line| line.starts_with("New Line._pio_ideal_")),
             "{what}: expected the split-source helper line: {dss}"
         );
         assert!(dss.contains("_pio_ideal_"), "{what}: {dss}");
