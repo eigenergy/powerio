@@ -8,9 +8,10 @@
   input could bypass the nesting limit and overflow the stack. The yanked
   `pin-project-lite` 0.2.17 is updated to 0.2.19 in the lockfile.
 
+- XIIDM/JIIDM emission now rejects generated bus identifiers that collide with emitted equipment identifiers.
+
 - Passthrough-bus reduction preserves current ratings on the equivalent branch,
   taking the lower A/B/C limit across series sections.
-
 
 - GridLAB-D static emission validates retained OpenDSS line-unit codes (0 through 8) before omitting them; malformed or unknown codes remain blocking rather than being silently discarded.
 - GridLAB-D canonical emission from an OpenDSS static snapshot treats retained LineCode declarations and validated `nominal_phase_kv`/`basemva` source metadata as source-only only after their electrical values have been materialized in the typed network. Only validated, electrically inert or frequency-aligned `Set` options are diagnosed and omitted; circuit-changing options remain blocking. Retained `kv`/`phases`/`pf`/`model` load metadata is accepted across qualified load configurations only when it agrees with the typed values and voltage law. Retained Open/Close/Enable/Disable commands, unrecognized commands, extra neutral/earth conductors and untyped electrical equipment remain blocking (#836).
