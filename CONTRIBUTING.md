@@ -528,7 +528,7 @@ tag. Then:
    request must preserve these explicit tag and commit fields too.
    The release event fires the PyPI publish
    (python.yml), the crates.io publish (crates.yml: powerio-core,
-   powerio-archive, powerio-tx, powerio-dist, powerio-tnd, powerio-prob, powerio-synth,
+   powerio-water, powerio-archive, powerio-tx, powerio-dist, powerio-tnd, powerio-prob, powerio-synth,
    powerio-matrix, powerio, and powerio-cli, in dependency order), and the
    npm publish (npm.yml: the `wasm-pack build --target web` output of
    `powerio-wasm`, the converter's build, as the npm package `powerio-wasm`).

@@ -197,6 +197,11 @@ pub use powerio_dist::{
     NeutralKronReport,
 };
 
+/// Water distribution networks: the EPANET `.inp` model and its SI
+/// hydraulic view.
+pub use powerio_water as water;
+pub use powerio_water::WaterNetwork;
+
 pub use powerio_prob::solution::{SocwrOpfDuals, SocwrOpfSolution, SocwrOpfValues};
 /// The calculation types used by solver consumers. The full problem
 /// vocabulary lives in [`powerio_prob`]; these types sit at the facade root so
@@ -635,6 +640,9 @@ pub fn parse_with_options(
         RoutedFamily::Egret => parse_egret(source),
         RoutedFamily::Geo => parse_geo_layer(source),
         RoutedFamily::Contingency(kind) => parse_contingency_file(source, kind),
+        RoutedFamily::Water => {
+            powerio_water::parse(source).map(|module| module.map_value(PioValue::from))
+        }
         RoutedFamily::Balanced(json_class) => format::parse_with_json_class(source, json_class)
             .map(|module| module.map_value(PioValue::from)),
         // The two MG-RAVENS profiles share one token and one top level
@@ -1001,6 +1009,8 @@ enum RoutedFamily {
     Geo,
     /// One of the three text files a PSS/E contingency analysis reads.
     Contingency(ContingencyFile),
+    /// An EPANET `.inp` water distribution network.
+    Water,
     #[cfg(feature = "gridfm")]
     Gridfm,
 }
@@ -1093,6 +1103,7 @@ fn routed_family(
         // JSON document, so content that opens one routes by classification,
         // mirroring the balanced hub's own sniff.
         "pwd" | "geojson" => Ok(RoutedFamily::Geo),
+        "inp" => Ok(RoutedFamily::Water),
         "con" => Ok(RoutedFamily::Contingency(ContingencyFile::Con)),
         "sub" => Ok(RoutedFamily::Contingency(ContingencyFile::Sub)),
         "mon" => Ok(RoutedFamily::Contingency(ContingencyFile::Mon)),
@@ -1303,6 +1314,9 @@ fn family_of_token(token: &str) -> RoutedFamily {
     }
     if let Some(kind) = contingency_file_of_token(token) {
         return RoutedFamily::Contingency(kind);
+    }
+    if powerio_water::is_inp_token(token) {
+        return RoutedFamily::Water;
     }
 
     if format::routing::parse_distribution_format(token)

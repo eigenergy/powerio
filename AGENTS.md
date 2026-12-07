@@ -35,6 +35,13 @@ check the current source, tests, and release notes.
   distribution CIM (`cim-dist`) converters. It does **not** depend on the transmission crate; both share
   `powerio-core`. BMOPF network decoding lives here; construction of the
   resulting `McAcOpfInstance` lives in `powerio-prob`.
+- **`powerio-water`**: water distribution networks: `WaterNetwork`, the
+  lossless EPANET `.inp` reader and writer (`epanet-inp`), typed
+  `[CONTROLS]` and `[ENERGY]`, and `hydraulics::HydraulicSnapshot`, the SI
+  view a solver formulates over (demands from patterns, resistance and pump
+  laws, tank geometry, pump efficiency and price, an operating state). It
+  depends on `powerio-core` only; the facade re-exports it as
+  `powerio::water`. Water solvers live downstream (tellegen-water).
 - **`powerio-prob`**: operating points, updates, calculation instances, and
   solutions over both network families. It stays matrix free; sparse
   operators and the DC OPF bundle writer live in `powerio-matrix`.
@@ -80,7 +87,12 @@ one token, `ravens-json`, for its two profiles: the balanced profile is a
 `powerio_tnd::formats::ravens` (which the facade routes through) picks the
 reader from the document's classes. The PSS/E contingency,
 subsystem, and monitored element files (`.con`, `.sub`, `.mon`) parse and
-write as `ContingencySet`, `SubsystemSet`, and `MonitoredSet`.
+write as `ContingencySet`, `SubsystemSet`, and `MonitoredSet`. EPANET `.inp`
+(`epanet-inp`, aliases `epanet` and `inp`) parses to `PioValue::WaterNetwork`
+and writes back byte exact when unedited; it is not a grid format, so
+`grid_formats` does not list it, and the PowerIO IR has no layout for it
+(`serialize` refuses it with `EMIT.MODULE.UNSUPPORTED_VALUE`). The C ABI and
+the Python and Julia bindings do not expose water networks yet.
 PowerIO IR moves through `serialize` and `deserialize` and is not a grid
 exchange format; `parse` refuses it. Every balanced format maps to
 `BalancedNetwork`, so a new format needs one reader and one writer rather
@@ -183,8 +195,9 @@ release on its own.
    its platform. Only then does it stage a **draft** GitHub release with the
    five assets.
 4. A human inspects and publishes the draft. Publishing starts `python.yml`
-   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-archive`,
-   `powerio-tx`, `powerio-dist`, `powerio-tnd`, `powerio-prob`, `powerio-matrix`, `powerio`, and
+   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-water`,
+   `powerio-archive`, `powerio-tx`, `powerio-dist`, `powerio-tnd`, `powerio-prob`,
+   `powerio-synth`, `powerio-matrix`, `powerio`, and
    `powerio-cli`, in dependency order), and `npm.yml` (npm: the
    `wasm-pack --target web` build of `powerio-wasm` as the `powerio-wasm`
    package, after `cargo test -p powerio-wasm` and a check that the package
@@ -245,6 +258,10 @@ powerio-dist/src              model.rs, convert.rs, dss/, pmd/ (read, write,
                               ravens/ (multiconductor MG-RAVENS), graph.rs,
                               geo.rs, kron.rs, lindist3flow.rs, readiness.rs,
                               collect.rs, diagnostics.rs, error.rs
+powerio-water/src             model.rs (WaterNetwork), inp.rs (reader, writer),
+                              hydraulics.rs (HydraulicSnapshot), controls.rs,
+                              energy.rs, map.rs (coordinates, backdrop),
+                              diagnostics.rs
 powerio-prob/src              operating/, instance/, solution/, update.rs,
                               reference.rs, goc3/, formats/ (goc3, opfdata, pypsa),
                               diagnostics.rs, error.rs

@@ -30,6 +30,9 @@ mod facade {
             "serializing LinDist3Flow options for transform history failed", category = Output;
         EMIT_MODULE_SERIALIZE_FAILED = "EMIT.MODULE.SERIALIZE_FAILED", Error,
             "serializing the stored document to JSON failed", category = Output;
+        EMIT_MODULE_UNSUPPORTED_VALUE = "EMIT.MODULE.UNSUPPORTED_VALUE", Error,
+            "this release of the PowerIO IR has no stored layout for the value type",
+            category = Request;
         EMIT_MODULE_RECORD_CAP = "EMIT.MODULE.RECORD_CAP", Error,
             "a stored record would exceed a bound the PowerIO IR reader enforces",
             category = Request;
