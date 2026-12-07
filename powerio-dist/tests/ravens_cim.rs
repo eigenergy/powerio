@@ -427,6 +427,49 @@ fn lines_with_mismatched_nodes(dss: &str) -> Vec<&str> {
 }
 
 #[test]
+fn dss_does_not_fold_a_user_named_source_feeder_into_a_circuit() {
+    let mut net =
+        helpers::parse_file(case("ravens/case3_balanced.json"), Some("ravens-json")).unwrap();
+    let generated_bus = net
+        .sources()
+        .iter()
+        .find(|source| source.name.eq_ignore_ascii_case("source"))
+        .expect("fixture source")
+        .bus
+        .clone();
+
+    let mut renamed_bus = false;
+    for bus in net.buses_mut() {
+        if bus.id.eq_ignore_ascii_case(&generated_bus) {
+            bus.id = "sourcebus".into();
+            renamed_bus = true;
+        }
+    }
+    assert!(renamed_bus, "expected generated source bus {generated_bus}");
+
+    for source in net.sources_mut() {
+        if source.bus.eq_ignore_ascii_case(&generated_bus) {
+            source.bus = "sourcebus".into();
+        }
+    }
+    let mut renamed_line = false;
+    for line in net.lines_mut() {
+        if line.bus_from.eq_ignore_ascii_case(&generated_bus) {
+            line.bus_from = "sourcebus".into();
+            line.name = "feeder_head".into();
+            renamed_line = true;
+        }
+    }
+    assert!(renamed_line, "expected generated source impedance branch");
+
+    let dss = net.emit_value(DistTargetFormat::Dss).text;
+    assert!(
+        dss.lines().any(|line| line.starts_with("New Line.feeder_head ")),
+        "a user-named feeder and source bus must remain explicit after emission: {dss}"
+    );
+}
+
+#[test]
 fn dss_helper_lines_name_the_same_nodes_at_both_ends() {
     // #765: a RAVENS or CIM source has a grounded neutral, so the OpenDSS
     // writer states it as one single phase source per conductor behind a
@@ -436,7 +479,27 @@ fn dss_helper_lines_name_the_same_nodes_at_both_ends() {
         helpers::parse_file(case("ravens/case3_balanced.json"), Some("ravens-json")).unwrap();
     let (_, cim) = to_cim(&ravens);
     for (what, net) in [("ravens", &ravens), ("cim", &cim)] {
-        let dss = net.emit_value(DistTargetFormat::Dss).text;
+        // A retained rating deliberately disables source-impedance folding,
+        // so this regression continues to exercise the split helper-line path.
+        let mut split_path = net.clone();
+        let source_bus = split_path
+            .sources()
+            .iter()
+            .find(|source| source.name.eq_ignore_ascii_case("source"))
+            .expect("fixture source")
+            .bus
+            .clone();
+        let impedance = split_path
+            .lines_mut()
+            .iter_mut()
+            .find(|line| line.bus_from.eq_ignore_ascii_case(&source_bus))
+            .expect("generated source impedance branch");
+        impedance.i_max = Some(vec![100.0; impedance.terminal_map_from.len()]);
+        let dss = split_path.emit_value(DistTargetFormat::Dss).text;
+        assert!(
+            dss.lines().any(|line| line.starts_with("New Line._pio_ideal_")),
+            "{what}: expected the split-source helper line: {dss}"
+        );
         assert!(dss.contains("_pio_ideal_"), "{what}: {dss}");
         let mismatched = lines_with_mismatched_nodes(&dss);
         assert!(mismatched.is_empty(), "{what}: {mismatched:#?}");
