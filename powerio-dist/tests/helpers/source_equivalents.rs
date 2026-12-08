@@ -726,8 +726,7 @@ mod source_node_tests {
     fn primary_generated_source_keeps_its_electrical_bus_identity() {
         let mut net = MulticonductorNetwork::default();
         let bus = "_pio_vsource_source_emf";
-        net.buses_mut()
-            .push(DistBus::new(bus, vec!["1".into()]));
+        net.buses_mut().push(DistBus::new(bus, vec!["1".into()]));
         net.sources_mut().push(VoltageSource::new(
             "source",
             bus,
@@ -735,10 +734,7 @@ mod source_node_tests {
             vec![230.0],
             vec![0.0],
         ));
-        assert_eq!(
-            source_node(&net, &net.sources()[0], "1"),
-            node(bus, "1")
-        );
+        assert_eq!(source_node(&net, &net.sources()[0], "1"), node(bus, "1"));
     }
 
     #[test]
