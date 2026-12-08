@@ -6637,10 +6637,7 @@ mod tests {
                                 "OperationalLimit.OperationalLimitType".into(),
                                 PropValue::Ref("type".into()),
                             ),
-                            (
-                                "CurrentLimit.value".into(),
-                                PropValue::Text("100".into()),
-                            ),
+                            ("CurrentLimit.value".into(), PropValue::Text("100".into())),
                         ],
                     }],
                 })
