@@ -522,7 +522,8 @@ fn source_node(
     // split ideal-source children share one identity across RAVENS/OpenDSS.
     // A standalone one-phase primary stays physical so impedance corruption
     // cannot be hidden by normalization.
-    let split_ideal = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
+    let split_ideal = source.name.to_ascii_lowercase().starts_with("_pio_ideal_")
+        || source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
         || generated_identity
             .as_deref()
             .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
@@ -824,6 +825,52 @@ mod source_node_tests {
         assert_eq!(
             source_node(&dss, &dss.sources()[2], "1"),
             node("_pio_source_emf_source", "3")
+        );
+    }
+
+    #[test]
+    fn split_ideal_phases_on_shared_vsource_bus_share_parent_identity() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "_pio_vsource_source_emf";
+        let mut source_bus =
+            DistBus::new(bus, vec!["1".into(), "2".into(), "3".into(), "0".into()]);
+        source_bus.grounded.push("0".into());
+        net.buses_mut().push(source_bus);
+
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            bus,
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_1",
+            bus,
+            vec!["2".into()],
+            vec![230.0],
+            vec![-std::f64::consts::TAU / 3.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_2",
+            bus,
+            vec!["3".into()],
+            vec![230.0],
+            vec![std::f64::consts::TAU / 3.0],
+        ));
+
+        let identity = "_pio_source_emf_source";
+        assert_eq!(
+            source_node(&net, &net.sources()[0], "1"),
+            node(identity, "1")
+        );
+        assert_eq!(
+            source_node(&net, &net.sources()[1], "2"),
+            node(identity, "2")
+        );
+        assert_eq!(
+            source_node(&net, &net.sources()[2], "3"),
+            node(identity, "3")
         );
     }
 
