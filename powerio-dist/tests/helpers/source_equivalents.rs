@@ -766,10 +766,8 @@ mod source_node_tests {
         // phase-B/C ideal-source helpers on their own generated buses. The
         // parent can also carry a numeric collision suffix.
         let mut dss = MulticonductorNetwork::default();
-        dss.buses_mut().push(DistBus::new(
-            "_pio_vsource_source_emf_1",
-            vec!["1".into()],
-        ));
+        dss.buses_mut()
+            .push(DistBus::new("_pio_vsource_source_emf_1", vec!["1".into()]));
         dss.sources_mut().push(VoltageSource::new(
             "source",
             "_pio_vsource_source_emf_1",
@@ -806,8 +804,14 @@ mod source_node_tests {
         let expected = node("_pio_source_emf_source", "1");
         assert_eq!(source_node(&ravens, &ravens.sources()[0], "1"), expected);
         assert_eq!(source_node(&dss, &dss.sources()[0], "1"), expected);
-        assert_eq!(source_node(&dss, &dss.sources()[1], "2"), node("_pio_source_emf_source", "2"));
-        assert_eq!(source_node(&dss, &dss.sources()[2], "3"), node("_pio_source_emf_source", "3"));
+        assert_eq!(
+            source_node(&dss, &dss.sources()[1], "2"),
+            node("_pio_source_emf_source", "2")
+        );
+        assert_eq!(
+            source_node(&dss, &dss.sources()[2], "3"),
+            node("_pio_source_emf_source", "3")
+        );
     }
 
     #[test]
