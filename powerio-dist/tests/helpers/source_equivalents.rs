@@ -905,18 +905,9 @@ mod source_node_tests {
             vec![std::f64::consts::TAU / 3.0],
         ));
 
-        assert_eq!(
-            source_node(&net, &net.sources()[0], "1"),
-            node(bus, "1")
-        );
-        assert_eq!(
-            source_node(&net, &net.sources()[1], "2"),
-            node(bus, "2")
-        );
-        assert_eq!(
-            source_node(&net, &net.sources()[2], "3"),
-            node(bus, "3")
-        );
+        assert_eq!(source_node(&net, &net.sources()[0], "1"), node(bus, "1"));
+        assert_eq!(source_node(&net, &net.sources()[1], "2"), node(bus, "2"));
+        assert_eq!(source_node(&net, &net.sources()[2], "3"), node(bus, "3"));
     }
 
     #[test]
