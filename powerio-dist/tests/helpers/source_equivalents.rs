@@ -928,10 +928,8 @@ mod source_node_tests {
     fn ravens_emf_bus_keeps_identity_when_cim_splits_phases_into_sources() {
         let mut net = MulticonductorNetwork::default();
         let bus = "_pio_ravens_source_emf";
-        net.buses_mut().push(DistBus::new(
-            bus,
-            vec!["1".into(), "2".into(), "3".into()],
-        ));
+        net.buses_mut()
+            .push(DistBus::new(bus, vec!["1".into(), "2".into(), "3".into()]));
         for (name, terminal, angle) in [
             ("source_A", "1", 0.0),
             ("source_B", "2", -std::f64::consts::TAU / 3.0),
