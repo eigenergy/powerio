@@ -430,7 +430,7 @@ fn split_ideal_source_parent<'a>(
     net: &'a MulticonductorNetwork,
     source: &powerio_dist::VoltageSource,
     terminal: &str,
-) -> Option<&'a powerio_dist::VoltageSource> {
+) -> Option<(&'a powerio_dist::VoltageSource, String)> {
     if !source.name.starts_with("_pio_ideal_")
         || source.terminal_map.len() != 1
         || source.terminal_map[0] != terminal
@@ -476,10 +476,20 @@ fn split_ideal_source_parent<'a>(
     let base = Complex64::from_polar(candidate.v_magnitude[0], candidate.v_angle[0]);
     let phase = Complex64::from_polar(source.v_magnitude[0], source.v_angle[0]);
     let tolerance = 1e-9 * base.norm().max(phase.norm()).max(1.0);
-    [std::f64::consts::TAU / 3.0, -std::f64::consts::TAU / 3.0]
-        .iter()
-        .any(|offset| (phase - base * Complex64::from_polar(1.0, *offset)).norm() <= tolerance)
-        .then_some(*candidate)
+    let (parent_terminal, offset) = [
+        ("2", -std::f64::consts::TAU / 3.0),
+        ("3", std::f64::consts::TAU / 3.0),
+    ]
+    .into_iter()
+    .find(|(_, offset)| {
+        (phase - base * Complex64::from_polar(1.0, *offset)).norm() <= tolerance
+    })?;
+    // A private helper bus numbers its only phase as 1; older split
+    // representations may retain the parent's phase terminal directly.
+    if terminal != "1" && terminal != parent_terminal {
+        return None;
+    }
+    Some((*candidate, parent_terminal.to_owned()))
 }
 
 fn has_split_ideal_children(
@@ -492,7 +502,7 @@ fn has_split_ideal_children(
                 .terminal_map
                 .first()
                 .and_then(|terminal| split_ideal_source_parent(net, candidate, terminal))
-                .is_some_and(|parent| {
+                .is_some_and(|(parent, _)| {
                     parent.name.eq_ignore_ascii_case(&primary.name)
                         && parent.bus.eq_ignore_ascii_case(&primary.bus)
                         && parent.terminal_map == primary.terminal_map
@@ -522,11 +532,18 @@ fn source_node(
         && (source.terminal_map.len() == 3 || has_split_ideal_children(net, source));
     let generated = split_ideal || generated_primary;
     if generated {
-        let identity = split_ideal_source_parent(net, source, terminal).map_or_else(
+        let split_parent = split_ideal_source_parent(net, source, terminal);
+        let identity = split_parent.as_ref().map_or_else(
             || source.name.to_ascii_lowercase(),
-            |parent| parent.name.to_ascii_lowercase(),
+            |(parent, _)| parent.name.to_ascii_lowercase(),
         );
-        node(&format!("_pio_source_emf_{identity}"), &electrical.1)
+        let mapped_terminal = split_parent
+            .as_ref()
+            .map_or(electrical.1.as_str(), |(_, terminal)| terminal.as_str());
+        node(
+            &format!("_pio_source_emf_{identity}"),
+            mapped_terminal,
+        )
     } else {
         electrical
     }
@@ -806,11 +823,11 @@ mod source_node_tests {
         assert_eq!(source_node(&ravens, &ravens.sources()[0], "1"), expected);
         assert_eq!(source_node(&dss, &dss.sources()[0], "1"), expected);
         assert_eq!(
-            source_node(&dss, &dss.sources()[1], "2"),
+            source_node(&dss, &dss.sources()[1], "1"),
             node("_pio_source_emf_source", "2")
         );
         assert_eq!(
-            source_node(&dss, &dss.sources()[2], "3"),
+            source_node(&dss, &dss.sources()[2], "1"),
             node("_pio_source_emf_source", "3")
         );
     }
