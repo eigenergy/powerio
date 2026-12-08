@@ -496,7 +496,7 @@ fn dss_helper_lines_name_the_same_nodes_at_both_ends() {
             .find(|line| line.bus_from.eq_ignore_ascii_case(&source_bus))
             .expect("generated source impedance branch");
         impedance.i_max = Some(vec![100.0; impedance.terminal_map_from.len()]);
-        let dss = split_path.emit_value(DistTargetFormat::Dss).text;
+        let dss = helpers::emit_value(&split_path, DistTargetFormat::Dss).text;
         assert!(
             dss.lines()
                 .any(|line| line.starts_with("New Line._pio_ideal_")),
