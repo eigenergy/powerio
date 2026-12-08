@@ -5877,11 +5877,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(dropped.iter().any(|warning| {
             warning.contains("permanent limit `-1`")
-                && warning.contains("must be positive and finite")
+                && warning.contains("must be nonnegative and finite")
         }));
         assert!(dropped.iter().any(|warning| {
             warning.contains("temporary limit `invalid temporary`")
-                && warning.contains("must be positive and finite")
+                && warning.contains("must be nonnegative and finite")
         }));
         let all_xml = output
             .files
