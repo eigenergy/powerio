@@ -479,6 +479,24 @@ fn split_ideal_source_parent<'a>(
         .then_some(*candidate)
 }
 
+fn has_split_ideal_children(
+    net: &MulticonductorNetwork,
+    primary: &powerio_dist::VoltageSource,
+) -> bool {
+    net.sources().iter().any(|candidate| {
+        candidate.name.starts_with("_pio_ideal_")
+            && candidate
+                .terminal_map
+                .first()
+                .and_then(|terminal| split_ideal_source_parent(net, candidate, terminal))
+                .is_some_and(|parent| {
+                    parent.name.eq_ignore_ascii_case(&primary.name)
+                        && parent.bus.eq_ignore_ascii_case(&primary.bus)
+                        && parent.terminal_map == primary.terminal_map
+                })
+    })
+}
+
 fn source_node(
     net: &MulticonductorNetwork,
     source: &powerio_dist::VoltageSource,
@@ -489,33 +507,16 @@ fn source_node(
         return electrical;
     }
     let generated_identity = generated_source_identity(&source.bus);
-    // Three-phase generated source EMF buses need a shared identity across
-    // RAVENS and OpenDSS. Keep one-phase primary buses physical: the cancelling
-    // pair regression relies on a non-cancelling impedance leaving that source
-    // on its original EMF bus. Split ideal-source helpers always use the parent.
+    // Three-terminal generated sources and one-terminal parents that own
+    // split ideal-source children share one identity across RAVENS/OpenDSS.
+    // A standalone one-phase primary stays physical so impedance corruption
+    // cannot be hidden by normalization.
     let split_ideal = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
         || generated_identity
             .as_deref()
             .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
     let generated_primary = generated_identity.is_some()
-        && (source.terminal_map.len() == 3 || {
-            let mut terminals = BTreeSet::new();
-            let mut count = 0;
-            for candidate in net.sources().iter().filter(|candidate| {
-                candidate.bus.eq_ignore_ascii_case(&source.bus)
-                    && !candidate.name.starts_with("_pio_ideal_")
-                    && candidate.terminal_map.len() == 1
-                    && candidate.v_magnitude.len() == 1
-                    && candidate.v_angle.len() == 1
-            }) {
-                count += 1;
-                terminals.insert(candidate.terminal_map[0].clone());
-            }
-            count == 3
-                && ["1", "2", "3"]
-                    .iter()
-                    .all(|terminal| terminals.contains(*terminal))
-        });
+        && (source.terminal_map.len() == 3 || has_split_ideal_children(net, source));
     let generated = split_ideal || generated_primary;
     if generated {
         let identity = split_ideal_source_parent(net, source, terminal).map_or_else(
@@ -761,21 +762,41 @@ mod source_node_tests {
             ],
         ));
 
-        // OpenDSS represents the same balanced primary source as three
-        // one-terminal sources on its generated EMF bus.
+        // OpenDSS splits the balanced source into a phase-A parent plus
+        // phase-B/C ideal-source helpers on their own generated buses. The
+        // parent can also carry a numeric collision suffix.
         let mut dss = MulticonductorNetwork::default();
         dss.buses_mut().push(DistBus::new(
-            "_pio_vsource_source_emf",
-            vec!["1".into(), "2".into(), "3".into()],
+            "_pio_vsource_source_emf_1",
+            vec!["1".into()],
         ));
-        for (terminal, angle) in [
-            ("1", 0.0),
-            ("2", -std::f64::consts::TAU / 3.0),
-            ("3", std::f64::consts::TAU / 3.0),
+        dss.sources_mut().push(VoltageSource::new(
+            "source",
+            "_pio_vsource_source_emf_1",
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        for (name, bus, terminal, angle) in [
+            (
+                "_pio_ideal_1",
+                "_pio_vsource__pio_ideal_1_emf",
+                "2",
+                -std::f64::consts::TAU / 3.0,
+            ),
+            (
+                "_pio_ideal_2",
+                "_pio_vsource__pio_ideal_2_emf",
+                "3",
+                std::f64::consts::TAU / 3.0,
+            ),
         ] {
+            let mut helper_bus = DistBus::new(bus, vec![terminal.into(), "0".into()]);
+            helper_bus.grounded.push("0".into());
+            dss.buses_mut().push(helper_bus);
             dss.sources_mut().push(VoltageSource::new(
-                "source",
-                "_pio_vsource_source_emf",
+                name,
+                bus,
                 vec![terminal.into()],
                 vec![230.0],
                 vec![angle],
@@ -785,6 +806,8 @@ mod source_node_tests {
         let expected = node("_pio_source_emf_source", "1");
         assert_eq!(source_node(&ravens, &ravens.sources()[0], "1"), expected);
         assert_eq!(source_node(&dss, &dss.sources()[0], "1"), expected);
+        assert_eq!(source_node(&dss, &dss.sources()[1], "2"), node("_pio_source_emf_source", "2"));
+        assert_eq!(source_node(&dss, &dss.sources()[2], "3"), node("_pio_source_emf_source", "3"));
     }
 
     #[test]
