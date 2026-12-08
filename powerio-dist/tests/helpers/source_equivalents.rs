@@ -489,14 +489,16 @@ fn source_node(
         return electrical;
     }
     let generated_identity = generated_source_identity(&source.bus);
-    // Only split ideal-source helper buses collapse onto their parent source.
-    // A primary _pio_vsource_*_emf bus must retain its physical identity:
-    // otherwise a non-cancelling (corrupted) source-impedance branch could be
-    // normalized away by the source-constraint regression.
-    let generated = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
+    // Three-phase generated source EMF buses need a shared identity across
+    // RAVENS and OpenDSS. Keep one-phase primary buses physical: the cancelling
+    // pair regression relies on a non-cancelling impedance leaving that source
+    // on its original EMF bus. Split ideal-source helpers always use the parent.
+    let split_ideal = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
         || generated_identity
             .as_deref()
             .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
+    let generated_primary = source.terminal_map.len() == 3 && generated_identity.is_some();
+    let generated = split_ideal || generated_primary;
     if generated {
         let identity = split_ideal_source_parent(net, source, terminal).map_or_else(
             || source.name.to_ascii_lowercase(),
@@ -720,6 +722,32 @@ mod source_node_tests {
             vec![angle],
         ));
         net
+    }
+
+    #[test]
+    fn three_phase_generated_sources_share_identity_across_importer_prefixes() {
+        let phases = vec!["1".into(), "2".into(), "3".into()];
+        let make = |bus: &str| {
+            let mut net = MulticonductorNetwork::default();
+            net.buses_mut().push(DistBus::new(bus, phases.clone()));
+            net.sources_mut().push(VoltageSource::new(
+                "source",
+                bus,
+                phases.clone(),
+                vec![230.0; 3],
+                vec![
+                    0.0,
+                    -std::f64::consts::TAU / 3.0,
+                    std::f64::consts::TAU / 3.0,
+                ],
+            ));
+            net
+        };
+        let ravens = make("_pio_ravens_source_emf");
+        let dss = make("_pio_vsource_source_emf");
+        let expected = node("_pio_source_emf_source", "1");
+        assert_eq!(source_node(&ravens, &ravens.sources()[0], "1"), expected);
+        assert_eq!(source_node(&dss, &dss.sources()[0], "1"), expected);
     }
 
     #[test]
