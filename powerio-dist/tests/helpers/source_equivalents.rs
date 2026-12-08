@@ -522,11 +522,11 @@ fn source_node(
     // split ideal-source children share one identity across RAVENS/OpenDSS.
     // A standalone one-phase primary stays physical so impedance corruption
     // cannot be hidden by normalization.
-    let split_ideal = source.name.to_ascii_lowercase().starts_with("_pio_ideal_")
-        || source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
-        || generated_identity
-            .as_deref()
-            .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
+    let split_ideal = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
+        || generated_identity.as_deref().is_some_and(|identity| {
+            identity.starts_with("_pio_ideal_")
+                || source.name.to_ascii_lowercase().starts_with("_pio_ideal_")
+        });
     let generated_primary = generated_identity.is_some()
         && (source.terminal_map.len() == 3 || has_split_ideal_children(net, source));
     let generated = split_ideal || generated_primary;
@@ -871,6 +871,51 @@ mod source_node_tests {
         assert_eq!(
             source_node(&net, &net.sources()[2], "3"),
             node(identity, "3")
+        );
+    }
+
+    #[test]
+    fn ideal_named_sources_on_ordinary_bus_keep_physical_identity() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "sourcebus";
+        let mut source_bus =
+            DistBus::new(bus, vec!["1".into(), "2".into(), "3".into(), "0".into()]);
+        source_bus.grounded.push("0".into());
+        net.buses_mut().push(source_bus);
+
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            bus,
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_1",
+            bus,
+            vec!["2".into()],
+            vec![230.0],
+            vec![-std::f64::consts::TAU / 3.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_2",
+            bus,
+            vec!["3".into()],
+            vec![230.0],
+            vec![std::f64::consts::TAU / 3.0],
+        ));
+
+        assert_eq!(
+            source_node(&net, &net.sources()[0], "1"),
+            node(bus, "1")
+        );
+        assert_eq!(
+            source_node(&net, &net.sources()[1], "2"),
+            node(bus, "2")
+        );
+        assert_eq!(
+            source_node(&net, &net.sources()[2], "3"),
+            node(bus, "3")
         );
     }
 
