@@ -497,7 +497,23 @@ fn source_node(
         || generated_identity
             .as_deref()
             .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
-    let generated_primary = source.terminal_map.len() == 3 && generated_identity.is_some();
+    let generated_primary = generated_identity.is_some()
+        && (source.terminal_map.len() == 3
+            || {
+                let mut terminals = BTreeSet::new();
+                let mut count = 0;
+                for candidate in net.sources().iter().filter(|candidate| {
+                    candidate.bus.eq_ignore_ascii_case(&source.bus)
+                        && !candidate.name.starts_with("_pio_ideal_")
+                        && candidate.terminal_map.len() == 1
+                        && candidate.v_magnitude.len() == 1
+                        && candidate.v_angle.len() == 1
+                }) {
+                    count += 1;
+                    terminals.insert(candidate.terminal_map[0].clone());
+                }
+                count == 3 && ["1", "2", "3"].iter().all(|terminal| terminals.contains(*terminal))
+            });
     let generated = split_ideal || generated_primary;
     if generated {
         let identity = split_ideal_source_parent(net, source, terminal).map_or_else(
@@ -727,24 +743,43 @@ mod source_node_tests {
     #[test]
     fn three_phase_generated_sources_share_identity_across_importer_prefixes() {
         let phases = vec!["1".into(), "2".into(), "3".into()];
-        let make = |bus: &str| {
-            let mut net = MulticonductorNetwork::default();
-            net.buses_mut().push(DistBus::new(bus, phases.clone()));
-            net.sources_mut().push(VoltageSource::new(
+        let mut ravens = MulticonductorNetwork::default();
+        ravens
+            .buses_mut()
+            .push(DistBus::new("_pio_ravens_source_emf", phases.clone()));
+        ravens.sources_mut().push(VoltageSource::new(
+            "source",
+            "_pio_ravens_source_emf",
+            phases,
+            vec![230.0; 3],
+            vec![
+                0.0,
+                -std::f64::consts::TAU / 3.0,
+                std::f64::consts::TAU / 3.0,
+            ],
+        ));
+
+        // OpenDSS represents the same balanced primary source as three
+        // one-terminal sources on its generated EMF bus.
+        let mut dss = MulticonductorNetwork::default();
+        dss.buses_mut().push(DistBus::new(
+            "_pio_vsource_source_emf",
+            vec!["1".into(), "2".into(), "3".into()],
+        ));
+        for (terminal, angle) in [
+            ("1", 0.0),
+            ("2", -std::f64::consts::TAU / 3.0),
+            ("3", std::f64::consts::TAU / 3.0),
+        ] {
+            dss.sources_mut().push(VoltageSource::new(
                 "source",
-                bus,
-                phases.clone(),
-                vec![230.0; 3],
-                vec![
-                    0.0,
-                    -std::f64::consts::TAU / 3.0,
-                    std::f64::consts::TAU / 3.0,
-                ],
+                "_pio_vsource_source_emf",
+                vec![terminal.into()],
+                vec![230.0],
+                vec![angle],
             ));
-            net
-        };
-        let ravens = make("_pio_ravens_source_emf");
-        let dss = make("_pio_vsource_source_emf");
+        }
+
         let expected = node("_pio_source_emf_source", "1");
         assert_eq!(source_node(&ravens, &ravens.sources()[0], "1"), expected);
         assert_eq!(source_node(&dss, &dss.sources()[0], "1"), expected);
