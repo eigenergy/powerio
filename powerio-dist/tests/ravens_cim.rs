@@ -441,7 +441,7 @@ fn dss_does_not_fold_a_user_named_source_feeder_into_a_circuit() {
     let mut renamed_bus = false;
     for bus in net.buses_mut() {
         if bus.id.eq_ignore_ascii_case(&generated_bus) {
-            bus.id = "sourcebus".into();
+            bus.id = "user_source_bus".into();
             renamed_bus = true;
         }
     }
@@ -449,13 +449,13 @@ fn dss_does_not_fold_a_user_named_source_feeder_into_a_circuit() {
 
     for source in net.sources_mut() {
         if source.bus.eq_ignore_ascii_case(&generated_bus) {
-            source.bus = "sourcebus".into();
+            source.bus = "user_source_bus".into();
         }
     }
     let mut renamed_line = false;
     for line in net.lines_mut() {
         if line.bus_from.eq_ignore_ascii_case(&generated_bus) {
-            line.bus_from = "sourcebus".into();
+            line.bus_from = "user_source_bus".into();
             line.name = "feeder_head".into();
             renamed_line = true;
         }
