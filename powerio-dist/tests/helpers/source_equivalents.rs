@@ -527,14 +527,28 @@ fn source_node(
             identity.starts_with("_pio_ideal_")
                 || source.name.to_ascii_lowercase().starts_with("_pio_ideal_")
         });
+    // MG-RAVENS keeps its importer-owned EMF bus when CIM expands a
+    // three-phase EnergySource into one source record per phase. Its reserved
+    // namespace is sufficient provenance; OpenDSS one-phase primaries still
+    // require three terminals or matching split-ideal children.
+    let generated_ravens = source.bus.to_ascii_lowercase().starts_with("_pio_ravens_");
     let generated_primary = generated_identity.is_some()
-        && (source.terminal_map.len() == 3 || has_split_ideal_children(net, source));
+        && (generated_ravens
+            || source.terminal_map.len() == 3
+            || has_split_ideal_children(net, source));
     let generated = split_ideal || generated_primary;
     if generated {
         let split_parent = split_ideal_source_parent(net, source, terminal);
         let identity = split_parent.as_ref().map_or_else(
-            || source.name.to_ascii_lowercase(),
-            |(parent, _)| parent.name.to_ascii_lowercase(),
+            || {
+                generated_identity
+                    .clone()
+                    .unwrap_or_else(|| source.name.to_ascii_lowercase())
+            },
+            |(parent, _)| {
+                generated_source_identity(&parent.bus)
+                    .unwrap_or_else(|| parent.name.to_ascii_lowercase())
+            },
         );
         let mapped_terminal = split_parent
             .as_ref()
@@ -908,6 +922,35 @@ mod source_node_tests {
         assert_eq!(source_node(&net, &net.sources()[0], "1"), node(bus, "1"));
         assert_eq!(source_node(&net, &net.sources()[1], "2"), node(bus, "2"));
         assert_eq!(source_node(&net, &net.sources()[2], "3"), node(bus, "3"));
+    }
+
+    #[test]
+    fn ravens_emf_bus_keeps_identity_when_cim_splits_phases_into_sources() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "_pio_ravens_source_emf";
+        net.buses_mut().push(DistBus::new(
+            bus,
+            vec!["1".into(), "2".into(), "3".into()],
+        ));
+        for (name, terminal, angle) in [
+            ("source_A", "1", 0.0),
+            ("source_B", "2", -std::f64::consts::TAU / 3.0),
+            ("source_C", "3", std::f64::consts::TAU / 3.0),
+        ] {
+            net.sources_mut().push(VoltageSource::new(
+                name,
+                bus,
+                vec![terminal.into()],
+                vec![230.0],
+                vec![angle],
+            ));
+        }
+        for (source, terminal) in net.sources().iter().zip(["1", "2", "3"]) {
+            assert_eq!(
+                source_node(&net, source, terminal),
+                node("_pio_source_emf_source", terminal)
+            );
+        }
     }
 
     #[test]
