@@ -6203,17 +6203,8 @@ fn apply_limits_to_targets(
                         continue;
                     }
                 };
-            // A zero is a valid retained bound, but rate_* uses zero as its
-            // unlimited sentinel. Keep it out of the branch-rating projection.
-            if value == 0.0 {
-                warnings.push_as(
-                    &codes::READ_CGMES_FIELD_UNMAPPED,
-                    format!(
-                        "{class} `{limit}` has zero value; retained in LoadingLimits but not used as a branch rating because PowerIO's rate_* zero sentinel means unlimited"
-                    ),
-                );
-                continue;
-            }
+            // BalancedNetwork represents a finite zero thermal bound as 0.0;
+            // positive infinity, not zero, represents an unbounded rating.
             let mva = if class == "CurrentLimit" {
                 powerio_core::electrical::calc_line_apparent_power(
                     kv,
@@ -6586,25 +6577,22 @@ mod tests {
                     &mut branch_warnings,
                 )
                 .unwrap();
-                if accepted && value != "0" {
-                    let expected = powerio_core::electrical::calc_line_apparent_power(
-                        10.0,
-                        value.parse::<f64>().unwrap(),
-                        powerio_core::electrical::SQRT_3,
-                        powerio_core::electrical::ApparentPowerOrder::FactorFirst,
-                    ) / 1000.0;
+                if accepted {
+                    let expected = if value == "0" {
+                        0.0
+                    } else {
+                        powerio_core::electrical::calc_line_apparent_power(
+                            10.0,
+                            value.parse::<f64>().unwrap(),
+                            powerio_core::electrical::SQRT_3,
+                            powerio_core::electrical::ApparentPowerOrder::FactorFirst,
+                        ) / 1000.0
+                    };
                     assert!((branch.rate_a - expected).abs() < 1e-12);
                     assert!(branch_warnings.is_empty());
                 } else {
                     assert_eq!(branch.rate_a, f64::INFINITY);
-                    if value == "0" {
-                        assert!(branch_warnings.iter().any(|warning| {
-                            warning.contains("zero value")
-                                && warning.contains("rate_* zero sentinel means unlimited")
-                        }));
-                    } else {
-                        assert_eq!(branch_warnings.len(), 1);
-                    }
+                    assert_eq!(branch_warnings.len(), 1);
                 }
 
                 let mut warnings = CgmesDiagnostics::new(&codes::READ_CGMES_RECORD_UNMAPPED);
@@ -6619,6 +6607,82 @@ mod tests {
                     assert_eq!(warnings.len(), 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn zero_operational_limit_is_the_tightest_branch_bound() {
+        for (version, kind_property) in [
+            (
+                CgmesVersion::V2_4_15,
+                "entsoe:OperationalLimitType.limitType",
+            ),
+            (CgmesVersion::V3_0, "eu:OperationalLimitType.kind"),
+        ] {
+            let mut store = operational_limit_store(kind_property, "0", None);
+            store
+                .merge(CimDocument {
+                    cim_namespaces: BTreeSet::from(["http://iec.ch/TC57/CIM100#".into()]),
+                    header: None,
+                    objects: vec![CimObject {
+                        class: "CurrentLimit".into(),
+                        id: "positive-limit".into(),
+                        definition: true,
+                        props: vec![
+                            (
+                                "OperationalLimit.OperationalLimitSet".into(),
+                                PropValue::Ref("set".into()),
+                            ),
+                            (
+                                "OperationalLimit.OperationalLimitType".into(),
+                                PropValue::Ref("type".into()),
+                            ),
+                            (
+                                "CurrentLimit.value".into(),
+                                PropValue::Text("100".into()),
+                            ),
+                        ],
+                    }],
+                })
+                .unwrap();
+
+            let mut branch = Branch {
+                name: None,
+                from: BusId(1),
+                to: BusId(2),
+                r: 0.0,
+                x: 0.1,
+                b: 0.0,
+                charging: None,
+                rate_a: f64::INFINITY,
+                rate_b: f64::INFINITY,
+                rate_c: f64::INFINITY,
+                rating_sets: Vec::new(),
+                current_ratings: None,
+                tap: 0.0,
+                shift: 0.0,
+                in_service: true,
+                angmin: -360.0,
+                angmax: 360.0,
+                control: None,
+                solution: None,
+                uid: None,
+                route: None,
+                extras: BTreeMap::new(),
+            };
+            let mut warnings = CgmesDiagnostics::new(&codes::READ_CGMES_FIELD_UNMAPPED);
+            apply_limits_to_targets(
+                &store,
+                &["line"],
+                &mut branch,
+                10.0,
+                version,
+                &mut warnings,
+            )
+            .unwrap();
+
+            assert_eq!(branch.rate_a, 0.0, "{version:?}");
+            assert!(warnings.is_empty(), "{version:?}: {warnings:?}");
         }
     }
 
