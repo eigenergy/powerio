@@ -498,22 +498,24 @@ fn source_node(
             .as_deref()
             .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
     let generated_primary = generated_identity.is_some()
-        && (source.terminal_map.len() == 3
-            || {
-                let mut terminals = BTreeSet::new();
-                let mut count = 0;
-                for candidate in net.sources().iter().filter(|candidate| {
-                    candidate.bus.eq_ignore_ascii_case(&source.bus)
-                        && !candidate.name.starts_with("_pio_ideal_")
-                        && candidate.terminal_map.len() == 1
-                        && candidate.v_magnitude.len() == 1
-                        && candidate.v_angle.len() == 1
-                }) {
-                    count += 1;
-                    terminals.insert(candidate.terminal_map[0].clone());
-                }
-                count == 3 && ["1", "2", "3"].iter().all(|terminal| terminals.contains(*terminal))
-            });
+        && (source.terminal_map.len() == 3 || {
+            let mut terminals = BTreeSet::new();
+            let mut count = 0;
+            for candidate in net.sources().iter().filter(|candidate| {
+                candidate.bus.eq_ignore_ascii_case(&source.bus)
+                    && !candidate.name.starts_with("_pio_ideal_")
+                    && candidate.terminal_map.len() == 1
+                    && candidate.v_magnitude.len() == 1
+                    && candidate.v_angle.len() == 1
+            }) {
+                count += 1;
+                terminals.insert(candidate.terminal_map[0].clone());
+            }
+            count == 3
+                && ["1", "2", "3"]
+                    .iter()
+                    .all(|terminal| terminals.contains(*terminal))
+        });
     let generated = split_ideal || generated_primary;
     if generated {
         let identity = split_ideal_source_parent(net, source, terminal).map_or_else(
