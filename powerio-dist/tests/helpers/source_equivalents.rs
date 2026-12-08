@@ -423,6 +423,9 @@ fn electrical_node(net: &MulticonductorNetwork, bus: &str, terminal: &str) -> No
     node(&bus.id, &terminal)
 }
 
+// Resolve a compiler-generated ideal-source helper back to its unique
+// phase-A parent. OpenDSS may put the helper on a private bus with local node 1
+// or preserve the parent's phase node 2/3; the phasor offset proves the mapping.
 fn split_ideal_source_parent<'a>(
     net: &'a MulticonductorNetwork,
     source: &powerio_dist::VoltageSource,
@@ -431,7 +434,7 @@ fn split_ideal_source_parent<'a>(
     if !source.name.starts_with("_pio_ideal_")
         || source.terminal_map.len() != 1
         || source.terminal_map[0] != terminal
-        || !matches!(terminal.parse::<u32>().ok(), Some(2 | 3))
+        || !matches!(terminal.parse::<u32>().ok(), Some(1 | 2 | 3))
         || source.v_magnitude.len() != 1
         || source.v_angle.len() != 1
         || !source.v_magnitude[0].is_finite()
@@ -775,27 +778,25 @@ mod source_node_tests {
             vec![230.0],
             vec![0.0],
         ));
-        for (name, bus, terminal, angle) in [
+        for (name, bus, angle) in [
             (
                 "_pio_ideal_1",
                 "_pio_vsource__pio_ideal_1_emf",
-                "2",
                 -std::f64::consts::TAU / 3.0,
             ),
             (
                 "_pio_ideal_2",
                 "_pio_vsource__pio_ideal_2_emf",
-                "3",
                 std::f64::consts::TAU / 3.0,
             ),
         ] {
-            let mut helper_bus = DistBus::new(bus, vec![terminal.into(), "0".into()]);
+            let mut helper_bus = DistBus::new(bus, vec!["1".into(), "0".into()]);
             helper_bus.grounded.push("0".into());
             dss.buses_mut().push(helper_bus);
             dss.sources_mut().push(VoltageSource::new(
                 name,
                 bus,
-                vec![terminal.into()],
+                vec!["1".into()],
                 vec![230.0],
                 vec![angle],
             ));
