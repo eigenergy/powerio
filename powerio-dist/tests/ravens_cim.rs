@@ -482,7 +482,7 @@ fn dss_helper_lines_name_the_same_nodes_at_both_ends() {
     for (what, net) in [("ravens", &ravens), ("cim", &cim)] {
         // A retained rating deliberately disables source-impedance folding,
         // so this regression continues to exercise the split helper-line path.
-        let mut split_path = net.clone();
+        let mut split_path = (*net).clone();
         let source_bus = split_path
             .sources()
             .iter()
