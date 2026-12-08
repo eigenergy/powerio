@@ -6668,15 +6668,8 @@ mod tests {
                 extras: BTreeMap::new(),
             };
             let mut warnings = CgmesDiagnostics::new(&codes::READ_CGMES_FIELD_UNMAPPED);
-            apply_limits_to_targets(
-                &store,
-                &["line"],
-                &mut branch,
-                10.0,
-                version,
-                &mut warnings,
-            )
-            .unwrap();
+            apply_limits_to_targets(&store, &["line"], &mut branch, 10.0, version, &mut warnings)
+                .unwrap();
 
             assert_eq!(branch.rate_a, 0.0, "{version:?}");
             assert!(warnings.is_empty(), "{version:?}: {warnings:?}");
