@@ -488,8 +488,15 @@ fn source_node(
     if electrical.0.is_empty() {
         return electrical;
     }
-    let generated = generated_source_identity(&source.bus).is_some()
-        || source.bus.to_ascii_lowercase().starts_with("_pio_ideal_");
+    let generated_identity = generated_source_identity(&source.bus);
+    // Only split ideal-source helper buses collapse onto their parent source.
+    // A primary _pio_vsource_*_emf bus must retain its physical identity:
+    // otherwise a non-cancelling (corrupted) source-impedance branch could be
+    // normalized away by the source-constraint regression.
+    let generated = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
+        || generated_identity
+            .as_deref()
+            .is_some_and(|identity| identity.starts_with("_pio_ideal_"));
     if generated {
         let identity = split_ideal_source_parent(net, source, terminal).map_or_else(
             || source.name.to_ascii_lowercase(),
@@ -713,6 +720,25 @@ mod source_node_tests {
             vec![angle],
         ));
         net
+    }
+
+    #[test]
+    fn primary_generated_source_keeps_its_electrical_bus_identity() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "_pio_vsource_source_emf";
+        net.buses_mut()
+            .push(DistBus::new(bus, vec!["1".into()]));
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            bus,
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        assert_eq!(
+            source_node(&net, &net.sources()[0], "1"),
+            node(bus, "1")
+        );
     }
 
     #[test]
