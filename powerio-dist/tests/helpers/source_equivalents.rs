@@ -481,9 +481,7 @@ fn split_ideal_source_parent<'a>(
         ("3", std::f64::consts::TAU / 3.0),
     ]
     .into_iter()
-    .find(|(_, offset)| {
-        (phase - base * Complex64::from_polar(1.0, *offset)).norm() <= tolerance
-    })?;
+    .find(|(_, offset)| (phase - base * Complex64::from_polar(1.0, *offset)).norm() <= tolerance)?;
     // A private helper bus numbers its only phase as 1; older split
     // representations may retain the parent's phase terminal directly.
     if terminal != "1" && terminal != parent_terminal {
@@ -540,10 +538,7 @@ fn source_node(
         let mapped_terminal = split_parent
             .as_ref()
             .map_or(electrical.1.as_str(), |(_, terminal)| terminal.as_str());
-        node(
-            &format!("_pio_source_emf_{identity}"),
-            mapped_terminal,
-        )
+        node(&format!("_pio_source_emf_{identity}"), mapped_terminal)
     } else {
         electrical
     }
