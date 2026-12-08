@@ -434,7 +434,7 @@ fn split_ideal_source_parent<'a>(
     if !source.name.starts_with("_pio_ideal_")
         || source.terminal_map.len() != 1
         || source.terminal_map[0] != terminal
-        || !matches!(terminal.parse::<u32>().ok(), Some(1 | 2 | 3))
+        || !matches!(terminal.parse::<u32>().ok(), Some(1..=3))
         || source.v_magnitude.len() != 1
         || source.v_angle.len() != 1
         || !source.v_magnitude[0].is_finite()
@@ -476,7 +476,7 @@ fn split_ideal_source_parent<'a>(
     let base = Complex64::from_polar(candidate.v_magnitude[0], candidate.v_angle[0]);
     let phase = Complex64::from_polar(source.v_magnitude[0], source.v_angle[0]);
     let tolerance = 1e-9 * base.norm().max(phase.norm()).max(1.0);
-    let (parent_terminal, offset) = [
+    let (parent_terminal, _) = [
         ("2", -std::f64::consts::TAU / 3.0),
         ("3", std::f64::consts::TAU / 3.0),
     ]
