@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- OpenDSS emission folds isolated MG-RAVENS source impedance into a native Circuit only when the generated bus/branch identity matches.
+
 - XIIDM/JIIDM emission rejects duplicate document-global equipment identifiers, including boundary, tie-line, and DC equipment records.
 
 - OpenDSS emission bounds stashed phase counts to the available terminal map and reports invalid counts instead of emitting an overflowing conductor count.
