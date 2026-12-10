@@ -2390,6 +2390,7 @@ dependencies = [
  "powerio-prob",
  "powerio-tnd",
  "powerio-tx",
+ "powerio-water",
  "rusqlite",
  "schemars",
  "serde",
@@ -2600,6 +2601,16 @@ dependencies = [
  "serde_json",
  "sqlite-wasm-rs",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "powerio-water"
+version = "0.12.5"
+dependencies = [
+ "powerio-core",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

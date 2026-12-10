@@ -819,6 +819,50 @@ fn emit_geo_layer(
     )
 }
 
+/// Emit a water network as EPANET `.inp`: the retained source bytes when the
+/// module still holds the `.inp` it was parsed from, else the canonical text.
+fn emit_water_network(
+    module: &PioModule<PioValue>,
+    network: &powerio_water::WaterNetwork,
+    format: &str,
+    destination: Destination,
+) -> Result<EmitResult, Error> {
+    if !powerio_water::is_inp_token(format) {
+        return Err(if known_format_name(format) {
+            Error::new(
+                &codes::REQUEST_EMIT_UNSUPPORTED_VALUE_TYPE,
+                format!(
+                    "{format} states a grid case, not powerio.WaterNetwork; write a water network as `{}`",
+                    powerio_water::EPANET_INP
+                ),
+            )
+        } else {
+            unknown_format(format)
+        });
+    }
+    let retained = module.source().and_then(|source| {
+        source
+            .format()
+            .is_some_and(|f| f.as_str() == powerio_water::EPANET_INP)
+            .then(|| source.primary_buffer().ok())
+            .flatten()
+            .map(|buffer| buffer.bytes().to_vec())
+    });
+    let (fidelity, bytes) = match retained {
+        Some(bytes) => (powerio_core::Fidelity::ExactSameFormat, bytes),
+        None => (
+            powerio_core::Fidelity::Canonical,
+            powerio_water::inp::write_inp(network).into_bytes(),
+        ),
+    };
+    let artifact = powerio_core::MemoryArtifact::new(
+        powerio_core::ArtifactPath::new("network.inp")
+            .expect("static name is a valid artifact path"),
+        bytes,
+    );
+    destination.__commit_artifacts(false, fidelity, vec![artifact], Vec::new())
+}
+
 /// The three PSS/E contingency analysis files that a module value can be, or
 /// `None` for every other value.
 fn contingency_file_of_value(value: &PioValue) -> Option<crate::ContingencyFile> {
@@ -1251,6 +1295,10 @@ fn emit_dynamic(
 
     if let PioValue::GeoLayer(layer) = &module.value() {
         return emit_geo_layer(layer, format, destination);
+    }
+
+    if let PioValue::WaterNetwork(network) = &module.value() {
+        return emit_water_network(module, network, format, destination);
     }
 
     if let Some(kind) = contingency_file_of_value(module.value()) {
