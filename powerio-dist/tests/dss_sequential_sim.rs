@@ -184,6 +184,27 @@ fn unsupported_sequences_and_missing_references_report_locations() {
             "new monitor.m1 element=load.l1 terminal=1\nset mode=daily controlmode=off\nsolve\n",
             "SIM_READINESS.OBSERVATION.NATIVE_METER_UNSUPPORTED",
         ),
+        (
+            // Only `Clear` resets the Solve history; a second circuit after
+            // a Solve is a post-Solve mutation, and two circuits never import.
+            "set mode=daily controlmode=off\nsolve\n\
+             new circuit.b basekv=0.4156921938 pu=1.0 phases=3 bus1=src2.1.2.3\n\
+             set mode=daily controlmode=off\nsolve\n",
+            "second `New Circuit` without `Clear`",
+        ),
+        (
+            "new circuit.b basekv=0.4156921938 pu=1.0 phases=3 bus1=src2.1.2.3\n\
+             set mode=daily controlmode=off\nsolve\n",
+            "second `New Circuit` without `Clear`",
+        ),
+        (
+            "edit load.l1 xfkva=100 allocationfactor=0.5\nset mode=daily controlmode=off\nsolve\n",
+            "SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED",
+        ),
+        (
+            "edit load.l1 kwh=7200 kwhdays=30\nset mode=daily controlmode=off\nsolve\n",
+            "SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED",
+        ),
     ] {
         let deck = format!(
             "new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n\
@@ -272,4 +293,29 @@ Plot Profile
             "verb={mutating_verb}"
         );
     }
+}
+
+#[test]
+fn clear_resets_solve_history_and_the_circuit() {
+    let deck = "\
+new circuit.a basekv=0.4156921938 pu=1.0 phases=3 bus1=srca.1.2.3
+new load.la phases=1 bus1=srca.1 kv=0.24 kw=50 kvar=20 model=1
+set mode=daily controlmode=off
+solve
+clear
+new circuit.b basekv=0.4156921938 pu=1.0 phases=3 bus1=srcb.1.2.3
+new load.lb phases=1 bus1=srcb.1 kv=0.24 kw=30 kvar=10 model=1
+set mode=daily controlmode=off number=2
+solve
+";
+    let src = Source::from_memory("clear.dss", deck.as_bytes()).unwrap();
+    let (sim, _) = extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap();
+    assert_eq!(sim.step_count, 2);
+    let loads: Vec<&str> = sim
+        .network
+        .loads()
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(loads, ["lb"]);
 }

@@ -514,6 +514,13 @@ pub fn extract_dss_simulation(
         );
     }
 
+    if let Some(location) = &raw.repeated_circuit {
+        return Err(sim_err(format!(
+            "{location}: a second `New Circuit` without `Clear` is unsupported; the restricted importer reads one circuit"
+        ))
+        .with_source(source.clone()));
+    }
+
     // Check ordered command sequence and replay simulation options.
     let mut state = OrderedOptionState::default();
     let mut solve_location: Option<String> = None;

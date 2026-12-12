@@ -2434,14 +2434,89 @@ fn validate_monitored_set(set: &powerio_tx::MonitoredSet) -> Result<(), String> 
     Ok(())
 }
 
+/// Applies the decode time bounds of a sequential simulation before encoding,
+/// so every document `serialize` writes is one `deserialize` reads back.
+fn validate_mc_sequential_simulation(sim: &McSequentialSimulation) -> Result<(), String> {
+    fn identifier(what: &str, value: &str) -> Result<(), String> {
+        if value.len() > limits::MAX_IDENTIFIER_BYTES {
+            return Err(format!(
+                "sequential simulation {what} is {} bytes, over the {} byte identifier limit",
+                value.len(),
+                limits::MAX_IDENTIFIER_BYTES
+            ));
+        }
+        Ok(())
+    }
+    fn entries(what: &str, len: usize, max: usize) -> Result<(), String> {
+        if len > max {
+            return Err(format!(
+                "sequential simulation {what} hold {len} entries, over the {max} entry limit"
+            ));
+        }
+        Ok(())
+    }
+    let collection = |what: &str, len: usize| entries(what, len, MAX_STORED_COLLECTION_ENTRIES);
+    let samples = |what: &str, len: usize| entries(what, len, MAX_STORED_PROFILE_POINTS);
+
+    collection("load profiles", sim.load_profiles.len())?;
+    collection("growth profiles", sim.growth_profiles.len())?;
+    collection("bindings", sim.bindings.len())?;
+    collection("observations", sim.observations.len())?;
+    for profile in &sim.load_profiles {
+        identifier("load profile name", &profile.name)?;
+        samples("load profile P samples", profile.p.len())?;
+        if let Some(q) = &profile.q {
+            samples("load profile Q samples", q.len())?;
+        }
+        if let McProfileSchedule::ExplicitHours { hours } = &profile.schedule {
+            samples("load profile hours", hours.len())?;
+        }
+    }
+    for profile in &sim.growth_profiles {
+        identifier("growth profile name", &profile.name)?;
+        collection("growth profile years", profile.years.len())?;
+        samples("growth profile multipliers", profile.multipliers.len())?;
+    }
+    for binding in &sim.bindings {
+        identifier("binding load name", &binding.load)?;
+        for profile in [
+            &binding.daily_profile,
+            &binding.yearly_profile,
+            &binding.duty_profile,
+            &binding.growth_profile,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            identifier("binding profile reference", profile)?;
+        }
+    }
+    identifier("compatibility engine", &sim.settings.compatibility_engine)?;
+    for observation in &sim.observations {
+        let len = match observation {
+            McObservationRequest::TerminalVoltages { terminals } => terminals.len(),
+            McObservationRequest::SourcePowers { sources: names }
+            | McObservationRequest::LoadPowers { loads: names }
+            | McObservationRequest::LineFlows { lines: names }
+            | McObservationRequest::TransformerFlows {
+                transformers: names,
+            } => names.len(),
+            McObservationRequest::AllTerminalVoltages
+            | McObservationRequest::SummaryEnergyAndLosses => 0,
+        };
+        collection("observation targets", len)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn validate_value(value: &StoredValue) -> Result<(), String> {
     match value {
         StoredValue::BalancedNetwork(_)
         | StoredValue::MulticonductorNetwork(_)
         | StoredValue::AcScucInstance(_)
-        | StoredValue::AcScucSolution(_)
-        | StoredValue::McSequentialSimulation(_) => Ok(()),
+        | StoredValue::AcScucSolution(_) => Ok(()),
+        StoredValue::McSequentialSimulation(sim) => validate_mc_sequential_simulation(sim),
         StoredValue::GeoLayer(layer) => validate_geo_layer(layer),
         StoredValue::ContingencySet(set) => validate_contingency_set(set),
         StoredValue::SubsystemSet(set) => validate_subsystem_set(set),

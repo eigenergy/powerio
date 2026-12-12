@@ -632,3 +632,216 @@ Sample
         }
     }
 }
+
+fn import_deck(name: &str, deck: &str) -> powerio::PioModule<McSequentialSimulation> {
+    let source = Source::from_memory(name, deck.as_bytes())
+        .unwrap()
+        .with_format(FormatId::new("dss").unwrap());
+    import_dss_sequential_simulation(source).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn assert_load_steps(sim: &McSequentialSimulation, expected_steps: &[&[(&str, f64, f64)]]) {
+    assert_eq!(sim.settings().step_count as usize, expected_steps.len());
+    for (step_idx, expected_loads) in expected_steps.iter().enumerate() {
+        let sched = sim.step_schedule(step_idx as u64).unwrap();
+        let evaluated = sim.evaluate_loads_at(sched.sample_time).unwrap();
+        for &(name, exp_p, exp_q) in *expected_loads {
+            let (p, q) = evaluated
+                .iter()
+                .filter(|b| b.branch.load() == name)
+                .fold((0.0_f64, 0.0_f64), |(p, q), b| (p + b.p_w, q + b.q_var));
+            assert!(
+                (p - exp_p).abs() < 1e-6,
+                "step {step_idx} {name} P: got {p}, expected {exp_p}"
+            );
+            assert!(
+                (q - exp_q).abs() < 1e-6,
+                "step {step_idx} {name} Q: got {q}, expected {exp_q}"
+            );
+        }
+    }
+}
+
+const R2_BASE_CIRCUIT: &str = "\
+Clear
+var @n=2
+New Circuit.r2 basekv=12.47 pu=1.0 phases=3 bus1=src r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001
+New Line.l1 bus1=src.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001 length=0.001 units=km
+New LoadShape.s1 npts=4 interval=1 mult=(0.5 0.8 1.1 0.7)
+New LoadShape.s2 npts=4 interval=1 mult=(1.2 1.5 0.9 0.6)
+New LoadShape.s3 npts=4 interval=1 mult=(0.3 0.4 0.2 0.1)
+New Load.twice bus1=b1.1.0 phases=1 conn=wye kv=7.2 kw=10 kvar=4 vminpu=0.8 vmaxpu=1.2 daily=s1
+Edit Load.twice daily=s2
+New Load.plain bus1=b1.2.0 phases=1 conn=wye kv=7.2 kw=12 kvar=5 vminpu=0.8 vmaxpu=1.2
+New Load.copy bus1=b1.3.0 phases=1 conn=wye kv=7.2 kw=6 kvar=2 vminpu=0.8 vmaxpu=1.2 daily=s3 yearly=s3 status=fixed
+Edit Load.copy like=plain
+Set voltagebases=(12.47)
+CalcVoltageBases
+";
+
+#[test]
+fn j01_repeated_daily_like_defaults_and_scanner_vars_match_opendss_capi_0145() {
+    // Pinned against `DSS C-API 0.14.5`:
+    // - `daily=` seeds `YearlyShapeObj` only while it is nil, so after
+    //   `daily=s1` and `Edit daily=s2` the Yearly shape stays `s1`.
+    // - `Load.MakeLike` copies the source's shapes and status even when the
+    //   source never set them: `copy` drops `s3` and `status=fixed`.
+    // - `@var` RPN expressions in `Set` and inline `Solve` options resolve
+    //   against the script's variable table (`number=(@n 1 +)` is 3).
+    let module = import_deck(
+        "r2_yearly.dss",
+        &format!(
+            "{R2_BASE_CIRCUIT}Set mode=yearly stepsize=1h number=(@n 1 +) %growth=0 controlmode=off\nSolve\n"
+        ),
+    );
+    let sim = module.value();
+    let binding = |name: &str| {
+        sim.bindings()
+            .iter()
+            .find(|b| b.load == name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
+    assert_eq!(binding("twice").daily_profile.as_deref(), Some("s2"));
+    assert_eq!(binding("twice").yearly_profile.as_deref(), Some("s1"));
+    let copy = binding("copy");
+    assert_eq!(copy.daily_profile, None);
+    assert_eq!(copy.yearly_profile, None);
+    assert_eq!(copy.duty_profile, None);
+    assert_eq!(copy.status, powerio::McLoadStatus::Variable);
+    assert!(copy.enabled);
+
+    assert_load_steps(
+        sim,
+        &[
+            &[
+                ("twice", 5_000.0, 2_000.0),
+                ("plain", 12_000.0, 5_000.0),
+                ("copy", 12_000.0, 5_000.0),
+            ],
+            &[
+                ("twice", 8_000.0, 3_200.0),
+                ("plain", 12_000.0, 5_000.0),
+                ("copy", 12_000.0, 5_000.0),
+            ],
+            &[
+                ("twice", 11_000.0, 4_400.0),
+                ("plain", 12_000.0, 5_000.0),
+                ("copy", 12_000.0, 5_000.0),
+            ],
+        ],
+    );
+
+    // Inline `Solve` options see the same variable table: `number=(@n 2 *)`.
+    let module = import_deck(
+        "r2_daily.dss",
+        &format!(
+            "{R2_BASE_CIRCUIT}Set mode=daily stepsize=1h controlmode=off\nSolve number=(@n 2 *)\n"
+        ),
+    );
+    assert_load_steps(
+        module.value(),
+        &[
+            &[("twice", 12_000.0, 4_800.0), ("copy", 12_000.0, 5_000.0)],
+            &[("twice", 15_000.0, 6_000.0), ("copy", 12_000.0, 5_000.0)],
+            &[("twice", 9_000.0, 3_600.0), ("copy", 12_000.0, 5_000.0)],
+            &[("twice", 6_000.0, 2_400.0), ("copy", 12_000.0, 5_000.0)],
+        ],
+    );
+}
+
+#[test]
+fn j01_load_nominal_power_spec_types_3_and_4_are_refused() {
+    // Pinned against `DSS C-API 0.14.5`: these loads do not run at the
+    // default 10 kW. `xfkva=100 allocationfactor=0.5 pf=0.8` runs at
+    // 44 kW / 33 kvar, `kwh=7200 kwhdays=30 cfactor=4 pf=0.8` at
+    // 40 kW / 30 kvar, and `cfactor=4 pf=0.8` alone at 0 kW. The
+    // sequential subset does not evaluate spec types 3 and 4, so it refuses
+    // them rather than import the default kW.
+    for props in [
+        "xfkva=100 allocationfactor=0.5 pf=0.8",
+        "allocationfactor=0.5 pf=0.8",
+        "kwh=7200 kwhdays=30 cfactor=4 pf=0.8",
+        "cfactor=4 pf=0.8",
+    ] {
+        let deck = format!(
+            "Clear\n\
+             New Circuit.c basekv=12.47 pu=1.0 phases=3 bus1=src\n\
+             New Load.ld bus1=src.1 phases=1 conn=wye kv=7.2 {props} vminpu=0.8 vmaxpu=1.2\n\
+             Set mode=daily stepsize=1h number=1 controlmode=off\nSolve\n"
+        );
+        let source = Source::from_memory("spec.dss", deck.into_bytes())
+            .unwrap()
+            .with_format(FormatId::new("dss").unwrap());
+        let err = import_dss_sequential_simulation(source).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED"),
+            "{props}: {err}"
+        );
+    }
+}
+
+#[test]
+fn dss_emission_of_a_simulation_projects_the_network_for_any_file_layout() {
+    // A one-buffer deck carries a declared `dss` source; emission still
+    // writes the network-only projection rather than echo the script.
+    let module = import_deck(
+        "one_file.dss",
+        &format!("{J01_BASE_CIRCUIT}Set mode=yearly stepsize=1h number=2 controlmode=off\nSolve\n"),
+    );
+    let emitted = emit(&module, "dss", Destination::memory("out.dss").unwrap()).unwrap();
+    assert!(
+        emitted
+            .diagnostics()
+            .iter()
+            .any(|d| d.code() == "EMIT.CALCULATION.DATA_OMITTED"),
+        "{:?}",
+        emitted.diagnostics()
+    );
+    let EmittedOutput::Memory { artifacts } = emitted.output() else {
+        panic!("expected memory artifact");
+    };
+    let text = std::str::from_utf8(artifacts[0].bytes()).unwrap();
+    let lower = text.to_ascii_lowercase();
+    for absent in [
+        "loadshape",
+        "growthshape",
+        "growth=",
+        "daily=",
+        "yearly=",
+        "duty=",
+    ] {
+        assert!(
+            !lower.contains(absent),
+            "`{absent}` in emitted deck:\n{text}"
+        );
+    }
+    assert!(lower.contains("new load.wye3"), "{text}");
+    assert!(lower.contains("set mode=snapshot"), "{text}");
+}
+
+#[test]
+fn serialize_refuses_simulation_identifiers_deserialize_would_reject() {
+    let module = import_deck(
+        "ident.dss",
+        &format!("{J01_BASE_CIRCUIT}Set mode=daily stepsize=1h number=1 controlmode=off\nSolve\n"),
+    );
+    let sim = module.value();
+    let long = McSequentialSimulation::new(
+        sim.network().clone(),
+        sim.load_profiles().to_vec(),
+        sim.growth_profiles().to_vec(),
+        sim.bindings().to_vec(),
+        sim.settings()
+            .clone()
+            .with_compatibility_engine("x".repeat(65_537)),
+        sim.observations().to_vec(),
+    )
+    .unwrap();
+    let err = serialize(
+        &powerio::PioModule::new(long),
+        Destination::memory("sim.pio.json").unwrap(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("compatibility engine"), "{err}");
+}

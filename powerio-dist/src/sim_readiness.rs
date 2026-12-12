@@ -697,12 +697,39 @@ fn classify_untyped_object(
     ));
 }
 
+/// DSS load properties that select nominal power spec types 3 and 4.
+const LOAD_NOMINAL_POWER_UNSUPPORTED: [&str; 5] =
+    ["xfkva", "allocationfactor", "kwh", "kwhdays", "cfactor"];
+
 fn qualify_load_law(
     load: &DistLoad,
     policy: LoadLawQualificationPolicy,
     findings: &mut Vec<SimulationCapabilityFinding>,
 ) {
     let comp = ComponentId::new("load", &load.name).ok();
+    // DSS load spec types 3 (`xfkva`/`allocationfactor`) and 4
+    // (`kwh`/`kwhdays`/`cfactor`) recompute the nominal kW in
+    // `Load.RecalcElementData`; the decoded `p_nom`/`q_nom` ignore them, so
+    // the load would run at its default kW.
+    let unsupported: Vec<&str> = LOAD_NOMINAL_POWER_UNSUPPORTED
+        .iter()
+        .copied()
+        .filter(|key| load.extras.contains_key(*key))
+        .collect();
+    if !unsupported.is_empty() {
+        findings.push(SimulationCapabilityFinding::new(
+            ReadinessSeverity::Blocker,
+            "SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED",
+            comp,
+            format!(
+                "load `{}` specifies its nominal power through `{}`, which the sequential subset does not evaluate",
+                load.name,
+                unsupported.join("`, `")
+            ),
+            Some("state the load's nominal power with kw= and kvar=, pf=, or kva=".into()),
+        ));
+        return;
+    }
     let branches = load.p_nom.len();
     let v_nom = load.voltage_model.v_nom();
     let valid_v_nom = v_nom.len() == branches && v_nom.iter().all(|v| v.is_finite() && *v > 0.0);

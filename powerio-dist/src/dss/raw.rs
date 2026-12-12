@@ -247,6 +247,9 @@ pub struct RawDss {
     load_sim: BTreeMap<usize, static_loads::RawLoadSimBinding>,
     pub(super) sim_events: Vec<super::sim::RawSimEvent>,
     solve_seen: bool,
+    /// Where a second `New Circuit` appeared without an intervening
+    /// `Clear`; the sequential importer refuses such scripts.
+    pub(super) repeated_circuit: Option<String>,
     /// AutoTrans MakeLike copies derived winding state not reconstructed yet.
     pub(super) autotrans_copies: std::collections::BTreeSet<String>,
     /// Capacitor MakeLike copies connection and step state not reconstructed yet.
@@ -782,10 +785,13 @@ impl<L: Loader> Executor<'_, L> {
                             }
                             let key_lc = p.name.unwrap_or_default().to_ascii_lowercase();
                             self.raw.option_assignment(&mut position, &key_lc, &p.value);
+                            // The scanner owns the variable table while a
+                            // script runs, so `@var` expressions resolve
+                            // against it rather than the empty `raw.vars`.
                             inline_options.push(super::sim::InlineSolveOption::capture(
                                 position,
                                 &p.value,
-                                &self.raw.vars,
+                                scan.vars().unwrap_or(&self.raw.vars),
                             ));
                         }
                         self.raw.solve_seen = true;
@@ -997,11 +1003,27 @@ impl<L: Loader> Executor<'_, L> {
             // remaining properties edit that source. Its defaults (bus1 =
             // sourcebus etc.) stay implicit here so the reader can tell
             // written values from materialized defaults.
+            if self.raw.circuit_name.is_some() {
+                // Only `Clear` resets the simulation history: a second
+                // circuit keeps the first one's objects in this reader, so
+                // its Solve and option events stay on record for the
+                // sequential importer to refuse.
+                let location = ctx(format!("New Circuit.{name}"));
+                if self.raw.solve_seen {
+                    self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                        command: format!("New Circuit.{name}"),
+                        location: location.clone(),
+                    });
+                }
+                self.raw.repeated_circuit.get_or_insert(location);
+            } else {
+                // Options set before any circuit exists have no active
+                // circuit to apply to.
+                self.raw.sim_events.clear();
+            }
             self.raw.circuit_name = Some(name);
             self.raw.frequency.new_circuit();
             self.raw.solution_mode = super::solution_mode::SolutionMode::default();
-            self.raw.sim_events.clear();
-            self.raw.solve_seen = false;
             let idx = self.make_object("vsource", "source".into());
             self.consume_and_apply(idx, scan, ctx);
             return;
@@ -1325,8 +1347,10 @@ impl<L: Loader> Executor<'_, L> {
             let name = p.name.unwrap_or_default().to_ascii_lowercase();
             if self.raw.charge_preserved() {
                 self.raw.option_assignment(&mut position, &name, &p.value);
-                let f64_val = p.value.to_f64(Some(&self.raw.vars)).ok();
-                let vec_val = p.value.to_vector(Some(&self.raw.vars)).ok();
+                // `@var` expressions resolve against the scanner's table.
+                let vars = scan.vars().unwrap_or(&self.raw.vars);
+                let f64_val = p.value.to_f64(Some(vars)).ok();
+                let vec_val = p.value.to_vector(Some(vars)).ok();
                 self.raw
                     .sim_events
                     .push(super::sim::RawSimEvent::SetOption {

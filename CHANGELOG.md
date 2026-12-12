@@ -19,6 +19,10 @@
 - OpenDSS `Load` records now evaluate `kva=` specifications (`kW = kva * |pf|`)
   during static `parse` as well as sequential simulation import (#818).
 
+- Canonical OpenDSS output omits a load's `growth=` reference with
+  `EMIT.DSS.EXTRAS_DROPPED`, as it already does for `daily=`, `yearly=`, and
+  `duty=`, since GrowthShape objects are not regenerated (#818).
+
 ## 0.12.5
 
 - Surge JSON output gives parallel branches distinct circuits. Every branch

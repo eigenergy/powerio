@@ -15,7 +15,6 @@ pub(in crate::dss) enum RawLoadStatus {
 pub(in crate::dss) struct RawLoadSimBinding {
     pub daily: Option<String>,
     pub yearly: Option<String>,
-    pub yearly_explicit: bool,
     pub duty: Option<String>,
     pub growth: Option<String>,
     pub status: RawLoadStatus,
@@ -28,7 +27,6 @@ impl Default for RawLoadSimBinding {
         Self {
             daily: None,
             yearly: None,
-            yearly_explicit: false,
             duty: None,
             growth: None,
             status: RawLoadStatus::Variable,
@@ -42,7 +40,6 @@ impl RawLoadSimBinding {
     pub fn make_like(&mut self, source: &Self) {
         self.daily.clone_from(&source.daily);
         self.yearly.clone_from(&source.yearly);
-        self.yearly_explicit = source.yearly_explicit;
         self.duty.clone_from(&source.duty);
         self.growth.clone_from(&source.growth);
         self.status = source.status;
@@ -170,28 +167,26 @@ impl<L: Loader> Executor<'_, L> {
                             .contains_key(&("loadshape".into(), lower.clone())));
                 let load_name = self.raw.objects[index].name.clone();
                 let entry = self.raw.load_sim.entry(index).or_default();
-                if !exists {
-                    if entry.invalid_reference.is_none() {
-                        entry.invalid_reference = Some(ctx(format!(
-                            "load `{load_name}`: {key} references missing LoadShape `{trimmed}` at assignment (native error 401)"
-                        )));
-                    }
-                    return;
+                if !exists && entry.invalid_reference.is_none() {
+                    entry.invalid_reference = Some(ctx(format!(
+                        "load `{load_name}`: {key} references missing LoadShape `{trimmed}` at assignment (native error 401)"
+                    )));
                 }
+                // DSS C-API 0.14.5 stores the failed lookup (nil) before it
+                // raises error 401, so a missing reference clears the binding.
+                let shape = exists.then_some(lower);
                 match key {
                     "daily" => {
-                        entry.daily = Some(lower.clone());
-                        if !entry.yearly_explicit {
-                            entry.yearly = Some(lower);
+                        // Daily seeds Yearly only while no Yearly shape is
+                        // bound (`YearlyShapeObj = nil`), whether that shape
+                        // was written or inherited from an earlier `daily=`.
+                        if entry.yearly.is_none() {
+                            entry.yearly.clone_from(&shape);
                         }
+                        entry.daily = shape;
                     }
-                    "yearly" => {
-                        entry.yearly = Some(lower);
-                        entry.yearly_explicit = true;
-                    }
-                    "duty" => {
-                        entry.duty = Some(lower);
-                    }
+                    "yearly" => entry.yearly = shape,
+                    "duty" => entry.duty = shape,
                     _ => unreachable!(),
                 }
             }
@@ -286,9 +281,11 @@ impl<L: Loader> Executor<'_, L> {
                 .or_default()
                 .make_like(&power);
         }
-        if let Some(sim) = self.raw.load_sim.get(&source).cloned() {
-            self.raw.load_sim.entry(target).or_default().make_like(&sim);
-        }
+        // `Load.MakeLike` copies the source's shapes, status, and growth even
+        // when the source never set them, so a source without recorded
+        // simulation properties resets the target to the defaults.
+        let sim = self.raw.load_sim.get(&source).cloned().unwrap_or_default();
+        self.raw.load_sim.entry(target).or_default().make_like(&sim);
         if let Some(shape) = self.raw.load_shapes.get(&source).cloned() {
             self.raw
                 .load_shapes
