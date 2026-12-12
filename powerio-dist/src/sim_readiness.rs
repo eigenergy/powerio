@@ -701,33 +701,45 @@ fn classify_untyped_object(
 const LOAD_NOMINAL_POWER_UNSUPPORTED: [&str; 5] =
     ["xfkva", "allocationfactor", "kwh", "kwhdays", "cfactor"];
 
+/// Blocks a load whose nominal power selects DSS spec type 3
+/// (`xfkva`/`allocationfactor`) or 4 (`kwh`/`kwhdays`/`cfactor`).
+/// `Load.RecalcElementData` recomputes the nominal kW from them, while the
+/// decoded `p_nom`/`q_nom` ignore them, so the load would run at its
+/// default kW. Returns whether the load passed.
+fn qualify_load_nominal_power(
+    load: &DistLoad,
+    comp: Option<&ComponentId>,
+    findings: &mut Vec<SimulationCapabilityFinding>,
+) -> bool {
+    let unsupported: Vec<&str> = LOAD_NOMINAL_POWER_UNSUPPORTED
+        .iter()
+        .copied()
+        .filter(|key| load.extras.contains_key(*key))
+        .collect();
+    if unsupported.is_empty() {
+        return true;
+    }
+    findings.push(SimulationCapabilityFinding::new(
+        ReadinessSeverity::Blocker,
+        "SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED",
+        comp.cloned(),
+        format!(
+            "load `{}` specifies its nominal power through `{}`, which the sequential subset does not evaluate",
+            load.name,
+            unsupported.join("`, `")
+        ),
+        Some("state the load's nominal power with kw= and kvar=, pf=, or kva=".into()),
+    ));
+    false
+}
+
 fn qualify_load_law(
     load: &DistLoad,
     policy: LoadLawQualificationPolicy,
     findings: &mut Vec<SimulationCapabilityFinding>,
 ) {
     let comp = ComponentId::new("load", &load.name).ok();
-    // DSS load spec types 3 (`xfkva`/`allocationfactor`) and 4
-    // (`kwh`/`kwhdays`/`cfactor`) recompute the nominal kW in
-    // `Load.RecalcElementData`; the decoded `p_nom`/`q_nom` ignore them, so
-    // the load would run at its default kW.
-    let unsupported: Vec<&str> = LOAD_NOMINAL_POWER_UNSUPPORTED
-        .iter()
-        .copied()
-        .filter(|key| load.extras.contains_key(*key))
-        .collect();
-    if !unsupported.is_empty() {
-        findings.push(SimulationCapabilityFinding::new(
-            ReadinessSeverity::Blocker,
-            "SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED",
-            comp,
-            format!(
-                "load `{}` specifies its nominal power through `{}`, which the sequential subset does not evaluate",
-                load.name,
-                unsupported.join("`, `")
-            ),
-            Some("state the load's nominal power with kw= and kvar=, pf=, or kva=".into()),
-        ));
+    if !qualify_load_nominal_power(load, comp.as_ref(), findings) {
         return;
     }
     let branches = load.p_nom.len();
