@@ -310,6 +310,7 @@ pub enum PioValue {
     AcOtsInstance(powerio_prob::AcOtsInstance),
     McAcPfInstance(powerio_prob::McAcPfInstance),
     McAcOpfInstance(powerio_prob::McAcOpfInstance),
+    McSequentialSimulation(powerio_prob::McSequentialSimulation),
     LinDist3FlowPfInstance(powerio_prob::LinDist3FlowPfInstance),
     LinDist3FlowOpfInstance(powerio_prob::LinDist3FlowOpfInstance),
     AcScucInstance(powerio_prob::AcScucInstance),
@@ -351,6 +352,7 @@ impl PioValue {
             Self::AcOtsInstance(_) => "powerio.AcOtsInstance",
             Self::McAcPfInstance(_) => "powerio.McAcPfInstance",
             Self::McAcOpfInstance(_) => "powerio.McAcOpfInstance",
+            Self::McSequentialSimulation(_) => "powerio.McSequentialSimulation",
             Self::LinDist3FlowPfInstance(_) => "powerio.LinDist3FlowPfInstance",
             Self::LinDist3FlowOpfInstance(_) => "powerio.LinDist3FlowOpfInstance",
             Self::AcScucInstance(_) => "powerio.AcScucInstance",
@@ -403,6 +405,7 @@ value_conversion!(powerio_prob::AcOpfInstance, AcOpfInstance);
 value_conversion!(powerio_prob::AcOtsInstance, AcOtsInstance);
 value_conversion!(powerio_prob::McAcPfInstance, McAcPfInstance);
 value_conversion!(powerio_prob::McAcOpfInstance, McAcOpfInstance);
+value_conversion!(powerio_prob::McSequentialSimulation, McSequentialSimulation);
 value_conversion!(powerio_prob::LinDist3FlowPfInstance, LinDist3FlowPfInstance);
 value_conversion!(
     powerio_prob::LinDist3FlowOpfInstance,

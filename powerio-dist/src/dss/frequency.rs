@@ -100,6 +100,12 @@ pub(super) fn option_position(name: &str) -> usize {
         .map_or(usize::MAX, |i| i + 1)
 }
 
+pub(super) fn option_name(position: usize) -> Option<&'static str> {
+    position
+        .checked_sub(1)
+        .and_then(|idx| OPTIONS.get(idx).copied())
+}
+
 #[derive(Debug)]
 pub(super) struct FrequencyState {
     default: f64,

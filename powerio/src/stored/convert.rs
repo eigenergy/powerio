@@ -302,6 +302,9 @@ fn encode_value(value: &PioValue) -> Result<dto::StoredValue> {
         PioValue::McAcOpfInstance(instance) => {
             dto::StoredValue::McAcOpfInstance(encode_mc_ac_opf_instance(instance)?)
         }
+        PioValue::McSequentialSimulation(sim) => dto::StoredValue::McSequentialSimulation(
+            Box::new(encode_mc_sequential_simulation(sim)?),
+        ),
         PioValue::LinDist3FlowPfInstance(instance) => {
             dto::StoredValue::LinDist3FlowPfInstance(encode_lindist3flow_pf_instance(instance)?)
         }
@@ -1295,6 +1298,241 @@ fn encode_lindist3flow_pf_instance(
     })
 }
 
+fn check_profile_len(what: &str, len: usize) -> Result<()> {
+    if len > dto::MAX_STORED_PROFILE_POINTS {
+        return Err(powerio_core::Error::new(
+            &codes::EMIT_MODULE_RECORD_CAP,
+            format!(
+                "a stored {what} would carry {len} points; PowerIO IR reads at most {}",
+                dto::MAX_STORED_PROFILE_POINTS
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn encode_mc_sequential_simulation(
+    sim: &powerio_prob::McSequentialSimulation,
+) -> Result<dto::McSequentialSimulation> {
+    check_collection_len("load profiles", sim.load_profiles().len())?;
+    check_collection_len("growth profiles", sim.growth_profiles().len())?;
+    check_collection_len("load bindings", sim.bindings().len())?;
+    check_collection_len("observations", sim.observations().len())?;
+
+    let load_profiles = sim
+        .load_profiles()
+        .iter()
+        .map(|profile| {
+            check_profile_len("load profile P samples", profile.p_samples().len())?;
+            let schedule = match profile.schedule() {
+                powerio_dist::DistProfileSchedule::FixedInterval { step } => {
+                    dto::McProfileSchedule::FixedInterval {
+                        step: dto::McSimulationDuration {
+                            seconds: step.seconds(),
+                            nanoseconds: step.subsec_nanos(),
+                        },
+                    }
+                }
+                powerio_dist::DistProfileSchedule::ExplicitHours { hours } => {
+                    check_profile_len("load profile hours", hours.len())?;
+                    dto::McProfileSchedule::ExplicitHours {
+                        hours: hours.iter().copied().map(StoredF64).collect(),
+                    }
+                }
+                _ => return Err(invalid("unsupported DistProfileSchedule")),
+            };
+            let q = match profile.q_samples() {
+                Some(q_vals) => {
+                    check_profile_len("load profile Q samples", q_vals.len())?;
+                    Some(q_vals.iter().copied().map(StoredF64).collect())
+                }
+                None => None,
+            };
+            let meaning = match profile.meaning() {
+                powerio_dist::DistProfileMeaning::Multiplier => dto::McProfileMeaning::Multiplier,
+                powerio_dist::DistProfileMeaning::ActualKilowattsKilovars => {
+                    dto::McProfileMeaning::ActualKilowattsKilovars
+                }
+                _ => return Err(invalid("unsupported DistProfileMeaning")),
+            };
+            let precision = match profile.precision() {
+                powerio_dist::DistProfilePrecision::Float64 => dto::McProfilePrecision::Float64,
+                powerio_dist::DistProfilePrecision::Float32 => dto::McProfilePrecision::Float32,
+                _ => return Err(invalid("unsupported DistProfilePrecision")),
+            };
+            let sampling = match profile.sampling() {
+                powerio_dist::DistSamplingPolicy::OpenDssCapiV014 => {
+                    dto::McSamplingPolicy::OpenDssCapiV014
+                }
+                _ => return Err(invalid("unsupported DistSamplingPolicy")),
+            };
+            Ok(dto::McLoadProfile {
+                name: profile.name().to_owned(),
+                schedule,
+                p: profile.p_samples().iter().copied().map(StoredF64).collect(),
+                q,
+                meaning,
+                precision,
+                sampling,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let growth_profiles = sim
+        .growth_profiles()
+        .iter()
+        .map(|growth| {
+            check_collection_len("growth profile years", growth.years().len())?;
+            check_profile_len("growth profile multipliers", growth.multipliers().len())?;
+            Ok(dto::McGrowthProfile {
+                name: growth.name().to_owned(),
+                years: growth.years().to_vec(),
+                multipliers: growth
+                    .multipliers()
+                    .iter()
+                    .copied()
+                    .map(StoredF64)
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let bindings = sim
+        .bindings()
+        .iter()
+        .map(|binding| {
+            let reactive_spec = match binding.reactive_spec {
+                powerio_prob::McLoadReactiveSpec::Kilovars { kvar } => {
+                    dto::McLoadReactiveSpec::Kilovars {
+                        kvar: StoredF64(kvar),
+                    }
+                }
+                powerio_prob::McLoadReactiveSpec::PowerFactor { pf } => {
+                    dto::McLoadReactiveSpec::PowerFactor { pf: StoredF64(pf) }
+                }
+                _ => return Err(invalid("unsupported McLoadReactiveSpec")),
+            };
+            let status = match binding.status {
+                powerio_prob::McLoadStatus::Variable => dto::McLoadStatus::Variable,
+                powerio_prob::McLoadStatus::Fixed => dto::McLoadStatus::Fixed,
+                powerio_prob::McLoadStatus::Exempt => dto::McLoadStatus::Exempt,
+                _ => return Err(invalid("unsupported McLoadStatus")),
+            };
+            Ok(dto::McLoadSimulationBinding {
+                load: binding.load.clone(),
+                enabled: binding.enabled,
+                base_kw: StoredF64(binding.base_kw),
+                base_kvar: StoredF64(binding.base_kvar),
+                reactive_spec,
+                status,
+                daily_profile: binding.daily_profile.clone(),
+                yearly_profile: binding.yearly_profile.clone(),
+                duty_profile: binding.duty_profile.clone(),
+                growth_profile: binding.growth_profile.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let s = sim.settings();
+    let mode = match s.mode {
+        powerio_prob::McSimulationMode::Daily => dto::McSimulationMode::Daily,
+        powerio_prob::McSimulationMode::Yearly => dto::McSimulationMode::Yearly,
+        powerio_prob::McSimulationMode::Dutycycle => dto::McSimulationMode::Dutycycle,
+        powerio_prob::McSimulationMode::Time => dto::McSimulationMode::Time,
+        _ => return Err(invalid("unsupported McSimulationMode")),
+    };
+    let shape_class = match s.shape_class {
+        powerio_prob::McShapeClass::Daily => dto::McShapeClass::Daily,
+        powerio_prob::McShapeClass::Yearly => dto::McShapeClass::Yearly,
+        powerio_prob::McShapeClass::Duty => dto::McShapeClass::Duty,
+        powerio_prob::McShapeClass::None => dto::McShapeClass::None,
+        _ => return Err(invalid("unsupported McShapeClass")),
+    };
+    let load_law_policy = match s.load_law_policy {
+        powerio_dist::LoadLawQualificationPolicy::QualifiedDssSubset => {
+            dto::McLoadLawPolicy::QualifiedDssSubset
+        }
+        powerio_dist::LoadLawQualificationPolicy::NativeSolverLaws => {
+            dto::McLoadLawPolicy::NativeSolverLaws
+        }
+        _ => return Err(invalid("unsupported LoadLawQualificationPolicy")),
+    };
+    let settings = dto::McSimulationSettings {
+        mode,
+        shape_class,
+        initial_time: dto::McSimulationInstant {
+            seconds: s.initial_time.seconds(),
+            nanoseconds: s.initial_time.subsec_nanos(),
+        },
+        step: dto::McSimulationDuration {
+            seconds: s.step.seconds(),
+            nanoseconds: s.step.subsec_nanos(),
+        },
+        step_count: s.step_count,
+        year: s.year,
+        load_multiplier: StoredF64(s.load_multiplier),
+        default_growth_percent: StoredF64(s.default_growth_percent),
+        controls_off: s.controls_off,
+        control_mode_override_recorded: s.control_mode_override_recorded,
+        load_law_policy,
+        compatibility_engine: s.compatibility_engine.clone(),
+    };
+
+    let observations = sim
+        .observations()
+        .iter()
+        .map(|obs| match obs {
+            powerio_prob::McObservationRequest::AllTerminalVoltages => {
+                Ok(dto::McObservationRequest::AllTerminalVoltages)
+            }
+            powerio_prob::McObservationRequest::TerminalVoltages { terminals } => {
+                check_collection_len("observation terminals", terminals.len())?;
+                Ok(dto::McObservationRequest::TerminalVoltages {
+                    terminals: terminals.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::SourcePowers { sources } => {
+                check_collection_len("observation sources", sources.len())?;
+                Ok(dto::McObservationRequest::SourcePowers {
+                    sources: sources.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::LoadPowers { loads } => {
+                check_collection_len("observation loads", loads.len())?;
+                Ok(dto::McObservationRequest::LoadPowers {
+                    loads: loads.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::LineFlows { lines } => {
+                check_collection_len("observation lines", lines.len())?;
+                Ok(dto::McObservationRequest::LineFlows {
+                    lines: lines.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::TransformerFlows { transformers } => {
+                check_collection_len("observation transformers", transformers.len())?;
+                Ok(dto::McObservationRequest::TransformerFlows {
+                    transformers: transformers.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::SummaryEnergyAndLosses => {
+                Ok(dto::McObservationRequest::SummaryEnergyAndLosses)
+            }
+            _ => Err(invalid("unsupported McObservationRequest")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(dto::McSequentialSimulation {
+        network: Box::new(sim.network().clone()),
+        load_profiles,
+        growth_profiles,
+        bindings,
+        settings,
+        observations,
+    })
+}
+
 /// The typed objective, mirroring [`powerio_prob::Objective`] with each
 /// term's own weight wrapped for the nonfinite spelling (see
 /// [`dto::ObjectiveTerm`] for why this can't just be the runtime type).
@@ -2012,6 +2250,7 @@ fn validate_decoded_networks(value: &PioValue) -> Result<()> {
         PioValue::AcScucInstance(instance) => balanced(instance.network()),
         PioValue::McAcPfInstance(instance) => multiconductor(instance.network()),
         PioValue::McAcOpfInstance(instance) => multiconductor(instance.network()),
+        PioValue::McSequentialSimulation(sim) => multiconductor(sim.network()),
         PioValue::LinDist3FlowPfInstance(instance) => multiconductor(instance.network()),
         PioValue::LinDist3FlowOpfInstance(instance) => multiconductor(instance.network()),
         PioValue::DcPfSolution(solution) => balanced(solution.network()),
@@ -2364,6 +2603,9 @@ fn decode_value(value: dto::StoredValue) -> Result<PioValue> {
         }
         dto::StoredValue::McAcOpfInstance(instance) => {
             PioValue::McAcOpfInstance(decode_mc_ac_opf_instance(instance)?)
+        }
+        dto::StoredValue::McSequentialSimulation(sim) => {
+            PioValue::McSequentialSimulation(decode_mc_sequential_simulation(*sim)?)
         }
         dto::StoredValue::LinDist3FlowPfInstance(instance) => {
             PioValue::LinDist3FlowPfInstance(decode_lindist3flow_pf_instance(instance)?)
@@ -2926,6 +3168,185 @@ fn decode_lindist3flow_pf_instance(
     powerio_prob::LinDist3FlowPfInstance::from_formulation(decode_lindist3flow_opf_instance(
         instance.formulation,
     )?)
+    .map_err(|error| invalid(error.to_string()))
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_mc_sequential_simulation(
+    sim: dto::McSequentialSimulation,
+) -> Result<powerio_prob::McSequentialSimulation> {
+    use std::sync::Arc;
+
+    let load_profiles = sim
+        .load_profiles
+        .into_iter()
+        .map(|profile| {
+            let schedule = match profile.schedule {
+                dto::McProfileSchedule::FixedInterval { step } => {
+                    let dur = powerio_core::SimulationDuration::new(step.seconds, step.nanoseconds)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    powerio_dist::DistProfileSchedule::FixedInterval { step: dur }
+                }
+                dto::McProfileSchedule::ExplicitHours { hours } => {
+                    let h: Vec<f64> = hours.into_iter().map(|v| v.0).collect();
+                    powerio_dist::DistProfileSchedule::ExplicitHours {
+                        hours: Arc::from(h),
+                    }
+                }
+            };
+            let p: Vec<f64> = profile.p.into_iter().map(|v| v.0).collect();
+            let q: Option<Arc<[f64]>> = profile
+                .q
+                .map(|vals| Arc::from(vals.into_iter().map(|v| v.0).collect::<Vec<f64>>()));
+            let meaning = match profile.meaning {
+                dto::McProfileMeaning::Multiplier => powerio_dist::DistProfileMeaning::Multiplier,
+                dto::McProfileMeaning::ActualKilowattsKilovars => {
+                    powerio_dist::DistProfileMeaning::ActualKilowattsKilovars
+                }
+            };
+            let precision = match profile.precision {
+                dto::McProfilePrecision::Float64 => powerio_dist::DistProfilePrecision::Float64,
+                dto::McProfilePrecision::Float32 => powerio_dist::DistProfilePrecision::Float32,
+            };
+            let sampling = match profile.sampling {
+                dto::McSamplingPolicy::OpenDssCapiV014 => {
+                    powerio_dist::DistSamplingPolicy::OpenDssCapiV014
+                }
+            };
+            powerio_dist::DistLoadProfile::new(
+                profile.name,
+                schedule,
+                Arc::from(p),
+                q,
+                meaning,
+                precision,
+                sampling,
+            )
+            .map_err(|error| invalid(error.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let growth_profiles = sim
+        .growth_profiles
+        .into_iter()
+        .map(|growth| {
+            let multipliers: Vec<f64> = growth.multipliers.into_iter().map(|v| v.0).collect();
+            powerio_dist::DistGrowthProfile::new(
+                growth.name,
+                Arc::from(growth.years),
+                Arc::from(multipliers),
+            )
+            .map_err(|error| invalid(error.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let bindings = sim
+        .bindings
+        .into_iter()
+        .map(|binding| {
+            let reactive_spec = match binding.reactive_spec {
+                dto::McLoadReactiveSpec::Kilovars { kvar } => {
+                    powerio_prob::McLoadReactiveSpec::Kilovars { kvar: kvar.0 }
+                }
+                dto::McLoadReactiveSpec::PowerFactor { pf } => {
+                    powerio_prob::McLoadReactiveSpec::PowerFactor { pf: pf.0 }
+                }
+            };
+            let status = match binding.status {
+                dto::McLoadStatus::Variable => powerio_prob::McLoadStatus::Variable,
+                dto::McLoadStatus::Fixed => powerio_prob::McLoadStatus::Fixed,
+                dto::McLoadStatus::Exempt => powerio_prob::McLoadStatus::Exempt,
+            };
+            powerio_prob::McLoadSimulationBinding::new(
+                binding.load,
+                binding.base_kw.0,
+                binding.base_kvar.0,
+            )
+            .with_enabled(binding.enabled)
+            .with_reactive_spec(reactive_spec)
+            .with_status(status)
+            .with_daily_profile(binding.daily_profile)
+            .with_yearly_profile(binding.yearly_profile)
+            .with_duty_profile(binding.duty_profile)
+            .with_growth_profile(binding.growth_profile)
+        })
+        .collect::<Vec<_>>();
+
+    let s = sim.settings;
+    let mode = match s.mode {
+        dto::McSimulationMode::Daily => powerio_prob::McSimulationMode::Daily,
+        dto::McSimulationMode::Yearly => powerio_prob::McSimulationMode::Yearly,
+        dto::McSimulationMode::Dutycycle => powerio_prob::McSimulationMode::Dutycycle,
+        dto::McSimulationMode::Time => powerio_prob::McSimulationMode::Time,
+    };
+    let shape_class = match s.shape_class {
+        dto::McShapeClass::Daily => powerio_prob::McShapeClass::Daily,
+        dto::McShapeClass::Yearly => powerio_prob::McShapeClass::Yearly,
+        dto::McShapeClass::Duty => powerio_prob::McShapeClass::Duty,
+        dto::McShapeClass::None => powerio_prob::McShapeClass::None,
+    };
+    let initial_time = powerio_core::SimulationInstant::from_parts(
+        s.initial_time.seconds,
+        s.initial_time.nanoseconds,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    let step = powerio_core::SimulationDuration::new(s.step.seconds, s.step.nanoseconds)
+        .map_err(|error| invalid(error.to_string()))?;
+    let load_law_policy = match s.load_law_policy {
+        dto::McLoadLawPolicy::QualifiedDssSubset => {
+            powerio_dist::LoadLawQualificationPolicy::QualifiedDssSubset
+        }
+        dto::McLoadLawPolicy::NativeSolverLaws => {
+            powerio_dist::LoadLawQualificationPolicy::NativeSolverLaws
+        }
+    };
+    let settings = powerio_prob::McSimulationSettings::new(mode, step, s.step_count)
+        .with_shape_class(shape_class)
+        .with_initial_time(initial_time)
+        .with_year(s.year)
+        .with_load_multiplier(s.load_multiplier.0)
+        .with_default_growth_percent(s.default_growth_percent.0)
+        .with_controls_off(s.controls_off)
+        .with_control_mode_override_recorded(s.control_mode_override_recorded)
+        .with_load_law_policy(load_law_policy)
+        .with_compatibility_engine(s.compatibility_engine);
+
+    let observations = sim
+        .observations
+        .into_iter()
+        .map(|obs| match obs {
+            dto::McObservationRequest::AllTerminalVoltages => {
+                powerio_prob::McObservationRequest::AllTerminalVoltages
+            }
+            dto::McObservationRequest::TerminalVoltages { terminals } => {
+                powerio_prob::McObservationRequest::TerminalVoltages { terminals }
+            }
+            dto::McObservationRequest::SourcePowers { sources } => {
+                powerio_prob::McObservationRequest::SourcePowers { sources }
+            }
+            dto::McObservationRequest::LoadPowers { loads } => {
+                powerio_prob::McObservationRequest::LoadPowers { loads }
+            }
+            dto::McObservationRequest::LineFlows { lines } => {
+                powerio_prob::McObservationRequest::LineFlows { lines }
+            }
+            dto::McObservationRequest::TransformerFlows { transformers } => {
+                powerio_prob::McObservationRequest::TransformerFlows { transformers }
+            }
+            dto::McObservationRequest::SummaryEnergyAndLosses => {
+                powerio_prob::McObservationRequest::SummaryEnergyAndLosses
+            }
+        })
+        .collect::<Vec<_>>();
+
+    powerio_prob::McSequentialSimulation::new(
+        *sim.network,
+        load_profiles,
+        growth_profiles,
+        bindings,
+        settings,
+        observations,
+    )
     .map_err(|error| invalid(error.to_string()))
 }
 

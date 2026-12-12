@@ -76,8 +76,12 @@ impl Reader<'_> {
         clippy::too_many_lines,
         reason = "keep source port allocation and both parts of its equivalent in one ordered pass"
     )]
-    pub(super) fn resolved_sources(&mut self, raw: &RawDss) -> SourceResult<()> {
-        require_snapshot_profile(raw)?;
+    pub(super) fn resolved_sources(
+        &mut self,
+        raw: &RawDss,
+        profile: super::LoweringProfile,
+    ) -> SourceResult<()> {
+        require_lowering_profile(raw, profile)?;
         // Resolve every source before modifying the reader. Then register
         // every original port before any source can allocate a virtual node.
         let mut resolved = Vec::new();
@@ -237,17 +241,32 @@ pub(super) fn unique_name(base: &str, used: &mut BTreeSet<String>) -> String {
     name
 }
 
-fn require_snapshot_profile(raw: &RawDss) -> SourceResult<()> {
+fn require_lowering_profile(raw: &RawDss, profile: super::LoweringProfile) -> SourceResult<()> {
     if let Some(mode) = raw.unresolved_mode_transition() {
         return Err(format!(
             "solution mode transition {mode} requires native solved state; it cannot be reconstructed by static parsing, including after a return to snapshot mode",
         ));
     }
-    if raw.solution_mode() != "snapshot" {
-        return Err(format!(
-            "solution mode {} requires a separately materialized static state; its source/load behavior is not qualified by the snapshot reader",
-            raw.solution_mode(),
-        ));
+    match profile {
+        super::LoweringProfile::StaticSnapshot => {
+            if raw.solution_mode() != "snapshot" {
+                return Err(format!(
+                    "solution mode {} requires a separately materialized static state; its source/load behavior is not qualified by the snapshot reader",
+                    raw.solution_mode(),
+                ));
+            }
+        }
+        super::LoweringProfile::SequentialSimulation => {
+            if !matches!(
+                raw.solution_mode(),
+                "snapshot" | "daily" | "yearly" | "dutycycle" | "time"
+            ) {
+                return Err(format!(
+                    "solution mode {} is not qualified for sequential simulation lowering",
+                    raw.solution_mode(),
+                ));
+            }
+        }
     }
     Ok(())
 }
