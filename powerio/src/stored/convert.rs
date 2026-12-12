@@ -255,6 +255,14 @@ fn unsupported(
 
 fn encode_value(value: &PioValue) -> Result<dto::StoredValue> {
     Ok(match value {
+        // A water network has no stored layout in this IR release; its
+        // exchange format is EPANET `.inp` through `emit`.
+        PioValue::WaterNetwork(_) => {
+            return Err(powerio_core::Error::new(
+                &codes::EMIT_MODULE_UNSUPPORTED_VALUE,
+                "powerio.WaterNetwork has no PowerIO IR layout in this release; emit it as `epanet-inp`",
+            ));
+        }
         PioValue::BalancedNetwork(network) => {
             dto::StoredValue::BalancedNetwork(Box::new(with_component_ids(network.clone())))
         }
@@ -2222,6 +2230,7 @@ fn validate_decoded_networks(value: &PioValue) -> Result<()> {
         // A layer and the three contingency analysis files carry no network to
         // validate; their own rules run in the stored document validator.
         PioValue::GeoLayer(_)
+        | PioValue::WaterNetwork(_)
         | PioValue::ContingencySet(_)
         | PioValue::SubsystemSet(_)
         | PioValue::MonitoredSet(_) => Ok(()),

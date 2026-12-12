@@ -72,6 +72,7 @@ mod workspace {
                 powerio::gridfm_codes::ALL.to_vec(),
             ),
             ("powerio-dist", powerio_dist::diagnostics::registry()),
+            ("powerio-water", powerio::water::diagnostics::registry()),
             ("powerio-matrix", powerio_matrix::diagnostics::registry()),
             ("powerio-prob", powerio_prob::diagnostics::registry()),
             ("powerio-capi", registry()),

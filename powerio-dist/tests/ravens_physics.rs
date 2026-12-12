@@ -3,7 +3,7 @@
 mod helpers;
 
 use helpers::{emit_value, parse_dss_str, parse_str};
-use powerio_dist::{DistBus, DistSwitch, DistTargetFormat, MulticonductorNetwork};
+use powerio_dist::{DistBus, DistShunt, DistSwitch, DistTargetFormat, MulticonductorNetwork};
 use serde_json::{Value, json};
 
 fn terminal(bus: &str, phases: &str) -> Value {
@@ -27,6 +27,27 @@ fn visit(value: &mut Value, kind: &str, action: &mut impl FnMut(&mut Value)) {
         }
         _ => {}
     }
+}
+
+#[test]
+fn native_two_wire_delta_capacitor_preserves_its_branch_admittance() {
+    let doc = json!({"LinearShuntCompensator":{"cap":{
+        "Ravens.cimObjectType":"LinearShuntCompensator",
+        "ShuntCompensator.phaseConnection":"PhaseShuntConnectionKind.D",
+        "LinearShuntCompensator.bPerSection":0.25,
+        "LinearShuntCompensator.b0PerSection":0.0,
+        "ShuntCompensator.sections":2,
+        "ConductingEquipment.Terminals":[terminal("port","BC")]
+    }}});
+    let net = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    let expected = vec![vec![0.5, -0.5], vec![-0.5, 0.5]];
+    assert_eq!(net.shunts()[0].terminal_map, ["2", "3"]);
+    assert_eq!(net.shunts()[0].b, expected);
+    let output = net.emit_value(DistTargetFormat::RavensJson);
+    assert_eq!(
+        parse_str(&output.text, "ravens-json").unwrap().shunts()[0].b,
+        expected
+    );
 }
 
 #[test]
@@ -256,19 +277,18 @@ fn one_sided_voltage_limit_survives() {
 }
 
 #[test]
-fn unsupported_delta_inverter_is_diagnosed_instead_of_rewired() {
+fn delta_inverter_preserves_its_single_phase_terminal_pair() {
     let net = parse_dss_str(
         "clear\nnew circuit.c basekv=0.4 bus1=b\nnew pvsystem.pv bus1=b.1.2 phases=1 conn=delta kv=0.4 kva=10 pmpp=10\n",
     );
     let output = net.emit_value(DistTargetFormat::RavensJson);
-    assert!(
-        output
-            .warnings
-            .iter()
-            .any(|w| w.contains("RECORD_DROPPED") && w.contains("ibr pv"))
-    );
     let back = parse_str(&output.text, "ravens-json").unwrap();
-    assert_eq!(back.ibrs().len(), 0);
+    assert_eq!(
+        back.ibrs()[0].topology,
+        powerio_dist::IbrTopology::SinglePhase
+    );
+    assert_eq!(back.ibrs()[0].terminal_map, ["1", "2"]);
+    assert_eq!(back.ibrs()[0].s_max, net.ibrs()[0].s_max);
 }
 
 #[test]
@@ -410,11 +430,8 @@ Solve
     );
 }
 
-/// A single phase wye load stating `grounded` false whose neutral no
-/// equipment but such loads reaches hangs from a floating node, so it does
-/// not draw its stated power. The reader keeps the statement, as a round
-/// trip needs, and says so for every such load; a neutral a four wire line
-/// carries is not reported.
+/// A three-wire feeder leaves these loads' shared neutral disconnected.
+/// Adding a fourth conductor connects it to the source.
 #[test]
 fn isolated_single_phase_load_neutrals_are_reported() {
     let deck = |line_conductors: &str| {
@@ -452,10 +469,11 @@ Solve
         parse_str(&written, "ravens-json").unwrap()
     };
     let three_wire = read("1.2.3");
-    let reported: Vec<&String> = three_wire
-        .warnings
+    let reported: Vec<_> = three_wire
+        .diagnostics
         .iter()
-        .filter(|w| w.contains("the neutral floats"))
+        .filter(|d| d.code() == "READ.RAVENS_DIST.VALUE_CONFLICT")
+        .map(powerio_dist::Diagnostic::message)
         .collect();
     assert_eq!(reported.len(), 2, "{:#?}", three_wire.warnings);
     assert!(reported.iter().any(|w| w.contains("load a:")));
@@ -473,9 +491,9 @@ Solve
     let four_wire = read("1.2.3.4");
     assert!(
         !four_wire
-            .warnings
+            .diagnostics
             .iter()
-            .any(|w| w.contains("the neutral floats")),
+            .any(|d| d.code() == "READ.RAVENS_DIST.VALUE_CONFLICT"),
         "{:#?}",
         four_wire.warnings
     );
@@ -522,4 +540,598 @@ Solve
     let back = parse_str(&doc.to_string(), "ravens-json").unwrap();
     let imag = back.transformers()[0].extras["%imag"].as_f64().unwrap();
     assert!((imag - 1.1).abs() < 1e-12, "{imag}");
+}
+
+#[test]
+fn upstream_delta_generator_preserves_its_connection_in_canonical_ravens() {
+    let input = include_str!("../../tests/data/dist/ravens/GeneratorPhaseConnections.json");
+    assert_eq!(
+        powerio_core::cim::ravens::detect_profile(input),
+        powerio_core::cim::ravens::Profile::Multiconductor
+    );
+    let original = parse_str(input, "ravens-json").unwrap();
+    let emitted = original.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&emitted.text, "ravens-json").unwrap();
+    for net in [&original, &back] {
+        let [machine] = net.generators().as_slice() else {
+            panic!("expected one generator");
+        };
+        assert_eq!(machine.configuration, powerio_dist::Configuration::Delta);
+        assert_eq!(machine.terminal_map, ["1", "2", "3"]);
+        assert_eq!(machine.p_nom, [-8e6 / 3.0; 3]);
+    }
+}
+
+#[test]
+fn standard_integer_tap_and_multiple_off_nominal_windings() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=a\nnew transformer.t phases=3 windings=2 buses=(a b) conns=(wye wye) kvs=(12 0.48) kvas=(100 80) taps=(1.05 0.98) xhl=6\n",
+    );
+    let out = net.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(
+        back.transformers()[0]
+            .windings
+            .iter()
+            .map(|w| w.tap)
+            .collect::<Vec<_>>(),
+        [1.05, 0.98]
+    );
+    let mut json: Value = serde_json::from_str(&out.text).unwrap();
+    let rtc = &mut json["PowerSystemResource"]["TapChanger"]["RatioTapChanger"]["t_tap_1"];
+    rtc["TapChanger.step"] = 1.into();
+    rtc["TapChanger.neutralStep"] = 0.into();
+    rtc["RatioTapChanger.stepVoltageIncrement"] = 0.625.into();
+    rtc["TapChanger.controlEnabled"] = true.into();
+    let back = parse_str(&json.to_string(), "ravens-json").unwrap();
+    assert_eq!(back.transformers()[0].windings[0].tap, 1.00625);
+    let json: Value =
+        serde_json::from_str(&back.emit_value(DistTargetFormat::RavensJson).text).unwrap();
+    assert_eq!(
+        json["PowerSystemResource"]["TapChanger"]["RatioTapChanger"]["t_tap_1"]["TapChanger.controlEnabled"],
+        true
+    );
+}
+
+#[test]
+fn independent_active_and_reactive_shapes_survive_all_three_native_writers() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew loadshape.curve npts=3 minterval=15 mult=(1 0.5 0.7) qmult=(1.1 0.3 1.5)\nnew load.l bus1=b.1 phases=1 kv=7 kw=2 kvar=1 daily=curve\n",
+    );
+    let original = net
+        .untyped_objects()
+        .iter()
+        .find_map(powerio_dist::UntypedObject::regular_load_shape)
+        .unwrap();
+    assert_eq!(original.interval_seconds, 900.0);
+    let ravens = net.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&ravens.text, "ravens-json").unwrap();
+    assert_eq!(
+        back.untyped_objects()
+            .iter()
+            .find_map(powerio_dist::UntypedObject::regular_load_shape)
+            .unwrap(),
+        original
+    );
+    let bm = back.emit_value(DistTargetFormat::BmopfJson);
+    let native: Value = serde_json::from_str(&bm.text).unwrap();
+    let refs = &native["load"]["l"]["time_series"];
+    for (field, values) in [("p_nom", &original.p), ("q_nom", &original.q)] {
+        let series = &native["time_series"][refs[field].as_str().unwrap()];
+        assert_eq!(series["time"], json!([900., 1800., 2700.]));
+        assert_eq!(series["values"], json!(values));
+    }
+    let back = parse_str(&bm.text, "bmopf-json").unwrap();
+    assert!(
+        !back
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == "READ.BMOPF.FIELD_NOT_A_NUMBER")
+    );
+    for (fmt, token) in [
+        (DistTargetFormat::Dss, "dss"),
+        (DistTargetFormat::RavensJson, "ravens-json"),
+    ] {
+        let next = back.emit_value(fmt);
+        let again = parse_str(&next.text, token).unwrap();
+        assert_eq!(
+            again
+                .untyped_objects()
+                .iter()
+                .find_map(powerio_dist::UntypedObject::regular_load_shape)
+                .unwrap(),
+            original
+        );
+        assert!(again.loads()[0].extras.contains_key("daily"));
+    }
+}
+
+#[test]
+fn asymmetric_delta_generator_follows_the_branch_labels() {
+    let mut net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew generator.g bus1=b.3.1.2 phases=3 conn=delta kv=12 kw=6 kvar=3\n",
+    );
+    let g = &mut net.generators_mut()[0];
+    g.p_nom = vec![1000., 2000., 3000.];
+    g.q_nom = vec![50., -75., 100.];
+    let expected_p = g.p_nom.clone();
+    let output = net.emit_value(DistTargetFormat::RavensJson);
+    let mut doc: Value = serde_json::from_str(&output.text).unwrap();
+    visit(&mut doc, "SynchronousMachine", &mut |machine| {
+        machine["SynchronousMachine.SynchronousMachinePhase"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+    });
+    let again = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    let g = &again.generators()[0];
+    assert_eq!(g.terminal_map, ["1", "2", "3"]);
+    assert_eq!(g.p_nom, [expected_p[1], expected_p[2], expected_p[0]]);
+    assert_eq!(g.q_nom, [-75., 100., 50.]);
+}
+
+#[test]
+fn two_equal_open_delta_channels_keep_the_missing_leg() {
+    let mut net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew generator.g bus1=b.1.3.2 phases=2 conn=delta kv=12 kw=6 kvar=3\n",
+    );
+    let g = &mut net.generators_mut()[0];
+    g.terminal_map = vec!["1".into(), "3".into(), "2".into()];
+    g.p_nom = vec![3000., 3000.];
+    g.q_nom = vec![1500., 1500.];
+    let again = parse_str(
+        &net.emit_value(DistTargetFormat::RavensJson).text,
+        "ravens-json",
+    )
+    .unwrap();
+    let g = &again.generators()[0];
+    assert_eq!(g.terminal_map, ["1", "3", "2"]);
+    assert_eq!(g.p_nom, [3000., 3000.]);
+}
+
+#[test]
+fn mixed_native_and_imported_profiles_keep_their_own_loads() {
+    let mut dss = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew loadshape.curve npts=2 interval=1 mult=(0.5 1) qmult=(1 0.25)\nnew load.l bus1=b.1 phases=1 kv=7 kw=2 kvar=1 daily=curve\n",
+    );
+    let mut net = parse_str(
+        &dss.emit_value(DistTargetFormat::BmopfJson).text,
+        "bmopf-json",
+    )
+    .unwrap();
+    let mut additional = dss.loads_mut().pop().unwrap();
+    additional.name = "additional".into();
+    net.loads_mut().push(additional);
+    net.untyped_objects_mut()
+        .extend(dss.untyped_objects().iter().cloned());
+    let back = parse_str(
+        &net.emit_value(DistTargetFormat::RavensJson).text,
+        "ravens-json",
+    )
+    .unwrap();
+    let shapes: std::collections::BTreeMap<_, _> = back
+        .untyped_objects()
+        .iter()
+        .filter_map(|u| Some((u.name.as_str(), u.regular_load_shape()?)))
+        .collect();
+    assert_eq!(shapes.len(), 2);
+    for load in back.loads() {
+        let shape = &shapes[load.extras["daily"].as_str().unwrap()];
+        assert_eq!(shape.p, [0.5, 1.0]);
+        assert_eq!(shape.q, [1.0, 0.25]);
+    }
+}
+
+#[test]
+fn multiple_grounded_ends_cannot_be_assigned_to_one_winding_pair() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=a\nnew transformer.t phases=3 windings=3 buses=(a b c) conns=(wye wye wye) kvs=(12 0.48 0.24) kvas=(100 80 60) xhl=6 xht=7 xlt=8\n",
+    );
+    let mut doc: Value =
+        serde_json::from_str(&net.emit_value(DistTargetFormat::RavensJson).text).unwrap();
+    visit(&mut doc, "ShortCircuitTest", &mut |test| {
+        if test["IdentifiedObject.name"]
+            .as_str()
+            .unwrap()
+            .ends_with("_1_shortcircuit")
+        {
+            test["ShortCircuitTest.GroundedEnds"] =
+                json!(["TransformerEndInfo::'end2'", "TransformerEndInfo::'end3'"]);
+        }
+    });
+    let back = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    assert_eq!(back.transformers()[0].xsc_pct[0], 0.0);
+    assert!(
+        back.warnings
+            .iter()
+            .any(|w| w.contains("ambiguous or duplicate winding pair"))
+    );
+}
+
+#[test]
+fn shunt_with_neutral_first_keeps_its_phase_to_neutral_admittance() {
+    let mut net = parse_dss_str("clear\nnew circuit.c basekv=12 bus1=b\n");
+    let mut bus = DistBus::new("port", vec!["4".into(), "2".into()]);
+    bus.grounded.push("4".into());
+    net.buses_mut().push(bus);
+    let b = vec![vec![0.5, -0.5], vec![-0.5, 0.5]];
+    net.shunts_mut().push(powerio_dist::DistShunt::new(
+        "sh",
+        "port",
+        vec!["4".into(), "2".into()],
+        vec![vec![0.; 2]; 2],
+        b.clone(),
+    ));
+    let back = parse_str(
+        &net.emit_value(DistTargetFormat::RavensJson).text,
+        "ravens-json",
+    )
+    .unwrap();
+    assert_eq!(back.shunts()[0].terminal_map, ["2", "4"]);
+    assert_eq!(back.shunts()[0].b, b);
+}
+
+#[test]
+fn loads_with_a_shared_daily_curve_keep_their_own_yearly_schedules() {
+    let net = parse_dss_str(
+        "clear\nnew circuit.c basekv=12 bus1=b\nnew loadshape.common npts=1 mult=(1)\nnew loadshape.summer npts=1 mult=(0.7)\nnew loadshape.winter npts=1 mult=(0.9)\nnew load.a bus1=b.1 phases=1 kv=7 kw=2 daily=common yearly=summer\nnew load.b bus1=b.1 phases=1 kv=7 kw=2 daily=common yearly=winter\n",
+    );
+    let out = net.emit_value(DistTargetFormat::RavensJson);
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    for load in back.loads() {
+        assert_eq!(load.extras["daily"], "common");
+        assert_eq!(
+            load.extras["yearly"],
+            if load.name == "a" { "summer" } else { "winter" }
+        );
+    }
+    let mut doc: Value = serde_json::from_str(&out.text).unwrap();
+    visit(&mut doc, "EnergyConsumer", &mut |load| {
+        load["EnergyConsumer.LoadProfile"] = "EnergyConsumerSchedule::'common'".into();
+    });
+    let back = parse_str(&doc.to_string(), "ravens-json").unwrap();
+    assert!(
+        back.warnings
+            .iter()
+            .any(|w| w.contains("matches multiple profile rows"))
+    );
+    for load in back.loads() {
+        assert_eq!(load.extras["daily"], "common");
+        assert!(!load.extras.contains_key("yearly"));
+    }
+}
+
+#[test]
+fn ravens_roundtrips_a_zero_sequence_only_coupled_shunt() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "zero_seq_only",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![vec![-5.1667; 3]; 3],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::RavensJson);
+    assert!(
+        !out.warnings.iter().any(|finding| {
+            finding.starts_with("EMIT.RAVENS_DIST.RECORD_DROPPED")
+                && finding.contains("zero_seq_only")
+        }),
+        "{:#?}",
+        out.warnings
+    );
+    let document: Value = serde_json::from_str(&out.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["zero_seq_only"];
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(-15.5001)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.gPerSection"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.g0PerSection"].as_f64(),
+        Some(0.0)
+    );
+
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    let matrix_b = &back.shunts()[0].b;
+    let matrix_g = &back.shunts()[0].g;
+    for (row_b, row_g) in matrix_b.iter().zip(matrix_g) {
+        for (value_b, value_g) in row_b.iter().zip(row_g) {
+            assert!((value_b + 5.1667).abs() < 1e-12);
+            assert_eq!(*value_g, 0.0);
+        }
+    }
+}
+
+#[test]
+fn ravens_writes_the_positive_sequence_equivalent_of_a_coupled_shunt() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "coupled",
+        "bus",
+        terminals,
+        vec![
+            vec![4.0, 1.0, 1.0],
+            vec![1.0, 4.0, 1.0],
+            vec![1.0, 1.0, 4.0],
+        ],
+        vec![
+            vec![2.0, 0.5, 0.5],
+            vec![0.5, 2.0, 0.5],
+            vec![0.5, 0.5, 2.0],
+        ],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::RavensJson);
+    assert!(
+        !out.warnings.iter().any(|finding| {
+            finding.starts_with("EMIT.RAVENS_DIST.VALUE_COLLAPSED")
+                && finding.contains("shunt coupled")
+        }),
+        "{:#?}",
+        out.warnings
+    );
+    let document: Value = serde_json::from_str(&out.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["coupled"];
+    assert_eq!(
+        object["LinearShuntCompensator.gPerSection"].as_f64(),
+        Some(3.0)
+    );
+    assert_eq!(
+        object["ShuntCompensator.phaseConnection"].as_str(),
+        Some("PhaseShuntConnectionKind.Y")
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(1.5)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.g0PerSection"].as_f64(),
+        Some(6.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(3.0)
+    );
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    let expected_g = [[4.0, 1.0, 1.0], [1.0, 4.0, 1.0], [1.0, 1.0, 4.0]];
+    let expected_b = [[2.0, 0.5, 0.5], [0.5, 2.0, 0.5], [0.5, 0.5, 2.0]];
+    for (actual_g_row, expected_g_row) in back.shunts()[0].g.iter().zip(&expected_g) {
+        for (actual_g, expected_g) in actual_g_row.iter().zip(expected_g_row) {
+            assert!((actual_g - expected_g).abs() < 1e-12);
+        }
+    }
+    for (actual_b_row, expected_b_row) in back.shunts()[0].b.iter().zip(&expected_b) {
+        for (actual_b, expected_b) in actual_b_row.iter().zip(expected_b_row) {
+            assert!((actual_b - expected_b).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn ravens_preserves_positive_and_zero_sequence_when_a_coupled_shunt_is_collapsed() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    let shunt = DistShunt::new(
+        "coupled",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![
+            vec![4.0, 1.0, 2.0],
+            vec![1.0, 5.0, 3.0],
+            vec![2.0, 3.0, 6.0],
+        ],
+    );
+    net.shunts_mut().push(shunt);
+
+    let out = emit_value(&net, DistTargetFormat::RavensJson);
+    assert!(
+        out.warnings.iter().any(|finding| {
+            finding.starts_with("EMIT.RAVENS_DIST.VALUE_COLLAPSED")
+                && finding.contains("coupled")
+                && finding.contains("positive- and zero-sequence diagonals")
+        }),
+        "{:#?}",
+        out.warnings
+    );
+    let document: Value = serde_json::from_str(&out.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["coupled"];
+    assert_eq!(
+        object["ShuntCompensator.phaseConnection"].as_str(),
+        Some("PhaseShuntConnectionKind.Y")
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(3.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(9.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.g0PerSection"].as_f64(),
+        Some(0.0)
+    );
+
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    let matrix = &back.shunts()[0].b;
+    let trace = matrix[0][0] + matrix[1][1] + matrix[2][2];
+    let mutual = matrix[0][1] + matrix[0][2] + matrix[1][2];
+    let positive_sequence = (trace - mutual) / 3.0;
+    assert!((positive_sequence - 3.0).abs() < 1e-12);
+    let zero_sequence = matrix.iter().flatten().sum::<f64>() / 3.0;
+    assert!((zero_sequence - 9.0).abs() < 1e-12);
+}
+
+#[test]
+fn ravens_emits_zero_sequence_zero_for_a_balanced_delta_shunt() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    let mut shunt = DistShunt::new(
+        "balanced_delta",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![
+            vec![2.0, -1.0, -1.0],
+            vec![-1.0, 2.0, -1.0],
+            vec![-1.0, -1.0, 2.0],
+        ],
+    );
+    shunt.extras.insert("conn".into(), "delta".into());
+    net.shunts_mut().push(shunt);
+
+    let out = emit_value(&net, DistTargetFormat::RavensJson);
+    let document: Value = serde_json::from_str(&out.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["balanced_delta"];
+    assert_eq!(
+        object["ShuntCompensator.phaseConnection"].as_str(),
+        Some("PhaseShuntConnectionKind.D")
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(3.0)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(0.0)
+    );
+    let back = parse_str(&out.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    let expected = [[2.0, -1.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, -1.0, 2.0]];
+    for (actual_row, expected_row) in back.shunts()[0].b.iter().zip(&expected) {
+        for (actual, expected) in actual_row.iter().zip(expected_row) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn ravens_keeps_equal_sequence_shunts_bit_stable() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    let admittance = 0.000_483_863_163_497_362_85;
+    net.shunts_mut().push(DistShunt::new(
+        "balanced_wye",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![
+            vec![admittance, 0.0, 0.0],
+            vec![0.0, admittance, 0.0],
+            vec![0.0, 0.0, admittance],
+        ],
+    ));
+
+    let first = emit_value(&net, DistTargetFormat::RavensJson);
+    let document: Value = serde_json::from_str(&first.text).unwrap();
+    let object = &document["PowerSystemResource"]["Equipment"]["ConductingEquipment"]["EnergyConnection"]
+        ["RegulatingCondEq"]["ShuntCompensator"]["balanced_wye"];
+    assert_eq!(
+        object["LinearShuntCompensator.bPerSection"].as_f64(),
+        Some(admittance)
+    );
+    assert_eq!(
+        object["LinearShuntCompensator.b0PerSection"].as_f64(),
+        Some(admittance)
+    );
+
+    let back = parse_str(&first.text, "ravens-json").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    assert_eq!(back.shunts()[0].b[0][0].to_bits(), admittance.to_bits());
+    assert_eq!(back.shunts()[0].b[1][1].to_bits(), admittance.to_bits());
+    assert_eq!(back.shunts()[0].b[2][2].to_bits(), admittance.to_bits());
+
+    let second = emit_value(&back, DistTargetFormat::RavensJson);
+    assert_eq!(first.text, second.text);
+}
+
+#[test]
+fn legacy_delta_shunt_with_equal_sequence_fields_keeps_loss_diagnostic() {
+    let document = json!({
+        "LinearShuntCompensator": {
+            "legacy_delta": {
+                "Ravens.cimObjectType": "LinearShuntCompensator",
+                "ShuntCompensator.phaseConnection": "PhaseShuntConnectionKind.D",
+                "LinearShuntCompensator.bPerSection": 0.25,
+                "LinearShuntCompensator.b0PerSection": 0.25,
+                "LinearShuntCompensator.gPerSection": 0.0,
+                "LinearShuntCompensator.g0PerSection": 0.0,
+                "ShuntCompensator.sections": 2,
+                "ConductingEquipment.Terminals": [{
+                    "Ravens.cimObjectType": "Terminal",
+                    "Terminal.ConnectivityNode": "ConnectivityNode::'bus'",
+                    "Terminal.phases": "PhaseCode.ABC",
+                    "ACDCTerminal.sequenceNumber": 1
+                }]
+            }
+        },
+        "ConnectivityNode": { "bus": { "Ravens.cimObjectType": "ConnectivityNode" } }
+    });
+    let parsed = parse_str(&document.to_string(), "ravens-json").unwrap();
+    assert!(
+        parsed.warnings.iter().any(|warning| {
+            warning.contains("READ.RAVENS_DIST.VALUE_COLLAPSED")
+                && warning.contains("legacy_delta")
+                && warning.contains("off-diagonal delta geometry")
+        }),
+        "{:#?}",
+        parsed.warnings
+    );
+    assert_eq!(parsed.shunts().len(), 1);
+    assert_eq!(parsed.shunts()[0].b[0][0], 0.5);
+    assert_eq!(parsed.shunts()[0].b[1][1], 0.5);
+    assert_eq!(parsed.shunts()[0].b[2][2], 0.5);
+}
+
+#[test]
+fn ravens_drops_a_coupled_shunt_without_a_sequence_or_coil_representation() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "unrepresentable_coupling",
+        "bus",
+        terminals,
+        vec![vec![1.0, 0.25], vec![0.25, 2.0]],
+        vec![vec![0.0; 2]; 2],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::RavensJson);
+    assert!(
+        out.warnings.iter().any(|warning| {
+            warning.starts_with("EMIT.RAVENS_DIST.RECORD_DROPPED")
+                && warning.contains("unrepresentable_coupling")
+                && warning.contains("per-phase coils")
+        }),
+        "{:#?}",
+        out.warnings
+    );
+    assert!(
+        !out.text.contains("unrepresentable_coupling"),
+        "{}",
+        out.text
+    );
 }

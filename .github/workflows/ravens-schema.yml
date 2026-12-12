@@ -39,6 +39,11 @@ jobs:
           python-version: '3.12'
       - name: Build the current CLI
         run: cargo build --locked -p powerio-cli
+      - name: Convert six native distribution inputs to all three formats
+        run: |
+          python evals/validation/ravens/check_interchange.py \
+            --powerio target/debug/powerio --upstream mg-ravens-oracle \
+            --report target/multiconductor-interchange.json
       - name: Install the native oracle
         run: |
           python -m venv .venv-ravens
@@ -59,6 +64,7 @@ jobs:
         with:
           name: ravens-schema-evidence
           path: |
+            target/multiconductor-interchange.json
             target/ravens-schema-report.md
             target/ravens-upstream-schema.json
           if-no-files-found: ignore

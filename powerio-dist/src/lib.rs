@@ -67,6 +67,8 @@ pub mod graph;
 pub mod kron;
 pub mod lindist3flow;
 pub mod load_branch;
+mod load_shape;
+pub use load_shape::RegularLoadShape;
 pub mod model;
 pub mod overhead;
 pub mod pmd;

@@ -203,6 +203,11 @@ pub use powerio_dist::{
     SourceEquivalentMap,
 };
 
+/// Water distribution networks: the EPANET `.inp` model and its SI
+/// hydraulic view.
+pub use powerio_water as water;
+pub use powerio_water::WaterNetwork;
+
 pub use powerio_prob::solution::{SocwrOpfDuals, SocwrOpfSolution, SocwrOpfValues};
 /// The calculation types used by solver consumers. The full problem
 /// vocabulary lives in [`powerio_prob`]; these types sit at the facade root so
@@ -486,6 +491,9 @@ pub struct ParseOptions {
     /// The limits an OpenDSS read works under, for a case too large for the
     /// defaults. `None` keeps the defaults. No effect on any other format.
     pub dss_limits: Option<powerio_dist::DssReadLimits>,
+    /// Explicit OpenDSS feeder supplying neutral conductor assignments missing
+    /// from a distribution MG-RAVENS input. Both files must describe the same lines.
+    pub ravens_opendss: Option<std::path::PathBuf>,
 }
 
 impl ParseOptions {
@@ -586,6 +594,7 @@ pub fn parse(
 /// # Errors
 /// The input cannot be acquired, the format cannot be selected, or the routed
 /// family fails, each carrying its own diagnostic code.
+#[allow(clippy::too_many_lines)] // one dispatch over every option and routed family
 pub fn parse_with_options(
     input: impl powerio_core::IntoSource,
     options: &ParseOptions,
@@ -596,6 +605,9 @@ pub fn parse_with_options(
     }
     if let Some(format) = &options.format {
         source = source.with_format(format.clone());
+    }
+    if let Some(path) = &options.ravens_opendss {
+        return parse_ravens_with_opendss(source, path, options);
     }
     #[cfg(not(feature = "sincal"))]
     if names_sincal_source(&source) {
@@ -669,6 +681,9 @@ pub fn parse_with_options(
         RoutedFamily::Egret => parse_egret(source),
         RoutedFamily::Geo => parse_geo_layer(source),
         RoutedFamily::Contingency(kind) => parse_contingency_file(source, kind),
+        RoutedFamily::Water => {
+            powerio_water::parse(source).map(|module| module.map_value(PioValue::from))
+        }
         RoutedFamily::Balanced(json_class) => format::parse_with_json_class(source, json_class)
             .map(|module| module.map_value(PioValue::from)),
         // The two MG-RAVENS profiles share one token and one top level
@@ -693,6 +708,41 @@ pub fn parse_with_options(
             }
         },
     }
+}
+
+fn parse_ravens_with_opendss(
+    source: powerio_core::Source,
+    path: &std::path::Path,
+    options: &ParseOptions,
+) -> std::result::Result<powerio_core::PioModule<PioValue>, powerio_core::Error> {
+    use powerio_tnd::formats::ravens::{Profile, profile_of};
+    #[cfg(feature = "sincal")]
+    if options.sincal_balanced.is_some() || options.sincal_multiconductor.is_some() {
+        return Err(powerio_core::Error::new(
+            &codes::REQUEST_SINCAL_OPTIONS_PROFILE,
+            "SINCAL selections cannot be combined with a RAVENS neutral conductor companion",
+        )
+        .with_source(source));
+    }
+    if !matches!(routed_family(&source)?, RoutedFamily::Ravens)
+        || profile_of(&source)? != Profile::Multiconductor
+    {
+        return Err(powerio_core::Error::new(
+            &codes::REQUEST_MODULE_WRONG_MODEL_KIND,
+            "an OpenDSS neutral conductor companion requires a distribution MG-RAVENS input",
+        )
+        .with_source(source));
+    }
+    let mut companion = powerio_core::Source::open(path)?;
+    if let Some(root) = &options.acquisition_root {
+        companion = companion.with_acquisition_root(root.clone())?;
+    }
+    powerio_dist::ravens::parse_with_opendss(
+        source,
+        &companion,
+        options.dss_limits.unwrap_or_default(),
+    )
+    .map(|m| m.map_value(PioValue::from))
 }
 
 /// The distribution parse under the caller's OpenDSS limits, which apply to
@@ -1000,6 +1050,8 @@ enum RoutedFamily {
     Geo,
     /// One of the three text files a PSS/E contingency analysis reads.
     Contingency(ContingencyFile),
+    /// An EPANET `.inp` water distribution network.
+    Water,
     #[cfg(feature = "gridfm")]
     Gridfm,
 }
@@ -1092,6 +1144,7 @@ fn routed_family(
         // JSON document, so content that opens one routes by classification,
         // mirroring the balanced hub's own sniff.
         "pwd" | "geojson" => Ok(RoutedFamily::Geo),
+        "inp" => Ok(RoutedFamily::Water),
         "con" => Ok(RoutedFamily::Contingency(ContingencyFile::Con)),
         "sub" => Ok(RoutedFamily::Contingency(ContingencyFile::Sub)),
         "mon" => Ok(RoutedFamily::Contingency(ContingencyFile::Mon)),
@@ -1302,6 +1355,9 @@ fn family_of_token(token: &str) -> RoutedFamily {
     }
     if let Some(kind) = contingency_file_of_token(token) {
         return RoutedFamily::Contingency(kind);
+    }
+    if powerio_water::is_inp_token(token) {
+        return RoutedFamily::Water;
     }
 
     if format::routing::parse_distribution_format(token)

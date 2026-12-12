@@ -2,8 +2,44 @@
 
 ## Unreleased
 
+- Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
+
+- OpenDSS emission folds isolated MG-RAVENS source impedance into a native Circuit only when the generated bus/branch identity matches.
+
+- XIIDM/JIIDM emission rejects duplicate document-global equipment identifiers, including boundary, tie-line, and DC equipment records.
+
+- OpenDSS emission bounds stashed phase counts to the available terminal map and reports invalid counts instead of emitting an overflowing conductor count.
+
+- `serde_json` 1.0.157 is now the minimum required version, and the lockfile
+  uses it. It resolves RUSTSEC-2026-0649, where deserializing a `RawValue`
+  from a `Map` skipped JSON validation, and RUSTSEC-2026-0650, where crafted
+  input could bypass the nesting limit and overflow the stack. The yanked
+  `pin-project-lite` 0.2.17 is updated to 0.2.19 in the lockfile.
+
+- XIIDM/JIIDM emission now rejects generated bus identifiers that collide with emitted equipment identifiers.
+
+- Passthrough-bus reduction preserves current ratings on the equivalent branch,
+  taking the lower A/B/C limit across series sections.
+
+- GridLAB-D static emission validates retained OpenDSS line-unit codes (0 through 8) before omitting them; malformed or unknown codes remain blocking rather than being silently discarded.
+- GridLAB-D canonical emission from an OpenDSS static snapshot treats retained LineCode declarations and validated `nominal_phase_kv`/`basemva` source metadata as source-only only after their electrical values have been materialized in the typed network. Only validated, electrically inert or frequency-aligned `Set` options are diagnosed and omitted; circuit-changing options remain blocking. Retained `kv`/`phases`/`pf`/`model` load metadata is accepted across qualified load configurations only when it agrees with the typed values and voltage law. Retained Open/Close/Enable/Disable commands, unrecognized commands, extra neutral/earth conductors and untyped electrical equipment remain blocking (#836).
+
+- New crate `powerio-water`: a lossless EPANET `.inp` reader and writer
+  (`epanet-inp`) and `HydraulicSnapshot`, the SI view a solver works on;
+  `parse` and `emit` handle `.inp`, and `serialize` refuses water networks.
+  A `[COORDINATES]` comment naming an EPSG code sets the network's
+  `coordinate_system`.
+
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
+
+- OpenDSS, MG-RAVENS and BMOPF interchange preserves fixed-interval load
+  schedules with separate active and reactive multipliers. MG-RAVENS also
+  carries generator phase connections and dispatch, winding taps and pairwise
+  transformer tests, and coupled shunts. Canonical MG-RAVENS output preserves
+  lines with unknown impedance together with their conductor and spacing records.
+  `--neutral-conductors-from` reads missing neutral assignments from a matching
+  OpenDSS feeder for MG-RAVENS conversion (#969).
 
 - Read and fresh-write the PowerModelsACDC MATPOWER-extension variant as typed AC/DC equipment,
   with IR protection and explicit refusal by unsupported calculations.
@@ -22,6 +58,32 @@
 - Canonical OpenDSS output omits a load's `growth=` reference with
   `EMIT.DSS.EXTRAS_DROPPED`, as it already does for `daily=`, `yearly=`, and
   `duty=`, since GrowthShape objects are not regenerated (#818).
+
+- PSS/E RAW and RAWX output gives every branch between one pair of buses its
+  own circuit id. PSS/E names a non-transformer branch and a two winding
+  transformer alike by their two buses, in either order, and the circuit id,
+  but the writer numbered each section and each direction apart: the
+  antiparallel branches of `case2869pegase` and `case_ACTIVSg2000`, and the
+  line beside a transformer in `case_ACTIVSg2000`, were each written twice as
+  circuit `1`. A retained circuit id is reserved before any positional one,
+  so a line without one never takes a transformer's source id; when two
+  records retain one id, the second is renumbered and reported under
+  `EMIT.PSSE.VALUE_SUBSTITUTED`. The `.con` and
+  `.mon` binding follows the same numbering, so a statement no longer names
+  two branches (#939).
+
+- PSS/E RAW and RAWX output writes a branch with a tap of exactly 1, no phase
+  shift, no tap control, and charging at its to end as a BRANCH record. As a
+  transformer record its charging became the magnetizing admittance, which
+  PSS/E connects at winding 1's bus, so half of `case118`'s 68-116 charging
+  (0.082 pu) moved from bus 116 to bus 68. `EMIT.PSSE.ELEMENT_RELABELED` lists
+  the restated branches. A transformer with another ratio or a shift still
+  puts its to end charging at winding 1's bus, and `EMIT.PSSE.VALUE_COLLAPSED`
+  now reports it for MATPOWER's symmetric `b` too (#940).
+
+- New tests show what PowerIO preserves when it rewrites MATPOWER case14
+  and the IEEE 13-bus OpenDSS feeder in their original formats
+  ([#957](https://github.com/eigenergy/powerio/issues/957)).
 
 ## 0.12.5
 
@@ -865,7 +927,7 @@
   `CNData` and `TSData` cables is refused. A line on a tape-shielded geometry was
   `READ.DSS.GEOMETRY_UNRESOLVED` before.
 - Distribution CIM and MG-RAVENS segments without a `PerLengthImpedance` that name a
-  `WireSpacingInfo` take the impedance of their wire catalog entries (`OverheadWireInfo`,
+  `WireSpacingInfo` derive their impedance from conductor properties (`OverheadWireInfo`,
   `WireInfo`, `ConcentricNeutralCableInfo`, `TapeShieldCableInfo`) on their `WirePosition`s,
   calculated by the same OpenDSS line constants under OpenDSS's default earth (Deri, 100 ohm-m).
   A neutral phase the segment's terminals do not state is Kron reduced. A position no phase
@@ -912,7 +974,7 @@
   unresolvable branches, an X/Y phase) is blocked as
   `READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED`: numerical use and conversion to another format
   refuse it, as they refuse a CIM segment without impedance, instead of writing the feeder
-  without it. In 0.12.0, which calculated no wire catalog segment, converting the MG-RAVENS
+  without it. In 0.12.0, line impedance could not be computed from conductor properties and positions. Converting the MG-RAVENS
   `IEEE13_Assets` example to OpenDSS succeeded with ten of its eleven segments missing. The MG-RAVENS round trip keeps the equipment.
 - Fix: `powerio convert` reports the reader's findings before the error when the conversion is
   refused, in text and in the `--diagnostics-format json` array; it printed only the error, so

@@ -1,0 +1,45 @@
+[TITLE]
+Two-loop network (Alperovits and Shamir, 1977), one feasible design.
+
+[JUNCTIONS]
+;ID   Elev   Demand
+2     150    100
+3     160    100
+4     155    120
+5     150    270
+6     165    330
+7     160    200
+
+[RESERVOIRS]
+;ID   Head
+1     210
+
+[PIPES]
+;ID  Node1 Node2 Length Diam   Roughness MinorLoss Status
+1    1     2     1000   457.2  130       0         Open
+2    2     3     1000   254.0  130       0         Open
+3    2     4     1000   406.4  130       0         Open
+4    4     5     1000   101.6  130       0         Open
+5    4     6     1000   406.4  130       0         Open
+6    6     7     1000   254.0  130       0         Open
+7    3     5     1000   254.0  130       0         Open
+8    7     5     1000   25.4   130       0         Open
+
+[OPTIONS]
+Units              CMH
+Headloss           H-W
+Demand Multiplier  1.0
+
+[TIMES]
+Duration 0
+
+[COORDINATES]
+1  0     2000
+2  1000  2000
+3  2000  2000
+4  1000  1000
+5  2000  1000
+6  1000  0
+7  2000  0
+
+[END]

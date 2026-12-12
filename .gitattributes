@@ -25,6 +25,10 @@ tests/data/dist/** linguist-vendored
 # intentionally CRLF (the format's native DOS line ending) and stay CRLF. #72.
 tests/data/** -text
 
+# The water crate's vendored EPANET and WaterModels.jl networks follow the
+# same rules: byte-exact round-trip references (-text, #72), and vendored.
+powerio-water/tests/data/** -text linguist-vendored
+
 # Preserve the verbatim upstream PGLib-HVDC license notice.
 tests/data/pglib-hvdc/LICENSE -whitespace
 

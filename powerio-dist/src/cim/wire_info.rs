@@ -1,6 +1,5 @@
-//! Wire catalog line impedance: a segment's `WireSpacingInfo`, its
-//! `WirePosition`s and the `WireInfo` classes its phases name, mapped onto the
-//! one DSS line constants kernel ([`crate::dss::geometry::catalog_matrices`]).
+//! Calculate line impedance from conductor properties (`WireInfo`) and positions
+//! (`WireSpacingInfo` and `WirePosition`) using the OpenDSS line constants ([`crate::dss::geometry::catalog_matrices`]).
 //!
 //! The CIM and MG-RAVENS readers both call [`segment_impedance`]; neither
 //! carries line constants of its own. CIM states every quantity in SI units:
@@ -14,7 +13,7 @@ use crate::dss::geometry::{
 use crate::model::ConductorMatrix;
 use std::collections::BTreeMap;
 
-/// The wire catalog classes [`segment_impedance`] reads.
+/// The CIM conductor classes [`segment_impedance`] reads.
 pub(crate) const CATALOG_CLASSES: &[&str] = &[
     "WireInfo",
     "OverheadWireInfo",
@@ -29,10 +28,10 @@ pub(crate) struct Position {
     pub y: Option<f64>,
 }
 
-/// A catalog entry's numeric property by CIM name.
+/// A conductor's numeric property by CIM name.
 pub(crate) type Lookup<'a> = Box<dyn Fn(&str) -> Option<f64> + 'a>;
 
-/// A wire catalog entry: its label and class, and its numeric properties.
+/// A CIM conductor specification with its label, class and numeric properties.
 pub(crate) struct Catalog<'a> {
     pub label: String,
     pub class: String,
@@ -78,7 +77,7 @@ impl Impedance {
     }
 }
 
-/// The name of a wire catalog segment's line code: `{segment}_lc`, then
+/// The name of a line code generated from conductor properties: `{segment}_lc`, then
 /// `{segment}_lc_2`, `_3`, … while `taken` says the candidate is in use.
 pub(crate) fn line_code_name(segment: &str, mut taken: impl FnMut(&str) -> bool) -> String {
     let base = format!("{segment}_lc");
@@ -205,7 +204,7 @@ fn wire(catalog: &Catalog<'_>, x: f64, y: f64, notes: &mut Vec<String>) -> Resul
         }
         _ => {
             return Err(format!(
-                "{label} is a {class}, not a wire or cable catalog entry"
+                "{label} is a {class}, not a supported wire or cable class"
             ));
         }
     };
@@ -230,6 +229,20 @@ pub(crate) fn segment_impedance(
     records: &[Position],
     conductors: &[Conductor<'_>],
     frequency: f64,
+) -> Result<Impedance, String> {
+    segment_impedance_with_neutrals(spacing, records, conductors, frequency, None)
+}
+
+/// Supplies the physical wires only for positions no segment phase names.
+pub(crate) type MissingNeutrals<'a> =
+    dyn FnMut(&BTreeMap<u32, (f64, f64)>, &[u32]) -> Result<Vec<Wire>, String> + 'a;
+
+pub(crate) fn segment_impedance_with_neutrals(
+    spacing: &str,
+    records: &[Position],
+    conductors: &[Conductor<'_>],
+    frequency: f64,
+    missing_neutrals: Option<&mut MissingNeutrals<'_>>,
 ) -> Result<Impedance, String> {
     let positions = positions(spacing, records)?;
     let mut notes = Vec::new();
@@ -256,7 +269,7 @@ pub(crate) fn segment_impedance(
         }
         let Some(catalog) = &conductor.catalog else {
             return Err(format!(
-                "ACLineSegmentPhase {label} names no wire or cable catalog entry"
+                "ACLineSegmentPhase {label} has no conductor specification"
             ));
         };
         let wire = wire(catalog, x, y, &mut notes)?;
@@ -268,22 +281,30 @@ pub(crate) fn segment_impedance(
     }
     let keep = wires.len();
     wires.extend(reduced);
-    let unnamed: Vec<String> = positions
+    let unnamed: Vec<u32> = positions
         .keys()
         .filter(|n| !taken.contains_key(n))
-        .map(u32::to_string)
+        .copied()
         .collect();
     if !unnamed.is_empty() {
-        return Err(format!(
-            "WireSpacingInfo {spacing} places {} conductors, but no ACLineSegmentPhase names a \
+        if let Some(complete) = missing_neutrals {
+            wires.extend(complete(&positions, &unnamed)?);
+        } else {
+            return Err(format!(
+                "WireSpacingInfo {spacing} places {} conductors, but no ACLineSegmentPhase names a \
              wire for position(s) {}; that conductor's wire (typically the neutral) is not \
              stated, so its effect on the phase impedance is unknown",
-            positions.len(),
-            unnamed.join(", ")
-        ));
+                positions.len(),
+                unnamed
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
     let matrices = catalog_matrices(wires, keep, frequency).map_err(|e| {
-        format!("the wire catalog conductors on WireSpacingInfo {spacing} are refused: {e}")
+        format!("cannot calculate line impedance for WireSpacingInfo {spacing}: {e}")
     })?;
     Ok(Impedance {
         r: matrices.r,
