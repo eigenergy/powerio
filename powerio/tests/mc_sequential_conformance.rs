@@ -845,3 +845,82 @@ fn serialize_refuses_simulation_identifiers_deserialize_would_reject() {
     .unwrap_err();
     assert!(err.to_string().contains("compatibility engine"), "{err}");
 }
+
+#[test]
+fn j01_growth_default_and_enabled_one_match_opendss_capi_0145() {
+    // Pinned against `DSS C-API 0.14.5`:
+    // - `growth=default` binds the built-in `GrowthShape.default`
+    //   (`year=(1 20) mult=(1.025 1.025)`), not the circuit `%growth`: with
+    //   `%growth=0` at year 3 a 10 kW load runs at 10.50625 kW.
+    // - A script that redefines `GrowthShape.default` uses its own curve.
+    // - `enabled=1` disables a load: only a leading `y` or `t` enables it.
+    let deck = |extra: &str, year: u32| {
+        format!(
+            "Clear\n\
+             New Circuit.g basekv=12.47 pu=1.0 phases=3 bus1=src r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001\n\
+             {extra}\
+             New Load.gd bus1=src.1.0 phases=1 conn=wye kv=7.2 kw=10 kvar=0 vminpu=0.8 vmaxpu=1.2 growth=default\n\
+             New Load.plain bus1=src.2.0 phases=1 conn=wye kv=7.2 kw=10 kvar=0 vminpu=0.8 vmaxpu=1.2\n\
+             New Load.one bus1=src.3.0 phases=1 conn=wye kv=7.2 kw=10 kvar=0 vminpu=0.8 vmaxpu=1.2 enabled=no\n\
+             Edit Load.one enabled=1\n\
+             Set voltagebases=(12.47)\nCalcVoltageBases\n\
+             Set mode=yearly year={year} number=1 stepsize=1h %growth=0 controlmode=off\nSolve\n"
+        )
+    };
+    let module = import_deck("growth_builtin.dss", &deck("", 3));
+    let sim = module.value();
+    assert!(
+        !sim.bindings()
+            .iter()
+            .find(|b| b.load == "one")
+            .unwrap()
+            .enabled
+    );
+    assert_load_steps(
+        sim,
+        &[&[
+            ("gd", 10_506.25, 0.0),
+            ("plain", 10_000.0, 0.0),
+            ("one", 0.0, 0.0),
+        ]],
+    );
+
+    let module = import_deck(
+        "growth_redefined.dss",
+        &deck(
+            "New GrowthShape.default npts=2 year=(1 2) mult=(1.05 1.10)\n",
+            2,
+        ),
+    );
+    assert_load_steps(
+        module.value(),
+        &[&[("gd", 10_500.0, 0.0), ("plain", 10_000.0, 0.0)]],
+    );
+}
+
+#[test]
+fn sampled_snapshot_drops_the_stale_power_factor() {
+    // P and Q multipliers of 1 and 0.5 on a 10 kW, pf=0.8 load give 3.75 kvar;
+    // the projected network must carry that, not the source pf.
+    let module = import_deck(
+        "pf.dss",
+        "Clear\n\
+         New Circuit.p basekv=12.47 pu=1.0 phases=3 bus1=src r1=0.000001 x1=0.000001 r0=0.000001 x0=0.000001\n\
+         New LoadShape.s npts=1 interval=1 mult=(1.0) qmult=(0.5)\n\
+         New Load.ld bus1=src.1.0 phases=1 conn=wye kv=7.2 kw=10 pf=0.8 vminpu=0.8 vmaxpu=1.2 daily=s\n\
+         Set voltagebases=(12.47)\nCalcVoltageBases\n\
+         Set mode=daily number=1 stepsize=1h controlmode=off\nSolve\n",
+    );
+    let sim = module.value();
+    let sample = sim.step_schedule(0).unwrap().sample_time;
+    let (instance, _) = sim.to_mc_ac_pf_at(sample).unwrap();
+    let load = instance
+        .network()
+        .loads()
+        .iter()
+        .find(|l| l.name == "ld")
+        .unwrap();
+    assert!(!load.extras.contains_key("pf"), "{:?}", load.extras);
+    let q: f64 = load.q_nom.iter().sum();
+    assert!((q - 3_750.0).abs() < 1e-6, "{q}");
+}

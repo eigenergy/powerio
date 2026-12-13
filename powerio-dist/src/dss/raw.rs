@@ -294,7 +294,7 @@ pub struct RawDss {
     total_preserved: usize,
     /// One of the whole parse ceilings was crossed: the terminal refusal is
     /// recorded and no further script text executes.
-    halted: bool,
+    pub(super) halted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1366,6 +1366,33 @@ impl<L: Loader> Executor<'_, L> {
         }
     }
 
+    /// `Enable`/`Disable` of one load, or every load with `Load.*`.
+    fn do_load_enabled(&mut self, name: &str, enabled: bool) {
+        if name == "*" {
+            // Charge each visited object, as the Line and Vsource
+            // wildcards do, so repeated wildcards stay within the
+            // whole parse budget.
+            let count = self.raw.objects.len();
+            if self.raw.total_props.saturating_add(count) > self.limits.max_properties {
+                self.raw
+                    .halt("load state assignments exceeded the whole parse budget".into());
+                return;
+            }
+            self.raw.total_props += count;
+            for (idx, obj) in self.raw.objects.iter().enumerate() {
+                if obj.class == "load" {
+                    self.raw.load_sim.entry(idx).or_default().enabled = enabled;
+                }
+            }
+        } else if let Some(&idx) = self
+            .raw
+            .index
+            .get(&("load".into(), name.to_ascii_lowercase()))
+        {
+            self.raw.load_sim.entry(idx).or_default().enabled = enabled;
+        }
+    }
+
     fn do_enabled(&mut self, verb: &str, scan: &mut Scanner, ctx: &dyn Fn(String) -> String) {
         let canonical = COMMANDS[command_index(verb).unwrap()];
         if !self.raw.charge_preserved() {
@@ -1398,6 +1425,20 @@ impl<L: Loader> Executor<'_, L> {
                 location: ctx(canonical.to_owned()),
             });
         }
+        let materialized = ["line", "load", "vsource"]
+            .iter()
+            .any(|known| class.eq_ignore_ascii_case(known));
+        if !materialized {
+            // The static reader keeps only Line, Load, and Vsource enable
+            // state. Any other target would leave the sequential importer's
+            // circuit different from the script's, so it is refused there.
+            self.raw
+                .sim_events
+                .push(super::sim::RawSimEvent::UnsupportedCommand {
+                    verb: format!("{canonical} {class}.{name}"),
+                    location: ctx(canonical.to_owned()),
+                });
+        }
         if class.eq_ignore_ascii_case("fault") {
             self.raw.warn(
                 &C::READ_DSS_FAULT_UNRESOLVED,
@@ -1412,20 +1453,7 @@ impl<L: Loader> Executor<'_, L> {
             return;
         }
         if class.eq_ignore_ascii_case("load") {
-            let enabled = canonical == "enable";
-            if name == "*" {
-                for (idx, obj) in self.raw.objects.iter().enumerate() {
-                    if obj.class == "load" {
-                        self.raw.load_sim.entry(idx).or_default().enabled = enabled;
-                    }
-                }
-            } else if let Some(&idx) = self
-                .raw
-                .index
-                .get(&("load".into(), name.to_ascii_lowercase()))
-            {
-                self.raw.load_sim.entry(idx).or_default().enabled = enabled;
-            }
+            self.do_load_enabled(name, canonical == "enable");
             return;
         }
         if !class.eq_ignore_ascii_case("vsource") {

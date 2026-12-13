@@ -212,7 +212,9 @@ impl<L: Loader> Executor<'_, L> {
                     }
                     return;
                 }
-                entry.growth = (!is_default).then_some(lower);
+                // `default` names the built-in GrowthShape (2.5 % a year
+                // unless the script redefines it), not the circuit `%growth`.
+                entry.growth = Some(lower);
             }
             "status" => {
                 if trimmed.is_empty() {

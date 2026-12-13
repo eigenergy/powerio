@@ -482,6 +482,13 @@ impl OrderedOptionState {
                     )));
                 };
             }
+            Some(name @ ("allocationfactors" | "cfactors")) => {
+                // Both assign every load's factor and its nominal power spec
+                // type (3 or 4), which the sequential subset does not evaluate.
+                return Err(sim_err(format!(
+                    "{location}: `Set {name}={trimmed}` changes every load's nominal power specification, which the restricted sequential subset does not evaluate"
+                )));
+            }
             _ => {}
         }
         Ok(())
@@ -512,6 +519,26 @@ pub fn extract_dss_simulation(
             sim_err("OpenDSS simulation source declares no `New Circuit`")
                 .with_source(source.clone()),
         );
+    }
+
+    // A read cut short by its budgets, or a value it clamped, describes a
+    // different circuit from the script (a dropped `kw=` runs at the default
+    // kW). The static reader warns; the sequential importer refuses.
+    let truncation: Vec<Diagnostic> = raw
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code() == C::READ_DSS_VALUE_CLAMPED.code
+                || d.code() == C::READ_DSS_INCLUDE_BUDGET.code
+        })
+        .cloned()
+        .collect();
+    if raw.halted || !truncation.is_empty() {
+        return Err(sim_err(
+            "the OpenDSS read was truncated or clamped at its limits; the sequential importer reads only complete scripts",
+        )
+        .with_diagnostics(truncation)
+        .with_source(source.clone()));
     }
 
     if let Some(location) = &raw.repeated_circuit {
@@ -684,9 +711,14 @@ pub fn extract_dss_simulation(
     // Lower the passive multiconductor network under the sequential profile.
     let (network, lowered_diags) =
         lower_network_with_profile(&raw, LoweringProfile::SequentialSimulation);
-    let has_hard_read_error = lowered_diags
-        .iter()
-        .any(|d| d.severity() == powerio_core::DiagnosticSeverity::Error);
+    // A budget truncation or clamp leaves the read network different from
+    // the script (a dropped `kw=` runs at the default kW), so it refuses the
+    // import even though the static reader reports it as a warning.
+    let has_hard_read_error = lowered_diags.iter().any(|d| {
+        d.severity() == powerio_core::DiagnosticSeverity::Error
+            || d.code() == C::READ_DSS_VALUE_CLAMPED.code
+            || d.code() == C::READ_DSS_INCLUDE_BUDGET.code
+    });
     diagnostics.extend(lowered_diags);
     if has_hard_read_error {
         return Err(Error::new(
@@ -820,14 +852,28 @@ fn extract_bindings_and_profiles(
 
     let mut growth_profiles_map: BTreeMap<String, DistGrowthProfile> = BTreeMap::new();
     for name in needed_growths {
-        let shape = raw
-            .growth_shape(&name)
-            .ok_or_else(|| sim_err(format!("referenced GrowthShape `{name}` was not found")))?;
-        let profile = shape.to_profile(&name).map_err(|err| {
-            sim_err(format!(
-                "GrowthShape `{name}` cannot be materialized: {err}"
-            ))
-        })?;
+        let profile = match raw.growth_shape(&name) {
+            Some(shape) => shape.to_profile(&name).map_err(|err| {
+                sim_err(format!(
+                    "GrowthShape `{name}` cannot be materialized: {err}"
+                ))
+            })?,
+            // DSS C-API 0.14.5 defines `GrowthShape.default` as
+            // `npts=2 year=(1 20) mult=(1.025 1.025)`.
+            None if name == "default" => {
+                let growth = 1.0 + 2.5 / 100.0;
+                DistGrowthProfile::new(
+                    "default",
+                    std::sync::Arc::from([1, 20]),
+                    std::sync::Arc::from([growth, growth]),
+                )?
+            }
+            None => {
+                return Err(sim_err(format!(
+                    "referenced GrowthShape `{name}` was not found"
+                )));
+            }
+        };
         growth_profiles_map.insert(name, profile);
     }
 

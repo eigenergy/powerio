@@ -1,8 +1,10 @@
+use std::fmt::Write as _;
+
 use powerio_core::{SimulationDuration, SimulationInstant, Source};
 use powerio_dist::{
-    DistProfileMeaning, DistProfilePrecision, DssShapeClass, DssSimulationImportOptions,
-    DssSimulationMode, LoadLawQualificationPolicy, extract_dss_simulation, parse,
-    project_fixed_state_network,
+    DistProfileMeaning, DistProfilePrecision, DssReadLimits, DssShapeClass,
+    DssSimulationImportOptions, DssSimulationMode, LoadLawQualificationPolicy,
+    extract_dss_simulation, parse, project_fixed_state_network,
 };
 
 #[test]
@@ -205,6 +207,33 @@ fn unsupported_sequences_and_missing_references_report_locations() {
             "edit load.l1 kwh=7200 kwhdays=30\nset mode=daily controlmode=off\nsolve\n",
             "SIM_READINESS.LOAD.NOMINAL_POWER_UNSUPPORTED",
         ),
+        (
+            // Set allocationfactors/cfactors restate every load's nominal power.
+            "set allocationfactors=0.5\nset mode=daily controlmode=off\nsolve\n",
+            "`Set allocationfactors=0.5` changes every load's nominal power",
+        ),
+        (
+            "set cfactors=4\nset mode=daily controlmode=off\nsolve\n",
+            "`Set cfactors=4` changes every load's nominal power",
+        ),
+        (
+            // Only Line, Load, and Vsource enable state is materialized.
+            "new capacitor.c1 bus1=src phases=3 kvar=100 kv=0.4156921938\n\
+             disable capacitor.c1\nset mode=daily controlmode=off\nsolve\n",
+            "`disable capacitor.c1` is outside the restricted sequential simulation subset",
+        ),
+        (
+            "new transformer.t1 phases=3 windings=2 buses=[src.1.2.3 lv.1.2.3.0] conns=[wye wye] \
+             kvs=[0.4156921938 0.4156921938] kvas=[500 500] xhl=4\n\
+             new regcontrol.r1 transformer=t1 winding=2 vreg=120 ptratio=2 tapnum=4\n\
+             set mode=daily controlmode=off\nsolve\n",
+            "SIM_READINESS.CONTROL.TAP_ASSIGNMENT_UNSUPPORTED",
+        ),
+        (
+            "new load.ln phases=1 bus1=src.1.5 kv=0.24 kw=5 kvar=1 model=1 rneut=10 xneut=0\n\
+             set mode=daily controlmode=off\nsolve\n",
+            "SIM_READINESS.LOAD.NEUTRAL_IMPEDANCE_UNSUPPORTED",
+        ),
     ] {
         let deck = format!(
             "new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n\
@@ -318,4 +347,57 @@ solve
         .map(|l| l.name.as_str())
         .collect();
     assert_eq!(loads, ["lb"]);
+}
+
+#[test]
+fn rneut_on_a_grounded_neutral_qualifies() {
+    let deck = "\
+new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3
+new load.l1 phases=1 bus1=src.1 kv=0.24 kw=50 kvar=20 model=1 rneut=10 xneut=0
+set mode=daily controlmode=off
+solve
+";
+    let src = Source::from_memory("rneut.dss", deck.as_bytes()).unwrap();
+    extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap();
+}
+
+#[test]
+fn parse_budget_truncation_refuses_sequential_import() {
+    // A load's `kw=` dropped at the property budget would run at the default
+    // kW; the static reader warns, the sequential importer refuses.
+    let mut deck =
+        String::from("new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n");
+    for k in 0..8 {
+        writeln!(
+            deck,
+            "new load.l{k} phases=1 bus1=src.1 kv=0.24 kw=50 kvar=20 model=1"
+        )
+        .unwrap();
+    }
+    let truncating = deck.clone() + "set mode=daily controlmode=off\nsolve\n";
+    let src = Source::from_memory("budget.dss", truncating.as_bytes()).unwrap();
+    let options = DssSimulationImportOptions::default()
+        .with_read_limits(DssReadLimits::default().max_properties(30));
+    let err = extract_dss_simulation(&src, &options).unwrap_err();
+    assert!(
+        err.diagnostics()
+            .iter()
+            .any(|d| d.code() == "READ.DSS.VALUE_CLAMPED"),
+        "{err}"
+    );
+
+    // Repeated `Disable Load.*` wildcards are charged to the same budget.
+    let wildcard =
+        deck + &"disable load.*\n".repeat(64) + "set mode=daily controlmode=off\nsolve\n";
+    let src = Source::from_memory("wildcard.dss", wildcard.as_bytes()).unwrap();
+    let options = DssSimulationImportOptions::default()
+        .with_read_limits(DssReadLimits::default().max_properties(200));
+    let err = extract_dss_simulation(&src, &options).unwrap_err();
+    assert!(
+        err.diagnostics()
+            .iter()
+            .any(|d| d.code() == "READ.DSS.INCLUDE_BUDGET"),
+        "{err}: {:?}",
+        err.diagnostics()
+    );
 }

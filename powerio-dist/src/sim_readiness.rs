@@ -329,6 +329,7 @@ pub fn audit_simulation_capability(
     }
     for load in network.loads() {
         qualify_load_law(load, load_policy, &mut findings);
+        qualify_load_neutral_impedance(network, load, &mut findings);
     }
 
     // Active DER, switches, shunts, and control profiles
@@ -515,7 +516,10 @@ fn is_disabled_untyped(obj: &UntypedObject) -> bool {
 fn is_recognized_inactive_controller(obj: &UntypedObject) -> bool {
     let cls = obj.class.to_ascii_lowercase();
     match cls.as_str() {
-        "regcontrol" | "capcontrol" => true,
+        // `tapnum` sets the controlled transformer's tap when assigned, a
+        // physical state change the projection does not replay.
+        "regcontrol" => find_prop(obj, &["tapnum"]).is_none(),
+        "capcontrol" => true,
         "swtcontrol" => !obj.props.iter().any(|(k, _)| {
             k.as_deref().is_some_and(|k| {
                 k.eq_ignore_ascii_case("state") || k.eq_ignore_ascii_case("action")
@@ -565,6 +569,19 @@ fn classify_untyped_object(
                 obj.class, obj.name
             ),
             Some("remove native Monitor/EnergyMeter objects and use typed simulation observation requests".into()),
+        ));
+        return;
+    }
+    if cls == "regcontrol" && find_prop(obj, &["tapnum"]).is_some() {
+        findings.push(SimulationCapabilityFinding::new(
+            ReadinessSeverity::Blocker,
+            "SIM_READINESS.CONTROL.TAP_ASSIGNMENT_UNSUPPORTED",
+            comp,
+            format!(
+                "RegControl `{}` assigns `tapnum`, which moves its transformer's tap; the fixed-state projection does not replay it",
+                obj.name
+            ),
+            Some("state the tap on the transformer with taps= and remove tapnum=".into()),
         ));
         return;
     }
@@ -697,6 +714,48 @@ fn classify_untyped_object(
     ));
 }
 
+/// Blocks a wye load that grounds an otherwise ungrounded neutral through
+/// `rneut`/`xneut`. OpenDSS adds that impedance between the neutral and
+/// earth (rneut < 0 leaves the neutral open), but the typed load keeps it
+/// only as an extra, so the simulated circuit would float the neutral.
+fn qualify_load_neutral_impedance(
+    network: &MulticonductorNetwork,
+    load: &DistLoad,
+    findings: &mut Vec<SimulationCapabilityFinding>,
+) {
+    if load.configuration == crate::model::Configuration::Delta {
+        return;
+    }
+    let rneut = load.extras.get("rneut").and_then(|value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    });
+    // A missing or unparsable rneut is not a stated grounding impedance.
+    if !rneut.is_some_and(|r: f64| r >= 0.0) {
+        return;
+    }
+    let Some(neutral) = load.terminal_map.last() else {
+        return;
+    };
+    let grounded = network
+        .bus(&load.bus)
+        .is_some_and(|bus| bus.grounded.iter().any(|g| g == neutral));
+    if grounded {
+        return;
+    }
+    findings.push(SimulationCapabilityFinding::new(
+        ReadinessSeverity::Blocker,
+        "SIM_READINESS.LOAD.NEUTRAL_IMPEDANCE_UNSUPPORTED",
+        ComponentId::new("load", &load.name).ok(),
+        format!(
+            "load `{}` grounds its neutral terminal `{neutral}` through rneut/xneut, which the typed load does not represent",
+            load.name
+        ),
+        Some("ground the neutral at the bus or model the grounding impedance as an explicit branch or shunt".into()),
+    ));
+}
+
 /// DSS load properties that select nominal power spec types 3 and 4.
 const LOAD_NOMINAL_POWER_UNSUPPORTED: [&str; 5] =
     ["xfkva", "allocationfactor", "kwh", "kwhdays", "cfactor"];
@@ -817,23 +876,112 @@ fn qualify_load_law(
             }
         }
         LoadLawQualificationPolicy::NativeSolverLaws => {
-            let needs_vnom = !matches!(
-                load.voltage_model,
-                DistLoadVoltageModel::ConstantPower { .. }
-            );
-            if needs_vnom && !valid_v_nom {
-                findings.push(SimulationCapabilityFinding::new(
-                    ReadinessSeverity::Blocker,
-                    "SIM_READINESS.LOAD.VNOM_INVALID",
-                    comp,
-                    format!(
-                        "load `{}` omits positive per-branch v_nom required by its voltage-dependent law",
-                        load.name
-                    ),
-                    Some("populate one positive finite v_nom per load branch".into()),
-                ));
-            }
+            qualify_native_load_law(load, branches, valid_v_nom, comp, findings);
         }
+    }
+}
+
+/// `NativeSolverLaws` qualification: positive nominal voltages for a
+/// voltage-dependent law and every coefficient the law needs.
+fn qualify_native_load_law(
+    load: &DistLoad,
+    branches: usize,
+    valid_v_nom: bool,
+    comp: Option<ComponentId>,
+    findings: &mut Vec<SimulationCapabilityFinding>,
+) {
+    let needs_vnom = !matches!(
+        load.voltage_model,
+        DistLoadVoltageModel::ConstantPower { .. }
+    );
+    if needs_vnom && !valid_v_nom {
+        findings.push(SimulationCapabilityFinding::new(
+            ReadinessSeverity::Blocker,
+            "SIM_READINESS.LOAD.VNOM_INVALID",
+            comp.clone(),
+            format!(
+                "load `{}` omits positive per-branch v_nom required by its voltage-dependent law",
+                load.name
+            ),
+            Some("populate one positive finite v_nom per load branch".into()),
+        ));
+    }
+    if !native_law_coefficients_valid(&load.voltage_model, branches) {
+        findings.push(SimulationCapabilityFinding::new(
+            ReadinessSeverity::Blocker,
+            "SIM_READINESS.LOAD.LAW_COEFFICIENTS_INVALID",
+            comp,
+            format!(
+                "load `{}` states a voltage law whose coefficients or voltage bounds are missing, mismatched to its {branches} branch(es), or not finite",
+                load.name
+            ),
+            Some("give one finite coefficient per load branch and finite positive voltage bounds".into()),
+        ));
+    }
+}
+
+/// Whether a native load law states every coefficient it needs: one finite
+/// value per branch for each ZIP or exponent vector, and finite positive
+/// voltage bounds.
+fn native_law_coefficients_valid(model: &DistLoadVoltageModel, branches: usize) -> bool {
+    let per_branch =
+        |values: &[f64]| values.len() == branches && values.iter().all(|v| v.is_finite());
+    let bound = |v: f64| v.is_finite() && v > 0.0;
+    match model {
+        DistLoadVoltageModel::ConstantPower { .. }
+        | DistLoadVoltageModel::ConstantCurrent { .. }
+        | DistLoadVoltageModel::ConstantImpedance { .. } => true,
+        DistLoadVoltageModel::Zip {
+            alpha_z,
+            alpha_i,
+            alpha_p,
+            beta_z,
+            beta_i,
+            beta_p,
+            ..
+        } => [alpha_z, alpha_i, alpha_p, beta_z, beta_i, beta_p]
+            .into_iter()
+            .all(|c| per_branch(c)),
+        DistLoadVoltageModel::BoundedZip {
+            alpha_z,
+            alpha_i,
+            alpha_p,
+            beta_z,
+            beta_i,
+            beta_p,
+            v_low_pu,
+            v_min_pu,
+            v_max_pu,
+            cutoff_pu,
+            ..
+        } => {
+            [alpha_z, alpha_i, alpha_p, beta_z, beta_i, beta_p]
+                .into_iter()
+                .all(|c| per_branch(c))
+                && [*v_low_pu, *v_min_pu, *v_max_pu].into_iter().all(bound)
+                && cutoff_pu.is_finite()
+        }
+        DistLoadVoltageModel::Exponential {
+            gamma_p, gamma_q, ..
+        } => per_branch(gamma_p) && per_branch(gamma_q),
+        DistLoadVoltageModel::BoundedExponential {
+            gamma_p,
+            gamma_q,
+            v_low_pu,
+            v_min_pu,
+            v_max_pu,
+            ..
+        } => {
+            per_branch(gamma_p)
+                && per_branch(gamma_q)
+                && [*v_low_pu, *v_min_pu, *v_max_pu].into_iter().all(bound)
+        }
+        DistLoadVoltageModel::BoundedConstantPower {
+            v_min_pu,
+            v_max_pu,
+            current_limit_pu,
+            ..
+        } => bound(*v_min_pu) && bound(*v_max_pu) && current_limit_pu.is_none_or(bound),
     }
 }
 
@@ -842,9 +990,12 @@ fn derive_source_equivalents(network: &MulticonductorNetwork) -> Vec<SourceEquiv
     // decomposed via `_pio_vsource_<name>_impedance` / `_pio_vsource_<name>_return_<k>`.
     let mut impedance_by_emf_bus: BTreeMap<String, (&str, &str, &[String])> = BTreeMap::new();
     for line in network.lines() {
-        if line.name.to_ascii_lowercase().starts_with("_pio_vsource_") {
+        if network
+            .identifier_key(&line.name)
+            .starts_with("_pio_vsource_")
+        {
             impedance_by_emf_bus.insert(
-                line.bus_from.to_ascii_lowercase(),
+                network.identifier_key(&line.bus_from),
                 (&line.name, &line.bus_to, &line.terminal_map_to),
             );
         }
@@ -853,7 +1004,9 @@ fn derive_source_equivalents(network: &MulticonductorNetwork) -> Vec<SourceEquiv
     let mut grouped: BTreeMap<String, SourceEquivalentMap> = BTreeMap::new();
     let mut order = Vec::new();
     for src in network.sources() {
-        let lower_name = src.name.to_ascii_lowercase();
+        // `identifier_key` folds case only for OpenDSS sources, so distinct
+        // names in a case-sensitive network stay distinct.
+        let lower_name = network.identifier_key(&src.name);
         let physical_name = if let Some(rest) = lower_name.strip_prefix("_pio_vsource_")
             && let Some((base, _)) = rest.rsplit_once("_return_")
         {
@@ -870,7 +1023,7 @@ fn derive_source_equivalents(network: &MulticonductorNetwork) -> Vec<SourceEquiv
 
         let entry = grouped.entry(physical_name.clone()).or_insert_with(|| {
             order.push(physical_name);
-            let emf_key = src.bus.to_ascii_lowercase();
+            let emf_key = network.identifier_key(&src.bus);
             if let Some(&(imp_line, phys_bus, phys_terms)) = impedance_by_emf_bus.get(&emf_key) {
                 SourceEquivalentMap {
                     name: src.name.clone(),
@@ -1080,5 +1233,57 @@ new transformer.t1 phases=3 windings=2 buses=[src.1.2.3 loadbus.1.2.3.0] conns=[
             report.inactive_controls[0].target_element.as_deref(),
             Some("transformer.t1")
         );
+    }
+
+    #[test]
+    fn native_laws_need_their_coefficients() {
+        let dss_text = "\
+new circuit.sub basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3
+new load.l1 phases=1 bus1=src.1 kv=0.24 kw=10 kvar=5 model=1
+";
+        let mut net = crate::parse(Source::from_memory("zip.dss", dss_text.as_bytes()).unwrap())
+            .unwrap()
+            .into_value();
+        let codes = |net: &MulticonductorNetwork| -> Vec<String> {
+            audit_simulation_capability(net, true, LoadLawQualificationPolicy::NativeSolverLaws)
+                .blockers()
+                .map(|f| f.code.clone())
+                .collect()
+        };
+        assert!(codes(&net).is_empty(), "{:?}", codes(&net));
+        let v_nom = net.loads()[0].voltage_model.v_nom().to_vec();
+        net.loads_mut()[0].voltage_model = DistLoadVoltageModel::Zip {
+            v_nom: v_nom.clone(),
+            alpha_z: Vec::new(),
+            alpha_i: vec![0.0],
+            alpha_p: vec![1.0],
+            beta_z: vec![0.0],
+            beta_i: vec![0.0],
+            beta_p: vec![1.0],
+        };
+        assert!(codes(&net).contains(&"SIM_READINESS.LOAD.LAW_COEFFICIENTS_INVALID".to_owned()));
+        net.loads_mut()[0].voltage_model = DistLoadVoltageModel::Exponential {
+            v_nom,
+            gamma_p: vec![f64::NAN],
+            gamma_q: vec![2.0],
+        };
+        assert!(codes(&net).contains(&"SIM_READINESS.LOAD.LAW_COEFFICIENTS_INVALID".to_owned()));
+    }
+
+    #[test]
+    fn source_grouping_keeps_case_distinct_names_outside_opendss() {
+        let dss_text = "new circuit.sub basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n";
+        let mut net = crate::parse(Source::from_memory("case.dss", dss_text.as_bytes()).unwrap())
+            .unwrap()
+            .into_value();
+        let mut upper = net.sources()[0].clone();
+        upper.name = upper.name.to_ascii_uppercase();
+        upper.bus = upper.bus.to_ascii_uppercase();
+        net.sources_mut().push(upper);
+        // OpenDSS names are case insensitive: one physical source.
+        assert_eq!(derive_source_equivalents(&net).len(), 1);
+        // Elsewhere `source` and `SOURCE` are two sources.
+        *net.source_format_mut() = None;
+        assert_eq!(derive_source_equivalents(&net).len(), 2);
     }
 }

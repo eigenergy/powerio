@@ -1083,6 +1083,10 @@ impl McSequentialSimulation {
         let (projection, mut diagnostics) = self.fixed_state_projection()?;
         let mut net = projection.into_network();
         for (load, compiled) in net.loads_mut().iter_mut().zip(&self.compiled_loads) {
+            // The sampled P and Q vary independently, so the source power
+            // factor no longer describes the load; the DSS writer would
+            // otherwise prefer it over `q_nom`.
+            load.extras.remove("pf");
             for (idx, &(p_w, q_var)) in pq[compiled.branch_range.clone()].iter().enumerate() {
                 load.p_nom[idx] = p_w;
                 load.q_nom[idx] = q_var;
