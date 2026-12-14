@@ -1896,6 +1896,7 @@ mod tests {
             ],
         );
         let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert_eq!(parsed.network.base_mva(), 100.0);
         let br = &parsed.network.branches()[0];
         close(br.r, 0.125); // 0.0625 * 100/50
         close(br.x, 0.5);
@@ -1918,7 +1919,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let network = format!("name,powerio_base_mva\\ncase,{value}\\n");
+            let network = format!("name,powerio_base_mva\ncase,{value}\n");
             let dir = folder(
                 &format!("bad-system-base-{index}"),
                 &[
@@ -1941,7 +1942,7 @@ mod tests {
         let dir = folder(
             "empty-system-base",
             &[
-                ("network.csv", "name,powerio_base_mva\\ncase,\\n"),
+                ("network.csv", "name,powerio_base_mva\ncase,\n"),
                 ("buses.csv", "name,v_nom\\n1,110\\n"),
             ],
         );
