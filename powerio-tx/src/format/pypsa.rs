@@ -1150,17 +1150,14 @@ fn read_base_mva(network_row: Option<&CsvRow>) -> Result<f64> {
     let Some(raw) = network_row.and_then(|row| row.get("powerio_base_mva")) else {
         return Ok(1.0);
     };
-    let value = raw.parse::<f64>().map_err(|_| {
-        bad(format!(
-            "network.csv row 1: column `powerio_base_mva` must be a positive finite number (got `{raw}`)"
-        ))
-    })?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(bad(format!(
-            "network.csv row 1: column `powerio_base_mva` must be a positive finite number (got `{raw}`)"
-        )));
-    }
-    Ok(value)
+    raw.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| {
+            bad(format!(
+                "network.csv row 1: column `powerio_base_mva` must be a positive finite number (got `{raw}`)"
+            ))
+        })
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -1915,7 +1912,7 @@ mod tests {
 
     #[test]
     fn invalid_declared_powerio_base_mva_is_rejected() {
-        for (index, value) in ["not-a-number", "NaN", "inf", "0", "-100"]
+        for (index, value) in ["not-a-number", "NaN", "inf", "1e999", "0", "-100"]
             .into_iter()
             .enumerate()
         {
