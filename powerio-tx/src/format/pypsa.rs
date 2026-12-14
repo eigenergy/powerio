@@ -2437,8 +2437,7 @@ mod tests {
             );
             let error = read_pypsa_csv_folder(&dir).unwrap_err().to_string();
             assert!(
-                error.contains("network.csv row 1")
-                    && error.contains("powerio_base_mva"),
+                error.contains("network.csv row 1") && error.contains("powerio_base_mva"),
                 "value {value:?}: {error}"
             );
             let _ = fs::remove_dir_all(dir);
