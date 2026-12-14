@@ -121,6 +121,7 @@ __all__ = [
     "McAcOpfSolution",
     "McAcPfInstance",
     "McAcPfSolution",
+    "McSequentialSimulation",
     "MonitoredSet",
     "MulticonductorNetwork",
     "NetworkUpdate",
@@ -173,6 +174,7 @@ __all__ = [
     "emit",
     "features",
     "from_ppc",
+    "import_dss_sequential_simulation",
     "parse",
     "parse_geo",
     "powerworld",
@@ -1539,6 +1541,40 @@ class McAcOpfInstance(_MulticonductorCalculation):
 
 
 @_guard_class
+class McSequentialSimulation(_MulticonductorCalculation):
+    """A controls-off multiconductor sequential simulation specification."""
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """Run-wide clock, scaling, and compatibility settings."""
+        return self.module._inner._mc_sequential_settings()
+
+    @property
+    def capability_report(self) -> dict[str, Any]:
+        """Electrical qualification findings, inactive controls, and source equivalents."""
+        return self.module._inner._mc_sequential_capability_report()
+
+    @property
+    def load_branches(self) -> list[dict[str, Any]]:
+        """Pre-resolved canonical load branches in stable order."""
+        return self.module._inner._mc_sequential_load_branches()
+
+    def step_schedule(self, step_index: int) -> dict[str, Any]:
+        """Sample instant, step duration, and post-step clock for zero-based ``step_index``."""
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise TypeError("step_index must be an integer")
+        if step_index < 0:
+            raise ValueError("step_index must be nonnegative")
+        return self.module._inner._mc_sequential_step_schedule(step_index)
+
+    def evaluate_loads_at(self, seconds: float) -> list[dict[str, Any]]:
+        """Evaluate effective per-branch active and reactive powers (W, var) at ``seconds``."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            raise TypeError("seconds must be a real number")
+        return self.module._inner._mc_sequential_evaluate_loads_at(float(seconds))
+
+
+@_guard_class
 class AcScucInstance(_BalancedCalculation):
     """An AC security constrained unit commitment calculation instance."""
 
@@ -1819,6 +1855,7 @@ _VALUE_CLASSES: dict[str, type[_TypedValue]] = {
     "powerio.AcOtsInstance": AcOtsInstance,
     "powerio.McAcPfInstance": McAcPfInstance,
     "powerio.McAcOpfInstance": McAcOpfInstance,
+    "powerio.McSequentialSimulation": McSequentialSimulation,
     "powerio.LinDist3FlowPfInstance": LinDist3FlowPfInstance,
     "powerio.LinDist3FlowOpfInstance": LinDist3FlowOpfInstance,
     "powerio.AcScucInstance": AcScucInstance,
@@ -2274,6 +2311,79 @@ def parse(
             buffers.append((buffer_name, bytes(buffer_data)))
     data, source_name = _memory_from_source(source, name)
     return PioModule(_powerio._PioModule._parse_memory(data, source_name, format, selection, buffers, balanced_selection, dss_limits))
+
+
+@_guard
+def import_dss_sequential_simulation(
+    source: Any,
+    *,
+    name: Optional[str] = None,
+    acquisition_root: Optional[Any] = None,
+    named_buffers: Optional[Mapping[str, bytes]] = None,
+    override_controls_off: bool = False,
+    load_law_policy: str = "qualified_dss_subset",
+    dss_max_include_bytes: Optional[int] = None,
+    dss_max_properties: Optional[int] = None,
+) -> PioModule:
+    """Import a restricted controls-off OpenDSS sequential simulation script."""
+    if not isinstance(override_controls_off, bool):
+        raise TypeError("override_controls_off must be a bool")
+    if not isinstance(load_law_policy, str):
+        raise TypeError("load_law_policy must be a string")
+    dss_limits = None
+    for limit_name, limit in (
+        ("dss_max_include_bytes", dss_max_include_bytes),
+        ("dss_max_properties", dss_max_properties),
+    ):
+        if limit is None:
+            continue
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError(f"{limit_name} must be an integer")
+        if limit < 0:
+            raise ValueError(f"{limit_name} must not be negative")
+        dss_limits = (dss_max_include_bytes, dss_max_properties)
+    path = _path_from_source(source)
+    if path is not None:
+        if name is not None:
+            raise ValueError("name is only valid for memory and file object sources")
+        if named_buffers is not None:
+            raise ValueError("named_buffers applies only to memory and file object sources")
+        root = _path_from_source(acquisition_root) if acquisition_root is not None else None
+        if acquisition_root is not None and root is None:
+            raise TypeError("acquisition_root must be a path")
+        return PioModule(
+            _powerio._PioModule._import_dss_simulation_path(
+                path,
+                override_controls_off,
+                load_law_policy,
+                root,
+                dss_limits,
+            )
+        )
+    if acquisition_root is not None:
+        raise ValueError("acquisition_root applies only to path sources")
+    buffers = None
+    if named_buffers is not None:
+        if not isinstance(named_buffers, Mapping):
+            raise TypeError("named_buffers must map relative names to bytes-like data")
+        buffers = []
+        for buffer_name, buffer_data in named_buffers.items():
+            if not isinstance(buffer_name, str) or not isinstance(
+                buffer_data, (bytes, bytearray, memoryview)
+            ):
+                raise TypeError("named_buffers must map relative names to bytes-like data")
+            buffers.append((buffer_name, bytes(buffer_data)))
+    data, source_name = _memory_from_source(source, name)
+    return PioModule(
+        _powerio._PioModule._import_dss_simulation_memory(
+            data,
+            source_name,
+            override_controls_off,
+            load_law_policy,
+            buffers,
+            dss_limits,
+        )
+    )
 
 
 def _result_from_native(result: dict[str, Any]) -> EmitResult:

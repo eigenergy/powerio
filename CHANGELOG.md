@@ -48,6 +48,17 @@
   PV or reference bus and reports conflicting setpoints. Reading the file
   restores the original bus voltage magnitude (#955).
 
+- Add `McSequentialSimulation` (`powerio.McSequentialSimulation`), checked
+  simulation clocks, typed load/growth profiles, capability qualification, and
+  `import_dss_sequential_simulation` for controls-off OpenDSS modes (#818).
+
+- OpenDSS `Load` records now evaluate `kva=` specifications (`kW = kva * |pf|`)
+  during static `parse` as well as sequential simulation import (#818).
+
+- Canonical OpenDSS output omits a load's `growth=` reference with
+  `EMIT.DSS.EXTRAS_DROPPED`, as it already does for `daily=`, `yearly=`, and
+  `duty=`, since GrowthShape objects are not regenerated (#818).
+
 - PSS/E RAW and RAWX output gives every branch between one pair of buses its
   own circuit id. PSS/E names a non-transformer branch and a two winding
   transformer alike by their two buses, in either order, and the circuit id,

@@ -782,6 +782,16 @@ impl DssWriter {
                 );
                 continue;
             }
+            // GrowthShape objects are not regenerated either.
+            if class == "load" && key == "growth" {
+                self.warn(
+                    &C::EMIT_DSS_EXTRAS_DROPPED,
+                    format!(
+                        "{class} {name}: extra `growth` growthshape reference omitted from the static snapshot; its definition is not regenerated"
+                    ),
+                );
+                continue;
+            }
             let known = table.is_some_and(|t| t.props.contains(&key.as_str()));
             let text = value
                 .as_str()

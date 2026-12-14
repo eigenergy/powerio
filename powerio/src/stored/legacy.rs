@@ -108,6 +108,7 @@ pub(super) fn read_ratings(value: &mut StoredValue) {
         | StoredValue::MulticonductorOperatingPointTimeSeriesScenarioSet(_)
         | StoredValue::McAcPfInstance(_)
         | StoredValue::McAcOpfInstance(_)
+        | StoredValue::McSequentialSimulation(_)
         | StoredValue::LinDist3FlowPfInstance(_)
         | StoredValue::LinDist3FlowOpfInstance(_)
         | StoredValue::McAcPfSolution(_)

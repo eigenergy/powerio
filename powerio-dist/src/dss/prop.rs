@@ -738,6 +738,14 @@ class!(
     ["nconds", "nphases", "x", "h", "units", "like"]
 );
 
+class!(
+    GROWTHSHAPE,
+    "growthshape",
+    [
+        "npts", "year", "mult", "csvfile", "sngfile", "dblfile", "like"
+    ]
+);
+
 /// Classes with ordered property tables; other classes remain untyped.
 static CLASSES: &[&DssClass] = &[
     &LINE,
@@ -749,6 +757,7 @@ static CLASSES: &[&DssClass] = &[
     &LINE_SPACING,
     &LOAD,
     &LOADSHAPE,
+    &GROWTHSHAPE,
     &TRANSFORMER,
     &XFMR_CODE,
     &VSOURCE,

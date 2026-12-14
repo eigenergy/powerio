@@ -21,6 +21,7 @@ pub(crate) mod nonfinite;
 mod output;
 mod records;
 mod scenario;
+mod simulation_time;
 mod source;
 mod tagged;
 mod time_series;
@@ -46,6 +47,7 @@ pub use records::{
     SourceDescriptor, SourceId, SourceMapEntry, SourceRelation, SourceSpan,
 };
 pub use scenario::{SCENARIO_PROBABILITY_TOLERANCE, Scenario, ScenarioId, ScenarioSet};
+pub use simulation_time::{SimulationDuration, SimulationInstant};
 pub use source::{
     FormatId, IntoSource, MEMORY_SOURCE_NAME, Source, SourceBuffer, SourceTree, SourceTreeLimits,
 };
