@@ -1941,7 +1941,15 @@ fn parse_csv_table(text: &str, name: &str) -> Result<Option<CsvTable>> {
     }
     let column_of = std::sync::Arc::new(columns);
     let mut rows = Vec::new();
-    for fields in records {
+    for (index, fields) in records.enumerate() {
+        if fields.len() != headers.len() {
+            return Err(bad(format!(
+                "{name} row {}: expected {} columns from the header, found {}",
+                index + 1,
+                headers.len(),
+                fields.len()
+            )));
+        }
         rows.push(CsvRow {
             column_of: std::sync::Arc::clone(&column_of),
             fields,
@@ -2454,6 +2462,37 @@ mod tests {
         let parsed = read_pypsa_csv_folder(&dir).unwrap();
         assert!(!parsed.network.branches()[0].in_service);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn csv_records_must_match_the_header_width() {
+        for (index, data, found) in [
+            (0, "name,bus,active\nload1,1\n", 2),
+            (1, "name,bus\nload1,1,extra\n", 3),
+        ] {
+            let error = parse_csv_table(data, "loads.csv")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("loads.csv row 1")
+                    && error.contains(&format!("found {found}"))
+                    && error.contains("expected"),
+                "case {index}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_trailing_empty_csv_fields_keep_their_columns() {
+        let table = parse_csv_table(
+            "name,bus,active\nload1,1,\n",
+            "loads.csv",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(table.rows[0].get("name").map(String::as_str), Some("load1"));
+        assert_eq!(table.rows[0].get("bus").map(String::as_str), Some("1"));
+        assert_eq!(table.rows[0].get("active"), None);
     }
 
     #[test]
