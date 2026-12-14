@@ -2408,7 +2408,11 @@ mod tests {
                 "name,bus,g,b,active\nshunt1,1,0,0,enabled\n",
                 "active",
             ),
-            ("generators.csv", "name,bus,active\ngen1,1,enabled\n", "active"),
+            (
+                "generators.csv",
+                "name,bus,active\ngen1,1,enabled\n",
+                "active",
+            ),
             (
                 "lines.csv",
                 "name,bus0,bus1,r,x,s_nom,active\nline1,1,2,0.1,0.2,100,enabled\n",
@@ -2419,8 +2423,16 @@ mod tests {
                 "name,bus0,bus1,r,x,s_nom,active\nxf1,1,2,0.1,0.2,100,enabled\n",
                 "active",
             ),
-            ("storage_units.csv", "name,bus,active\nstore1,1,enabled\n", "active"),
-            ("links.csv", "name,bus0,bus1,active\nlink1,1,2,enabled\n", "active"),
+            (
+                "storage_units.csv",
+                "name,bus,active\nstore1,1,enabled\n",
+                "active",
+            ),
+            (
+                "links.csv",
+                "name,bus0,bus1,active\nlink1,1,2,enabled\n",
+                "active",
+            ),
             (
                 "lines.csv",
                 "name,bus0,bus1,r,x,s_nom,s_nom_extendable\nline1,1,2,0.1,0.2,100,yes\n",
@@ -2470,9 +2482,7 @@ mod tests {
             (0, "name,bus,active\nload1,1\n", 2),
             (1, "name,bus\nload1,1,extra\n", 3),
         ] {
-            let error = parse_csv_table(data, "loads.csv")
-                .unwrap_err()
-                .to_string();
+            let error = parse_csv_table(data, "loads.csv").unwrap_err().to_string();
             assert!(
                 error.contains("loads.csv row 1")
                     && error.contains(&format!("found {found}"))
@@ -2484,12 +2494,9 @@ mod tests {
 
     #[test]
     fn explicit_trailing_empty_csv_fields_keep_their_columns() {
-        let table = parse_csv_table(
-            "name,bus,active\nload1,1,\n",
-            "loads.csv",
-        )
-        .unwrap()
-        .unwrap();
+        let table = parse_csv_table("name,bus,active\nload1,1,\n", "loads.csv")
+            .unwrap()
+            .unwrap();
         assert_eq!(table.rows[0].get("name").map(String::as_str), Some("load1"));
         assert_eq!(table.rows[0].get("bus").map(String::as_str), Some("1"));
         assert_eq!(table.rows[0].get("active"), None);
@@ -2497,12 +2504,9 @@ mod tests {
 
     #[test]
     fn duplicate_csv_column_names_are_rejected() {
-        let error = parse_csv_table(
-            "name,bus,bus\nload1,1,2\n",
-            "loads.csv",
-        )
-        .unwrap_err()
-        .to_string();
+        let error = parse_csv_table("name,bus,bus\nload1,1,2\n", "loads.csv")
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("loads.csv")
                 && error.contains("duplicate column header 'bus'")
@@ -2516,10 +2520,7 @@ mod tests {
         let table = parse_csv_table(",snapshot\n0,now\n", "snapshots.csv")
             .unwrap()
             .unwrap();
-        assert_eq!(
-            table.rows[0].get("").map(String::as_str),
-            Some("0")
-        );
+        assert_eq!(table.rows[0].get("").map(String::as_str), Some("0"));
     }
 
     #[test]
