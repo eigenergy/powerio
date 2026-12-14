@@ -397,7 +397,8 @@ fn read_pypsa_csv_static(
     let mut zero_bound = 0;
     if let Some(table) = folder.optional("lines.csv")? {
         for (i, row) in table.rows.iter().enumerate() {
-            let is_extendable = read_bool_field(row, "lines.csv", i + 1, "s_nom_extendable", false)?;
+            let is_extendable =
+                read_bool_field(row, "lines.csv", i + 1, "s_nom_extendable", false)?;
             extendable += usize::from(is_extendable);
             let from = bus_ref("lines.csv", i + 1, row, "bus0", &id_of_name)?;
             let to = bus_ref("lines.csv", i + 1, row, "bus1", &id_of_name)?;
@@ -442,7 +443,8 @@ fn read_pypsa_csv_static(
     }
     if let Some(table) = folder.optional("transformers.csv")? {
         for (i, row) in table.rows.iter().enumerate() {
-            let is_extendable = read_bool_field(row, "transformers.csv", i + 1, "s_nom_extendable", false)?;
+            let is_extendable =
+                read_bool_field(row, "transformers.csv", i + 1, "s_nom_extendable", false)?;
             extendable += usize::from(is_extendable);
             let from = bus_ref("transformers.csv", i + 1, row, "bus0", &id_of_name)?;
             let to = bus_ref("transformers.csv", i + 1, row, "bus1", &id_of_name)?;
@@ -2372,11 +2374,7 @@ mod tests {
     #[test]
     fn malformed_boolean_columns_are_rejected_in_every_pypsa_table() {
         let cases = [
-            (
-                "loads.csv",
-                "name,bus,active\nload1,1,enabled\n",
-                "active",
-            ),
+            ("loads.csv", "name,bus,active\nload1,1,enabled\n", "active"),
             (
                 "shunt_impedances.csv",
                 "name,bus,g,b,active\nshunt1,1,0,0,enabled\n",
@@ -2422,10 +2420,7 @@ mod tests {
         for (index, (file, table, field)) in cases.into_iter().enumerate() {
             let dir = folder(
                 &format!("bad-boolean-{index}"),
-                &[
-                    ("buses.csv", "name,v_nom\n1,110\n2,110\n"),
-                    (file, table),
-                ],
+                &[("buses.csv", "name,v_nom\n1,110\n2,110\n"), (file, table)],
             );
             let error = read_pypsa_csv_folder(&dir).unwrap_err().to_string();
             assert!(
@@ -2440,7 +2435,7 @@ mod tests {
     fn explicit_false_active_flag_disables_equipment() {
         let dir = folder(
             "inactive-line",
-            &[ 
+            &[
                 ("buses.csv", "name,v_nom\n1,110\n2,110\n"),
                 (
                     "lines.csv",
