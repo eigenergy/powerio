@@ -118,9 +118,7 @@ fn read_pypsa_csv_static(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "pypsa".to_string());
-    let base_mva = network_row
-        .and_then(|r| r.f("powerio_base_mva"))
-        .unwrap_or(1.0);
+    let base_mva = read_base_mva(network_row)?;
 
     let bus_table = folder.required("buses.csv")?;
     let mut raw_names = Vec::with_capacity(bus_table.rows.len());
@@ -1144,6 +1142,27 @@ impl CsvRow {
     }
 }
 
+/// Read PowerIO's optional system-base extension. An absent or empty cell is
+/// a genuine PyPSA export and keeps the documented 1 MVA default; a stated
+/// but malformed, nonpositive, or non-finite value must not silently select
+/// that default because it changes every per-unit conversion in the case.
+fn read_base_mva(network_row: Option<&CsvRow>) -> Result<f64> {
+    let Some(raw) = network_row.and_then(|row| row.get("powerio_base_mva")) else {
+        return Ok(1.0);
+    };
+    let value = raw.parse::<f64>().map_err(|_| {
+        bad(format!(
+            "network.csv row 1: column `powerio_base_mva` must be a positive finite number (got `{raw}`)"
+        ))
+    })?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(bad(format!(
+            "network.csv row 1: column `powerio_base_mva` must be a positive finite number (got `{raw}`)"
+        )));
+    }
+    Ok(value)
+}
+
 fn bad(message: impl Into<String>) -> Error {
     Error::FormatRead {
         format: FMT,
@@ -1891,6 +1910,44 @@ mod tests {
             "{:?}",
             parsed.render_diagnostics()
         );
+    }
+
+    #[test]
+    fn invalid_declared_powerio_base_mva_is_rejected() {
+        for (index, value) in ["not-a-number", "NaN", "inf", "0", "-100"]
+            .into_iter()
+            .enumerate()
+        {
+            let network = format!("name,powerio_base_mva\\ncase,{value}\\n");
+            let dir = folder(
+                &format!("bad-system-base-{index}"),
+                &[
+                    ("network.csv", network.as_str()),
+                    ("buses.csv", "name,v_nom\\n1,110\\n"),
+                ],
+            );
+            let error = read_pypsa_csv_folder(&dir).unwrap_err().to_string();
+            assert!(
+                error.contains("network.csv row 1")
+                    && error.contains("powerio_base_mva"),
+                "value {value:?}: {error}"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn empty_declared_powerio_base_mva_keeps_pypsa_default() {
+        let dir = folder(
+            "empty-system-base",
+            &[
+                ("network.csv", "name,powerio_base_mva\\ncase,\\n"),
+                ("buses.csv", "name,v_nom\\n1,110\\n"),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert_eq!(parsed.network.base_mva(), 1.0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
