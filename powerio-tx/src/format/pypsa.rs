@@ -1507,7 +1507,7 @@ fn read_bool_field(
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         _ => Err(bad(format!(
-            "{file} row {row_number}: column \`{key}\` must be boolean (true, false, 1, or 0; got \`{raw}\`)"
+            "{file} row {row_number}: column '{key}' must be boolean (true, false, 1, or 0; got '{raw}')"
         ))),
     }
 }
@@ -2434,6 +2434,23 @@ mod tests {
             );
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn explicit_false_active_flag_disables_equipment() {
+        let dir = folder(
+            "inactive-line",
+            &[ 
+                ("buses.csv", "name,v_nom\n1,110\n2,110\n"),
+                (
+                    "lines.csv",
+                    "name,bus0,bus1,r,x,s_nom,active\nline1,1,2,0.1,0.2,100,FALSE\n",
+                ),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert!(!parsed.network.branches()[0].in_service);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
