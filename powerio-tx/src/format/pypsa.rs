@@ -1924,7 +1924,7 @@ mod tests {
                 &format!("bad-system-base-{index}"),
                 &[
                     ("network.csv", network.as_str()),
-                    ("buses.csv", "name,v_nom\\n1,110\\n"),
+                    ("buses.csv", "name,v_nom\n1,110\n"),
                 ],
             );
             let error = read_pypsa_csv_folder(&dir).unwrap_err().to_string();
@@ -1943,7 +1943,7 @@ mod tests {
             "empty-system-base",
             &[
                 ("network.csv", "name,powerio_base_mva\ncase,\n"),
-                ("buses.csv", "name,v_nom\\n1,110\\n"),
+                ("buses.csv", "name,v_nom\n1,110\n"),
             ],
         );
         let parsed = read_pypsa_csv_folder(&dir).unwrap();
