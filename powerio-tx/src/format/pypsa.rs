@@ -2427,7 +2427,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let network = format!("name,powerio_base_mva\\ncase,{value}\\n");
+            let network = format!("name,powerio_base_mva\ncase,{value}\n");
             let dir = folder(
                 &format!("bad-system-base-{index}"),
                 &[
@@ -2450,7 +2450,7 @@ mod tests {
         let dir = folder(
             "empty-system-base",
             &[
-                ("network.csv", "name,powerio_base_mva\\ncase,\\n"),
+                ("network.csv", "name,powerio_base_mva\ncase,\n"),
                 ("buses.csv", "name,v_nom\n1,110\n"),
             ],
         );
