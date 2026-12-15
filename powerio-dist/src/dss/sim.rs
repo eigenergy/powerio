@@ -515,10 +515,22 @@ pub fn extract_dss_simulation(
     })?;
 
     if raw.circuit_name.is_none() {
-        return Err(
-            sim_err("OpenDSS simulation source declares no `New Circuit`")
-                .with_source(source.clone()),
-        );
+        // The circuit declaration can live in a refused redirect.
+        let missing = "OpenDSS simulation source declares no `New Circuit`";
+        let error = match raw
+            .diagnostics
+            .iter()
+            .find(|d| d.severity() == powerio_core::DiagnosticSeverity::Error)
+        {
+            Some(cause) => sim_err(format!(
+                "{missing} ({})",
+                powerio_core::render_diagnostic(cause)
+            )),
+            None => sim_err(missing),
+        };
+        return Err(error
+            .with_diagnostics(raw.diagnostics)
+            .with_source(source.clone()));
     }
 
     // A read cut short by its budgets, or a value it clamped, describes a
