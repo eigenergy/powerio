@@ -1,12 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.12.6
 
-- The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` for the
-  buses PowerModels.jl retypes as `parse_file` validates: a PQ bus with an
-  in-service generator, which it makes PV, and a reference bus with none,
-  which it makes PQ. The document keeps the stated types. A PyPSA `PQ`
-  generator or a pandapower static generator on a PQ bus is the common case.
+- The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` when
+  PowerModels.jl would make a PQ bus with an in-service generator PV or a
+  reference bus with no in-service generator PQ during validation. The
+  document keeps the stated types (#1000).
 
 - The OpenDSS reader reports the source and solution frequencies when a mismatch suppresses
   a voltage source's EMF. Static and sequential imports now name the component
@@ -20,7 +19,7 @@
 
 - OpenDSS scalar series reactors now carry a current limit into BMOPF only
   when the input specifies `EmergAmps`. An unrated reactor no longer gets a
-  limit from the constructor’s default bank rating (#992).
+  limit from the constructor’s default bank rating (#992, #1001).
 
 - Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
 
@@ -115,6 +114,9 @@
 - The conversion benchmark compares AC power flow and admittance for
   original, converted, and converted-back files using external solvers
   ([#957](https://github.com/eigenergy/powerio/issues/957)).
+
+Thanks to @BurhanAbdullah, @frederikgeth, @MohamedNumair, @qian-harvard
+and @samtalki for the changes in this release.
 
 ## 0.12.5
 

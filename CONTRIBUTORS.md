@@ -39,7 +39,10 @@ change in the linked pull request.
   contributed the initial supported SINCAL reader/writer profiles
   ([#556](https://github.com/eigenergy/powerio/issues/556), completed by
   [#568](https://github.com/eigenergy/powerio/pull/568)). Fresh SINCAL writing
-  remains experimental.
+  remains experimental. The [series reactor report](https://github.com/eigenergy/powerio/issues/992)
+  reproduced an unstated OpenDSS current limit that constrained BMOPF
+  optimizations. [#1001](https://github.com/eigenergy/powerio/pull/1001)
+  preserves an absent emergency rating through that conversion.
 - [jd-foster](https://github.com/jd-foster) reported that the same PSS/E file
   parsed with a lowercase suffix but failed with an uppercase suffix
   ([#97](https://github.com/eigenergy/powerio/issues/97)), leading to
