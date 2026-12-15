@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The OpenDSS reader reports the source and solution frequencies when a mismatch suppresses
+  a voltage source's EMF. Static and sequential imports now name the component
+  error when the electrical model cannot be built (#968).
+
 - The C ABI checks the byte length of typed input arrays before borrowing them, including named buffers, updates and voltage angles (#918).
 
 - The PowerWorld `.pwb` reader decodes switched shunt nominal MW and

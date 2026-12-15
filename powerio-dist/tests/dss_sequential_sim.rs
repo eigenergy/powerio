@@ -8,6 +8,34 @@ use powerio_dist::{
 };
 
 #[test]
+fn refused_circuit_redirect_keeps_the_first_error_and_all_read_diagnostics() {
+    let source = Source::from_memory(
+        "wrapper.dss",
+        b"Redirect missing.dss\nRedirect ../shared/Master.dss\n".as_slice(),
+    )
+    .unwrap();
+    let error =
+        extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("no `New Circuit`"), "{message}");
+    assert!(message.contains("READ.DSS.INCLUDE_REFUSED"), "{message}");
+    assert!(message.contains("../shared/Master.dss"), "{message}");
+    assert_eq!(
+        error
+            .diagnostics()
+            .iter()
+            .map(powerio_core::Diagnostic::code)
+            .collect::<Vec<_>>(),
+        [
+            "READ.DSS.SIMULATION_UNSUPPORTED",
+            "READ.DSS.INCLUDE_LOAD_FAILED",
+            "READ.DSS.INCLUDE_REFUSED",
+        ]
+    );
+    assert!(error.retained_source().is_some());
+}
+
+#[test]
 fn all_four_sequential_modes_import_and_ordinary_parse_remains_static() {
     let base_circuit = "\
 new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3 r1=0.01 x1=0.05 r0=0.02 x0=0.08

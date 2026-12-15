@@ -96,3 +96,20 @@ def test_import_dss_sequential_simulation_from_memory_with_named_buffers() -> No
     assert s0["next_clock_seconds"] == 3600.0
     e0 = sim.evaluate_loads_at(s0["sample_time_seconds"])
     assert [row["p_w"] for row in e0] == [6000.0, 6000.0, 6000.0]
+
+
+def test_daily_frequency_warning_survives_a_refused_include() -> None:
+    deck = DSS_SCRIPT.replace("Set mode=daily", "Set BaseFrequency=50\nSet mode=daily")
+    module = powerio.import_dss_sequential_simulation(io.StringIO(deck), name="case.dss")
+    code = "READ.DSS.SOURCE_FREQUENCY_MISMATCH"
+    (warning,) = (d for d in module.diagnostics if d.code == code)
+    assert warning.severity == "warning"
+    assert warning.details is not None
+    assert warning.details["source_frequency_hz"] == 60
+    assert warning.details["solution_frequency_hz"] == 50
+
+    refused = deck.replace("Solve", "Redirect ../shared/loads.dss\nSolve")
+    with pytest.raises(powerio.PowerIOError, match=r"READ\.DSS\.INCLUDE_REFUSED") as exc:
+        powerio.import_dss_sequential_simulation(io.StringIO(refused), name="case.dss")
+    assert "../shared/loads.dss" in str(exc.value)
+    assert any(isinstance(d, powerio.Diagnostic) and d.code == code for d in exc.value.diagnostics)

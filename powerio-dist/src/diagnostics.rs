@@ -161,6 +161,8 @@ pub mod codes {
             "a second `New` for an existing general object edited it, as OpenDSS does";
         READ_DSS_SOURCE_DISABLED = "READ.DSS.SOURCE_DISABLED", Remark,
             "a disabled source is retained without electrical contributions";
+        READ_DSS_SOURCE_FREQUENCY_MISMATCH = "READ.DSS.SOURCE_FREQUENCY_MISMATCH", Warning,
+            "a voltage source supplies zero EMF at the solution frequency";
         EMIT_DSS_PROJECT_UNREPRESENTABLE = "EMIT.DSS.PROJECT_UNREPRESENTABLE", Error,
             "retained DSS dependencies cannot be replayed as a portable project", category = Output;
         EMIT_DSS_PROJECT_COMPANION_KEPT = "EMIT.DSS.PROJECT_COMPANION_KEPT", Remark,

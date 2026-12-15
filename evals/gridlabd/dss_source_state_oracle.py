@@ -179,6 +179,16 @@ def cases():
         target = "copy" if "New Vsource.copy" in script else "source"
         yield "ordered/" + name, 60, None, target, script + "\n"
 
+    # Loaded 11 kV feeder from #968. Clear retains the incoming process default.
+    for initial in (50, 60):
+        for option in ("basefrequency", "defaultbasefrequency"):
+            script = (
+                f"Clear\nNew Circuit.t basekv=11 phases=3 bus1=b1\nSet {option}=50\n"
+                "New Line.l1 bus1=b1 bus2=b2 phases=3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 length=1 units=km\n"
+                "New Load.ld bus1=b2 phases=3 kv=11 kw=100 kvar=10\nSolve\n"
+            )
+            yield f"loaded/{option}/{initial}", initial, None, "source", script
+
 
 def complex_array(raw):
     return np.array(raw[::2]) + 1j * np.array(raw[1::2])
