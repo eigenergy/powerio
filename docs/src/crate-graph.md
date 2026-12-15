@@ -9,7 +9,9 @@ powerio-core          Source, FormatId, Diagnostic, Error, PioModule<T>,
                       TimePoint, TimeSeries<T>, ScenarioSet<T>, Destination
 ├── powerio-archive   bounded ZIP indexing and verified reads; no case discovery
 ├── powerio-tx        BalancedNetwork and the balanced readers and writers
-└── powerio-dist      MulticonductorNetwork and the OpenDSS, PMD, BMOPF, and CIM converters
+├── powerio-dist      MulticonductorNetwork and the OpenDSS, PMD, BMOPF, and CIM converters
+└── powerio-water     WaterNetwork, the EPANET .inp reader and writer, and
+                      hydraulic snapshots; no electrical dependency
 
 powerio-tnd          IntegratedNetwork, cross-model transformations, and
                       optional SINCAL adapters; depends on core, tx, and dist
@@ -22,7 +24,7 @@ powerio-synth        deterministic topology-only network generators;
 powerio-matrix        sparse matrices and graph data for both network families;
                       depends on core, tx, dist, prob, and synth
 powerio               PioValue, parse, emit, serialize, deserialize, and the
-                      re-exports; depends on core, tx, dist, prob, tnd, and on matrix
+                      re-exports; depends on core, tx, dist, prob, tnd, water, and on matrix
                       behind the `matrix` feature
 powerio-cli, powerio-capi, powerio-py, powerio-wasm    over the facade
 ```

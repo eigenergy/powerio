@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
+
+- OpenDSS emission folds isolated MG-RAVENS source impedance into a native Circuit only when the generated bus/branch identity matches.
+
+- XIIDM/JIIDM emission rejects duplicate document-global equipment identifiers, including boundary, tie-line, and DC equipment records.
+
+- OpenDSS emission bounds stashed phase counts to the available terminal map and reports invalid counts instead of emitting an overflowing conductor count.
+
 - `serde_json` 1.0.157 is now the minimum required version, and the lockfile
   uses it. It resolves RUSTSEC-2026-0649, where deserializing a `RawValue`
   from a `Map` skipped JSON validation, and RUSTSEC-2026-0650, where crafted
@@ -15,6 +23,12 @@
 
 - GridLAB-D static emission validates retained OpenDSS line-unit codes (0 through 8) before omitting them; malformed or unknown codes remain blocking rather than being silently discarded.
 - GridLAB-D canonical emission from an OpenDSS static snapshot treats retained LineCode declarations and validated `nominal_phase_kv`/`basemva` source metadata as source-only only after their electrical values have been materialized in the typed network. Only validated, electrically inert or frequency-aligned `Set` options are diagnosed and omitted; circuit-changing options remain blocking. Retained `kv`/`phases`/`pf`/`model` load metadata is accepted across qualified load configurations only when it agrees with the typed values and voltage law. Retained Open/Close/Enable/Disable commands, unrecognized commands, extra neutral/earth conductors and untyped electrical equipment remain blocking (#836).
+
+- New crate `powerio-water`: a lossless EPANET `.inp` reader and writer
+  (`epanet-inp`) and `HydraulicSnapshot`, the SI view a solver works on;
+  `parse` and `emit` handle `.inp`, and `serialize` refuses water networks.
+  A `[COORDINATES]` comment naming an EPSG code sets the network's
+  `coordinate_system`.
 
 - `powerio-core` gains `crs`: common projected coordinate systems by EPSG
   code, converted to and from longitude and latitude.
@@ -33,6 +47,17 @@
 - PowerSystems JSON writes the first in-service local regulator's setpoint on each
   PV or reference bus and reports conflicting setpoints. Reading the file
   restores the original bus voltage magnitude (#955).
+
+- Add `McSequentialSimulation` (`powerio.McSequentialSimulation`), checked
+  simulation clocks, typed load/growth profiles, capability qualification, and
+  `import_dss_sequential_simulation` for controls-off OpenDSS modes (#818).
+
+- OpenDSS `Load` records now evaluate `kva=` specifications (`kW = kva * |pf|`)
+  during static `parse` as well as sequential simulation import (#818).
+
+- Canonical OpenDSS output omits a load's `growth=` reference with
+  `EMIT.DSS.EXTRAS_DROPPED`, as it already does for `daily=`, `yearly=`, and
+  `duty=`, since GrowthShape objects are not regenerated (#818).
 
 - PSS/E RAW and RAWX output gives every branch between one pair of buses its
   own circuit id. PSS/E names a non-transformer branch and a two winding

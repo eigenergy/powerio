@@ -12,6 +12,7 @@ members = [
     "powerio-py",
     "powerio-capi",
     "powerio-dist",
+    "powerio-water",
     "powerio-wasm",
     "tests/facade-only",
 ]
@@ -32,6 +33,7 @@ default-members = [
     "powerio-prob",
     "powerio-cli",
     "powerio-dist",
+    "powerio-water",
     "tests/facade-only",
 ]
 # The fuzz harnesses need nightly + cargo-fuzz; they build on their own (see
@@ -61,6 +63,7 @@ powerio-matrix = { path = "powerio-matrix", version = "0.12.5" }
 powerio-synth = { path = "powerio-synth", version = "0.12.5" }
 powerio-prob = { path = "powerio-prob", version = "0.12.5" }
 powerio-dist = { path = "powerio-dist", version = "0.12.5", default-features = false }
+powerio-water = { path = "powerio-water", version = "0.12.5" }
 powerio-tnd = { path = "powerio-tnd", version = "0.12.5", default-features = false }
 powerio-archive = { path = "powerio-archive", version = "0.12.5" }
 # Cross-crate type identity: `CsMat<f64>` (sprs) and the Arrow types cross crate

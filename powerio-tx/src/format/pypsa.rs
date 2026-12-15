@@ -203,9 +203,7 @@ fn read_pypsa_csv_static(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "pypsa".to_string());
-    let base_mva = network_row
-        .and_then(|r| r.f("powerio_base_mva"))
-        .unwrap_or(1.0);
+    let base_mva = read_base_mva(network_row)?;
 
     let bus_table = folder.required("buses.csv")?;
     let mut raw_names = Vec::with_capacity(bus_table.rows.len());
@@ -303,7 +301,7 @@ fn read_pypsa_csv_static(
                 p: row.f("p_set").unwrap_or(0.0),
                 q: row.f("q_set").unwrap_or(0.0),
                 voltage_model: None,
-                in_service: row.bool("active").unwrap_or(true),
+                in_service: read_bool_field(row, "loads.csv", i + 1, "active", true)?,
                 uid: None,
                 extras: Extras::default(),
             });
@@ -319,7 +317,7 @@ fn read_pypsa_csv_static(
                 bus,
                 g: row.f("g").unwrap_or(0.0) * zb * base_mva,
                 b: row.f("b").unwrap_or(0.0) * zb * base_mva,
-                in_service: row.bool("active").unwrap_or(true),
+                in_service: read_bool_field(row, "shunt_impedances.csv", i + 1, "active", true)?,
                 section_count: None,
                 control: None,
                 uid: None,
@@ -360,7 +358,7 @@ fn read_pypsa_csv_static(
                 // present.
                 vg: row.f("v_mag_pu_set").unwrap_or_else(|| bus_vm_set[&bus]),
                 mbase: base_mva,
-                in_service: row.bool("active").unwrap_or(true),
+                in_service: read_bool_field(row, "generators.csv", i + 1, "active", true)?,
                 cost: match (c2, c1) {
                     (Some(q), c) => Some(GenCost {
                         model: 2,
@@ -397,7 +395,9 @@ fn read_pypsa_csv_static(
     let mut zero_bound = 0;
     if let Some(table) = folder.optional("lines.csv")? {
         for (i, row) in table.rows.iter().enumerate() {
-            extendable += usize::from(row.bool("s_nom_extendable") == Some(true));
+            let is_extendable =
+                read_bool_field(row, "lines.csv", i + 1, "s_nom_extendable", false)?;
+            extendable += usize::from(is_extendable);
             let from = bus_ref("lines.csv", i + 1, row, "bus0", &id_of_name)?;
             let to = bus_ref("lines.csv", i + 1, row, "bus1", &id_of_name)?;
             // PyPSA per-unitizes line ohms on the BUS0 v_nom
@@ -405,11 +405,9 @@ fn read_pypsa_csv_static(
             let zb = zbase(bus_kv(&buses, &bus_pos, from), base_mva);
             let b = row.f("b").unwrap_or(0.0) * zb;
             let g = row.f("g").unwrap_or(0.0) * zb;
-            let rate_a = thermal_limit(row)?;
-            let in_service = row.bool("active").unwrap_or(true);
-            zero_bound += usize::from(
-                rate_a == 0.0 && in_service && row.bool("s_nom_extendable") != Some(true),
-            );
+            let rate_a = thermal_limit(row, is_extendable)?;
+            let in_service = read_bool_field(row, "lines.csv", i + 1, "active", true)?;
+            zero_bound += usize::from(rate_a == 0.0 && in_service && !is_extendable);
             branches.push(Branch {
                 name: None,
                 from,
@@ -443,7 +441,9 @@ fn read_pypsa_csv_static(
     }
     if let Some(table) = folder.optional("transformers.csv")? {
         for (i, row) in table.rows.iter().enumerate() {
-            extendable += usize::from(row.bool("s_nom_extendable") == Some(true));
+            let is_extendable =
+                read_bool_field(row, "transformers.csv", i + 1, "s_nom_extendable", false)?;
+            extendable += usize::from(is_extendable);
             let from = bus_ref("transformers.csv", i + 1, row, "bus0", &id_of_name)?;
             let to = bus_ref("transformers.csv", i + 1, row, "bus1", &id_of_name)?;
             // PyPSA stores transformer impedances per unit on the transformer's
@@ -459,11 +459,9 @@ fn read_pypsa_csv_static(
             let k = base_mva / s_nom;
             let b = row.f("b").unwrap_or(0.0) * s_nom / base_mva;
             let g = row.f("g").unwrap_or(0.0) * s_nom / base_mva;
-            let rate_a = thermal_limit(row)?;
-            let in_service = row.bool("active").unwrap_or(true);
-            zero_bound += usize::from(
-                rate_a == 0.0 && in_service && row.bool("s_nom_extendable") != Some(true),
-            );
+            let rate_a = thermal_limit(row, is_extendable)?;
+            let in_service = read_bool_field(row, "transformers.csv", i + 1, "active", true)?;
+            zero_bound += usize::from(rate_a == 0.0 && in_service && !is_extendable);
             branches.push(Branch {
                 name: None,
                 from,
@@ -533,7 +531,7 @@ fn read_pypsa_csv_static(
                 x: 0.0,
                 p_loss: 0.0,
                 q_loss: 0.0,
-                in_service: row.bool("active").unwrap_or(true),
+                in_service: read_bool_field(row, "storage_units.csv", i + 1, "active", true)?,
                 active_power_control: None,
                 uid: None,
                 extras: Extras::default(),
@@ -552,7 +550,7 @@ fn read_pypsa_csv_static(
             hvdc.push(Hvdc {
                 from,
                 to,
-                in_service: row.bool("active").unwrap_or(true),
+                in_service: read_bool_field(row, "links.csv", i + 1, "active", true)?,
                 pf,
                 pt: Hvdc::calc_delivered_power(pf, 0.0, 1.0 - efficiency),
                 qf: 0.0,
@@ -1431,9 +1429,9 @@ struct CsvRow {
 
 /// PyPSA constrains passive branch flow by s_nom * s_max_pu. In particular,
 /// zero is a real bound; an infinite product means no finite thermal bound.
-fn thermal_limit(row: &CsvRow) -> Result<f64> {
+fn thermal_limit(row: &CsvRow, is_extendable: bool) -> Result<f64> {
     let multiplier = read_rating_field(row, "s_max_pu", 1.0)?;
-    thermal_bound(thermal_nominal(row)?, multiplier)
+    thermal_bound(thermal_nominal(row, is_extendable)?, multiplier)
 }
 
 fn read_rating_field(row: &CsvRow, key: &str, default: f64) -> Result<f64> {
@@ -1448,8 +1446,8 @@ fn read_rating_field(row: &CsvRow, key: &str, default: f64) -> Result<f64> {
 /// branch's capacity up to `s_nom_max`, so `s_nom` is only its starting value,
 /// often zero, and `s_nom_max` (unbounded by default) is the bound every
 /// expansion keeps.
-fn thermal_nominal(row: &CsvRow) -> Result<(f64, bool)> {
-    if row.bool("s_nom_extendable") == Some(true) {
+fn thermal_nominal(row: &CsvRow, is_extendable: bool) -> Result<(f64, bool)> {
+    if is_extendable {
         Ok((read_rating_field(row, "s_nom_max", f64::INFINITY)?, true))
     } else {
         Ok((read_rating_field(row, "s_nom", 0.0)?, false))
@@ -1490,14 +1488,46 @@ impl CsvRow {
     fn f(&self, key: &str) -> Option<f64> {
         self.get(key).and_then(|s| s.parse().ok())
     }
-    fn bool(&self, key: &str) -> Option<bool> {
-        self.get(key)
-            .and_then(|s| match s.to_ascii_lowercase().as_str() {
-                "true" | "1" => Some(true),
-                "false" | "0" => Some(false),
-                _ => None,
-            })
+}
+
+/// Read an optional PyPSA boolean. Missing/empty values retain the documented
+/// table default; a stated value must be an accepted boolean rather than being
+/// mistaken for absence and silently changing equipment status or expansion.
+fn read_bool_field(
+    row: &CsvRow,
+    file: &'static str,
+    row_number: usize,
+    key: &'static str,
+    default: bool,
+) -> Result<bool> {
+    let Some(raw) = row.get(key) else {
+        return Ok(default);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(bad(format!(
+            "{file} row {row_number}: column '{key}' must be boolean (true, false, 1, or 0; got '{raw}')"
+        ))),
     }
+}
+
+/// Read PowerIO's optional system-base extension. An absent or empty cell is
+/// a genuine PyPSA export and keeps the documented 1 MVA default; a stated
+/// but malformed, nonpositive, or non-finite value must not silently select
+/// that default because it changes every per-unit conversion in the case.
+fn read_base_mva(network_row: Option<&CsvRow>) -> Result<f64> {
+    let Some(raw) = network_row.and_then(|row| row.get("powerio_base_mva")) else {
+        return Ok(1.0);
+    };
+    raw.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| {
+            bad(format!(
+                "network.csv row 1: column `powerio_base_mva` must be a positive finite number (got `{raw}`)"
+            ))
+        })
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -1759,7 +1789,8 @@ pub fn parse_pypsa_csv_time_series(source: &powerio_core::Source) -> Result<Pyps
                 if let Some(name) = row.get("name") {
                     rows.insert(name.clone(), i);
                 }
-                branch_nominal_ratings.push(thermal_nominal(row)?);
+                let is_extendable = read_bool_field(row, file, i + 1, "s_nom_extendable", false)?;
+                branch_nominal_ratings.push(thermal_nominal(row, is_extendable)?);
             }
         }
     }
@@ -1898,15 +1929,27 @@ fn parse_csv_table(text: &str, name: &str) -> Result<Option<CsvTable>> {
             rows: Vec::new(),
         }));
     };
-    let column_of: std::sync::Arc<HashMap<String, usize>> = std::sync::Arc::new(
-        headers
-            .iter()
-            .enumerate()
-            .map(|(column, header)| (header.clone(), column))
-            .collect(),
-    );
+    let mut columns = HashMap::with_capacity(headers.len());
+    for (column, header) in headers.iter().enumerate() {
+        if let Some(previous) = columns.insert(header.clone(), column) {
+            return Err(bad(format!(
+                "{name}: duplicate column header '{header}' at columns {} and {}",
+                previous + 1,
+                column + 1
+            )));
+        }
+    }
+    let column_of = std::sync::Arc::new(columns);
     let mut rows = Vec::new();
-    for fields in records {
+    for (index, fields) in records.enumerate() {
+        if fields.len() != headers.len() {
+            return Err(bad(format!(
+                "{name} row {}: expected {} columns from the header, found {}",
+                index + 1,
+                headers.len(),
+                fields.len()
+            )));
+        }
         rows.push(CsvRow {
             column_of: std::sync::Arc::clone(&column_of),
             fields,
@@ -2357,6 +2400,130 @@ mod tests {
     }
 
     #[test]
+    fn malformed_boolean_columns_are_rejected_in_every_pypsa_table() {
+        let cases = [
+            ("loads.csv", "name,bus,active\nload1,1,enabled\n", "active"),
+            (
+                "shunt_impedances.csv",
+                "name,bus,g,b,active\nshunt1,1,0,0,enabled\n",
+                "active",
+            ),
+            (
+                "generators.csv",
+                "name,bus,active\ngen1,1,enabled\n",
+                "active",
+            ),
+            (
+                "lines.csv",
+                "name,bus0,bus1,r,x,s_nom,active\nline1,1,2,0.1,0.2,100,enabled\n",
+                "active",
+            ),
+            (
+                "transformers.csv",
+                "name,bus0,bus1,r,x,s_nom,active\nxf1,1,2,0.1,0.2,100,enabled\n",
+                "active",
+            ),
+            (
+                "storage_units.csv",
+                "name,bus,active\nstore1,1,enabled\n",
+                "active",
+            ),
+            (
+                "links.csv",
+                "name,bus0,bus1,active\nlink1,1,2,enabled\n",
+                "active",
+            ),
+            (
+                "lines.csv",
+                "name,bus0,bus1,r,x,s_nom,s_nom_extendable\nline1,1,2,0.1,0.2,100,yes\n",
+                "s_nom_extendable",
+            ),
+            (
+                "transformers.csv",
+                "name,bus0,bus1,r,x,s_nom,s_nom_extendable\nxf1,1,2,0.1,0.2,100,yes\n",
+                "s_nom_extendable",
+            ),
+        ];
+
+        for (index, (file, table, field)) in cases.into_iter().enumerate() {
+            let dir = folder(
+                &format!("bad-boolean-{index}"),
+                &[("buses.csv", "name,v_nom\n1,110\n2,110\n"), (file, table)],
+            );
+            let error = read_pypsa_csv_folder(&dir).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("{file} row 1")) && error.contains(field),
+                "{file} {field}: {error}"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn explicit_false_active_flag_disables_equipment() {
+        let dir = folder(
+            "inactive-line",
+            &[
+                ("buses.csv", "name,v_nom\n1,110\n2,110\n"),
+                (
+                    "lines.csv",
+                    "name,bus0,bus1,r,x,s_nom,active\nline1,1,2,0.1,0.2,100,FALSE\n",
+                ),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert!(!parsed.network.branches()[0].in_service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn csv_records_must_match_the_header_width() {
+        for (index, data, found) in [
+            (0, "name,bus,active\nload1,1\n", 2),
+            (1, "name,bus\nload1,1,extra\n", 3),
+        ] {
+            let error = parse_csv_table(data, "loads.csv").unwrap_err().to_string();
+            assert!(
+                error.contains("loads.csv row 1")
+                    && error.contains(&format!("found {found}"))
+                    && error.contains("expected"),
+                "case {index}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_trailing_empty_csv_fields_keep_their_columns() {
+        let table = parse_csv_table("name,bus,active\nload1,1,\n", "loads.csv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.rows[0].get("name").map(String::as_str), Some("load1"));
+        assert_eq!(table.rows[0].get("bus").map(String::as_str), Some("1"));
+        assert_eq!(table.rows[0].get("active"), None);
+    }
+
+    #[test]
+    fn duplicate_csv_column_names_are_rejected() {
+        let error = parse_csv_table("name,bus,bus\nload1,1,2\n", "loads.csv")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("loads.csv")
+                && error.contains("duplicate column header 'bus'")
+                && error.contains("columns 2 and 3"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_single_blank_csv_index_header_remains_available() {
+        let table = parse_csv_table(",snapshot\n0,now\n", "snapshots.csv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.rows[0].get("").map(String::as_str), Some("0"));
+    }
+
+    #[test]
     fn control_sets_bus_kind_pq_untouched() {
         let dir = folder(
             "control",
@@ -2388,6 +2555,7 @@ mod tests {
             ],
         );
         let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert_eq!(parsed.network.base_mva(), 100.0);
         let br = &parsed.network.branches()[0];
         close(br.r, 0.125); // 0.0625 * 100/50
         close(br.x, 0.5);
@@ -2402,6 +2570,43 @@ mod tests {
             "{:?}",
             parsed.render_diagnostics()
         );
+    }
+
+    #[test]
+    fn invalid_declared_powerio_base_mva_is_rejected() {
+        for (index, value) in ["not-a-number", "NaN", "inf", "1e999", "0", "-100"]
+            .into_iter()
+            .enumerate()
+        {
+            let network = format!("name,powerio_base_mva\ncase,{value}\n");
+            let dir = folder(
+                &format!("bad-system-base-{index}"),
+                &[
+                    ("network.csv", network.as_str()),
+                    ("buses.csv", "name,v_nom\n1,110\n"),
+                ],
+            );
+            let error = read_pypsa_csv_folder(&dir).unwrap_err().to_string();
+            assert!(
+                error.contains("network.csv row 1") && error.contains("powerio_base_mva"),
+                "value {value:?}: {error}"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn empty_declared_powerio_base_mva_keeps_pypsa_default() {
+        let dir = folder(
+            "empty-system-base",
+            &[
+                ("network.csv", "name,powerio_base_mva\ncase,\n"),
+                ("buses.csv", "name,v_nom\n1,110\n"),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert_eq!(parsed.network.base_mva(), 1.0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

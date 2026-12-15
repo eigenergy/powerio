@@ -512,6 +512,24 @@ pub mod codes {
         TRANSFORM_DIST_KRON_REDUCTION_FAILED = "TRANSFORM.DIST.KRON_REDUCTION_FAILED", Error,
             "a neutral Kron projection could not preserve the network semantics",
             category = Data;
+        VALIDATE_DIST_LOAD_BRANCH_INVALID = "VALIDATE.DIST.LOAD_BRANCH_INVALID", Error,
+            "a load branch identity or connection channel mapping is invalid, duplicated, or unsupported",
+            category = Data;
+        VALIDATE_DIST_PROFILE_INVALID = "VALIDATE.DIST.PROFILE_INVALID", Error,
+            "a load or growth profile has empty, unsorted, mismatched, or nonfinite samples",
+            category = Data;
+        READ_DSS_SIMULATION_UNSUPPORTED = "READ.DSS.SIMULATION_UNSUPPORTED", Error,
+            "an OpenDSS sequential simulation script uses an unsupported mode, command sequence, control setting, or reference",
+            category = Data;
+        READ_DSS_SIMULATION_CONTROL_OVERRIDDEN = "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN", Warning,
+            "the simulation importer applied an explicit caller override forcing controls off";
+        READ_DSS_SIMULATION_COMMAND_IGNORED = "READ.DSS.SIMULATION_COMMAND_IGNORED", Warning,
+            "a read-only OpenDSS reporting, plotting, or inspection command was ignored during sequential simulation import";
+        TRANSFORM_DIST_FIXED_STATE_PROJECTED = "TRANSFORM.DIST.FIXED_STATE_PROJECTED", Remark,
+            "inactive regulator or capacitor controller definitions were separated into provenance for fixed-state execution";
+        BUILD_DIST_SIMULATION_CAPABILITY_BLOCKED = "BUILD.DIST.SIMULATION_CAPABILITY_BLOCKED", Error,
+            "the multiconductor network uses an electrical feature outside the qualified sequential simulation subset",
+            category = Data;
     }
 }
 

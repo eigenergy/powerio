@@ -68,6 +68,11 @@ crate::diagnostic_codes! {
         "a time point duration has an invalid nanosecond remainder", category = Data;
     VALIDATE_TIME_SERIES_SHAPE = "VALIDATE.TIME_SERIES.SHAPE", Error,
         "time point and value counts differ", category = Data;
+    VALIDATE_SIMULATION_TIME_INVALID = "VALIDATE.SIMULATION_TIME.INVALID", Error,
+        "a simulation instant or step duration is negative, nonfinite, or out of range",
+        category = Data;
+    VALIDATE_SIMULATION_TIME_OVERFLOW = "VALIDATE.SIMULATION_TIME.OVERFLOW", Error,
+        "advancing simulation time overflows the representable instant range", category = Data;
 
     VALIDATE_SCENARIO_INVALID_ID = "VALIDATE.SCENARIO.INVALID_ID", Error,
         "a scenario identity is empty, contains NUL, or exceeds its bound", category = Data;
