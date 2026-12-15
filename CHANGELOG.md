@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` for the
+  buses PowerModels.jl retypes as `parse_file` validates: a PQ bus with an
+  in-service generator, which it makes PV, and a reference bus with none,
+  which it makes PQ. The document keeps the stated types. A PyPSA `PQ`
+  generator or a pandapower static generator on a PQ bus is the common case.
+
 - Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
 
 - OpenDSS emission folds isolated MG-RAVENS source impedance into a native Circuit only when the generated bus/branch identity matches.

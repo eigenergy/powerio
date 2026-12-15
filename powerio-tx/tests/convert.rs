@@ -436,6 +436,32 @@ fn pandapower_json_round_trips_core_and_echoes_source() {
     assert_eq!(inferred.source_format(), SourceFormat::PandapowerJson);
 }
 
+/// A PyPSA `PQ` generator and a pandapower static generator sit on PQ buses,
+/// which PowerModels.jl's `correct_bus_types!` makes PV on `parse_file`. The
+/// PowerModels writer keeps the stated type and names the bus.
+#[test]
+fn powermodels_reports_pq_buses_powermodels_jl_makes_pv() {
+    for (fixture, bus) in [("pypsa/example", "3"), ("pandapower/example.json", "7")] {
+        let net = parse_file(data(fixture), None).unwrap().network;
+        let pm = emit_value(&net, TargetFormat::PowerModelsJson).unwrap();
+        let retyped: Vec<_> = pm
+            .diagnostics
+            .iter()
+            .filter(|d| d.code() == "EMIT.POWERMODELS.BUS_RETYPED")
+            .map(powerio_tx::Diagnostic::message)
+            .collect();
+        assert_eq!(retyped.len(), 1, "{fixture}: {:?}", pm.render_diagnostics());
+        assert!(
+            retyped[0].starts_with(&format!(
+                "1 PQ bus(es) with an in-service generator (bus {bus})"
+            )),
+            "{fixture}: {retyped:?}"
+        );
+        let doc: Value = serde_json::from_str(&pm.text).unwrap();
+        assert_eq!(doc["bus"][bus]["bus_type"], 1, "{fixture}");
+    }
+}
+
 #[test]
 fn pypsa_csv_folder_round_trips_core() {
     let net = parse_matpower_file(data("case9.m")).unwrap();

@@ -236,7 +236,7 @@ PSS/E .raw 32 -> MG-RAVENS JSON (balanced) | dropped | EMIT.RAVENS.FIELD_DROPPED
 PSS/E .raw 32 -> PSLF .epc | dropped | EMIT.PSLF.AREAS_DROPPED=1 EMIT.PSLF.FIELD_DROPPED=3
 PSS/E .raw 32 -> PSS/E .raw 33 | lossless | -
 PSS/E .raw 32 -> PSS/E RAWX 35 | lossless | -
-PSS/E .raw 32 -> PowerModels JSON | lossless | -
+PSS/E .raw 32 -> PowerModels JSON | approximate | EMIT.POWERMODELS.BUS_RETYPED=1
 PSS/E .raw 32 -> PowerSystems JSON | dropped | EMIT.SIENNA.FIELD_DROPPED=7 EMIT.SIENNA.VALUE_DEFAULTED=2
 PSS/E .raw 32 -> PowerWorld .aux | dropped | EMIT.POWERWORLD.AREAS_DROPPED=1 EMIT.POWERWORLD.FIELD_DROPPED=1
 PSS/E .raw 32 -> PyPSA CSV | dropped | EMIT.PYPSA.AREAS_DROPPED=1 EMIT.PYPSA.FIELD_DROPPED=3
