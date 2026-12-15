@@ -283,7 +283,7 @@ fn texas2000_june2016_pwb_matches_its_aux_sibling() {
         fetched("Texas2000_June2016.pwb"),
         fetched("Texas2000_June2016.AUX"),
     ) else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwb = read_pwb(&pwb_path);
@@ -423,7 +423,7 @@ fn activsg2000_v19_pwb_matches_the_published_case() {
         fetched("ACTIV_SG_2000_v19.pwb"),
         fetched("case_ACTIVSg2000.m"),
     ) else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwb = read_pwb(&pwb_path);
@@ -670,7 +670,7 @@ fn rts_gmlc_pwb_matches_its_matpower_and_raw_siblings() {
     let (Some(pwb_path), Some(m_path), Some(raw_path)) =
         (rts("RTS-GMLC.PWB"), rts("RTS_GMLC.m"), rts("RTS-GMLC.RAW"))
     else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwb = read_pwb(&pwb_path);
@@ -2158,5 +2158,29 @@ fn close_thermal(a: f64, b: f64, quantum: f64, label: &str, at: &str) {
         close(a, b, quantum, label, at);
     } else {
         assert_eq!(a, b, "{label}: {at}");
+    }
+}
+
+/// The edited 577 fixture stores bus 1's flags at 0x6d8 and its limit
+/// marker at 0x722. A malformed optional list must neither borrow another
+/// bus's limits nor leave an inverted voltage interval on the first bus.
+#[test]
+fn malformed_voltage_limits_stay_local_to_the_bus_record() {
+    let bytes = std::fs::read(vendored("case14_edits_v577.pwb")).unwrap();
+    let original = parse_bytes(&bytes, "pwb").unwrap().network;
+    assert_eq!(bytes[0x6d8], 0x06);
+    assert_eq!(&bytes[0x722..0x726], &[0x40, 0, 1, 4]);
+    let mut overrun = bytes.clone();
+    overrun[0x6d8] |= 0x10;
+    overrun[0x722] = 0;
+    // Skipping 187 nine-byte entries lands exactly on bus 9's valid marker.
+    overrun[0x723..0x727].copy_from_slice(&187u32.to_le_bytes());
+    let mut inverted = bytes;
+    inverted[0x726..0x72a].copy_from_slice(&1.3f32.to_le_bytes());
+    for (problem, damaged) in [("overrun", overrun), ("inverted", inverted)] {
+        let net = parse_bytes(&damaged, "pwb").unwrap().network;
+        let bus = &net.buses()[0];
+        assert_eq!((bus.vmin, bus.vmax), (0.9, 1.1), "{problem}");
+        assert_eq!(&net.buses()[1..], &original.buses()[1..], "{problem}");
     }
 }

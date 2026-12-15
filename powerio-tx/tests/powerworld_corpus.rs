@@ -188,7 +188,7 @@ fn every_available_pwb_lands_in_its_tier() {
     for (label, path, expect) in &committed_entries() {
         match path {
             Some(p) => check(label, p, expect),
-            None => eprintln!("skipped {label}: run benchmarks/fetch_powerworld.sh"),
+            None => eprintln!("skipped {label}: run evals/validation/fetch_powerworld.sh"),
         }
     }
 

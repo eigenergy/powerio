@@ -340,7 +340,9 @@ The reader takes the first entries (set A) as `vmin`/`vmax` whatever
 `BusVoltLim` says, as the aux reader reads `BusVoltLimLow:1` and
 `BusVoltLimHigh:1`. A record without lists, with any other flag word or
 header constant, or whose tail misses an anchor above keeps the 0.9/1.1
-defaults. The decode never decides whether a record is accepted.
+defaults. The reader also keeps those defaults if set A has an inverted
+interval or the list crosses into the next bus or load table. The table
+walk establishes these boundaries independently of the optional limits.
 
 Evidence: Simulator 24 opened or saved each file and reported its own values
 of all nine fields, and every bus in the decoded family matches them:
@@ -843,6 +845,7 @@ rejected, out of scope.
 | file | provenance | header | bus flags | oracle | verdict | counts |
 |---|---|---|---|---|---|---|
 | ACTIVSg200.pwb | vendored (TAMU) | 425 | 0x26/0x27 | same snapshot aux + 2017 RAW | decoded, parity on every quantity | 200 buses, 246 branches |
+| case14_edits_v577.pwb, case14_edits_v425.pwb, case14_edits_v338.pwb | vendored (Simulator 24 `PWB`, `PWB19`, `PWB17` saves of an edited case14, cut) | 577, 425, 338 | 0x06/0x07 | case14.m with the edits; Simulator's own field values | decoded, parity on every quantity including bus voltage limits, shunt MW, bus shunts, and phase shift | 14 buses, 20 branches |
 | Texas2000_June2016.pwb | fetched (TAMU) | 425 | 0x06-0x17 | same day aux | decoded, parity on every quantity | 2007 buses, 3043 branches |
 | ACTIV_SG_2000_v19.pwb | fetched (powerworld.com) | 425 | 0x26-0x37 | published case .m, deltas pinned | decoded, parity | 2000 buses, 3202 branches |
 | RTS-GMLC.PWB | fetched (GridMod/RTS-GMLC @3ece0d3) | 425 | 0x06/0x07 | same commit .m + .RAW | decoded, parity | 73 buses, 120 branches |
@@ -856,7 +859,6 @@ rejected, out of scope.
 | case14_v577.pwb | vendored (Simulator 24 save, cut) | 577 | 0x06/0x07 | case14.m; Simulator's own field values | decoded, parity on every quantity including three remote regulators' terminal buses | 14 buses, 20 branches |
 | case14_v483.pwb | vendored (Simulator 24 `PWB20` save, cut) | 483 | 0x06/0x07 | case14.m; Simulator's own field values | decoded, parity on every quantity including three remote regulators' terminal buses | 14 buses, 20 branches |
 | case14_v338.pwb, case14_v368.pwb, case14_v425.pwb, case14_v508.pwb, case14_v537.pwb | vendored (Simulator 24 `PWB17`, `PWB18`, `PWB19`, `PWB21`, `PWB22` saves, cut) | 338, 368, 425, 508, 537 | 0x06/0x07 | case14.m; Simulator's own field values | decoded, parity on every quantity including three remote regulators' terminal buses (older generator reader); the same records as case14_v577.pwb | 14 buses, 20 branches |
-| case14_edits_v577.pwb, case14_edits_v425.pwb, case14_edits_v338.pwb | vendored (Simulator 24 `PWB`, `PWB19`, `PWB17` saves of an edited case14, cut) | 577, 425, 338 | 0x06/0x07 | case14.m with the edits; Simulator's own field values | decoded, parity on every quantity including bus voltage limits, shunt MW, bus shunts, and phase shift | 14 buses, 20 branches |
 | Simulator 24 saves of three remote regulator cases (two case14 variants, case118) | local only (generated) | 338, 368, 425, 483, 508, 537, 554, 577 | 0x06/0x07 | Simulator's own Gen field values through SimAuto | decoded; every machine on its terminal bus with its status, including open remote regulators and two character IDs; the same records in all eight layouts | 14 and 118 buses |
 | 13 bus case saved by Simulator 21 | local only | 508 | 0x3026-0x3067 | its PSS/E export from the same Simulator | decoded; generator terminal buses match the export's, including its one remote regulator | 13 buses, 19 branches |
 | Simulator 24 saves of case9, case14, case30, case57, case118, case2869pegase, ACTIVSg200 | local only (generated) | 577, 554, 508, 483 | 0x06/0x07 | Simulator's own field values through SimAuto | decoded, parity on every quantity except the open ACTIVSg200 machines' reported output; shunt MW, phase shift, and bus voltage limits checked separately (see their sections) | up to 2869 buses, 4582 branches |

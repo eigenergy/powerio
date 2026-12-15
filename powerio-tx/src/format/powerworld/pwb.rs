@@ -429,7 +429,7 @@ fn search_table_chain(
     // no valid chain fails loudly. The run caches make the backtracking
     // affordable: candidates pointing at the same first record share one walk
     // however many count words and search retries reach it.
-    for (buses, bus_shunts, bus_end, last_bus_unk) in
+    for (mut buses, bus_shunts, bus_end, last_bus_unk) in
         bus_table_candidates(bytes, bus_runs, wide_bus_glue, budget)
     {
         let Some(bus_ids) = BusIdSet::new(&buses) else {
@@ -451,7 +451,7 @@ fn search_table_chain(
         // (the 2030 build's lists run 1341 bytes); the seam scan honors it
         // exactly as the intra table stepping does.
         let load_scan_end = resync_end(bytes, bus_end, last_bus_unk & 0x10 != 0);
-        for (loads, l_end) in device_table_candidates(
+        for (load_start, (loads, l_end)) in device_table_candidates(
             bytes,
             bus_end..load_scan_end,
             &bus_ids,
@@ -461,6 +461,12 @@ fn search_table_chain(
             12,
             budget,
         ) {
+            // The last bus ends where this candidate's load count begins.
+            // Backtracking may try another boundary, so reset both bounds
+            // even when the new candidate contains no validated limits.
+            if let Some(last) = buses.last_mut() {
+                set_bus_voltage_limits(last, &bytes[..load_start], bus_end, last_bus_unk);
+            }
             // The generator table reads through the record layouts the
             // header constant admits (see parse_pwb). A file's table uses
             // exactly one; each gets its own run cache and the structural
@@ -488,7 +494,7 @@ fn search_table_chain(
                 })
                 .into_iter()
                 .flatten()
-                .map(|c| (c, GenStatus::Decoded))
+                .map(|(_, c)| (c, GenStatus::Decoded))
                 .chain(
                     gen_variants
                         .simple_reg
@@ -506,7 +512,7 @@ fn search_table_chain(
                         })
                         .into_iter()
                         .flatten()
-                        .map(|c| (c, GenStatus::Decoded)),
+                        .map(|(_, c)| (c, GenStatus::Decoded)),
                 )
                 .chain(
                     gen_variants
@@ -525,7 +531,7 @@ fn search_table_chain(
                         })
                         .into_iter()
                         .flatten()
-                        .map(|c| (c, GenStatus::Decoded)),
+                        .map(|(_, c)| (c, GenStatus::Decoded)),
                 )
                 .chain(
                     gen_variants
@@ -544,7 +550,7 @@ fn search_table_chain(
                         })
                         .into_iter()
                         .flatten()
-                        .map(|c| (c, GenStatus::Unlocated)),
+                        .map(|(_, c)| (c, GenStatus::Unlocated)),
                 );
             for ((generators, g_end), gen_status) in gen_candidates {
                 if gen_table_continues(bytes, g_end, &bus_ids, gen_variants, budget) {
@@ -575,7 +581,7 @@ fn search_table_chain(
                         ),
                     );
                 }
-                for (shunts, s_end) in device_table_candidates(
+                for (_, (shunts, s_end)) in device_table_candidates(
                     bytes,
                     g_end..g_end.saturating_add(RESYNC_WINDOW),
                     &bus_ids,
@@ -1132,7 +1138,9 @@ impl<T: Clone> Run<T> {
 
 // ---- Bus table --------------------------------------------------------------
 
+#[derive(Clone)]
 struct BusHead {
+    start: usize,
     bus: Bus,
     shunt: Option<Shunt>,
     /// The flags u32 between name and nominal kV: a Delphi field presence
@@ -1170,8 +1178,7 @@ fn bus_family(unk: u32) -> u32 {
 
 /// The bus run cache: keyed by first record offset, each entry carrying the
 /// walked `(bus, flag word)` records and the table's family bits.
-type BusRunItem = (Bus, u32, Option<Shunt>);
-type BusRuns = HashMap<usize, (Run<BusRunItem>, u32)>;
+type BusRuns = HashMap<usize, (Run<BusHead>, u32)>;
 
 /// Bus table candidates: each `(count, glue)` position after the header whose
 /// record walk succeeds, in scan order, yielding the records, the offset
@@ -1218,18 +1225,10 @@ fn bus_table_candidates<'a>(
                         .flatten()
                 })
                 .map(|(heads, end)| {
-                    let last_unk = heads.last().map_or(0, |(_, unk, _)| *unk);
-                    let shunts = heads
-                        .iter()
-                        .filter_map(|(bus, _, shunt)| {
-                            shunt.clone().map(|mut shunt| {
-                                shunt.bus = bus.id;
-                                shunt
-                            })
-                        })
-                        .collect();
+                    let last_unk = heads.last().map_or(0, |h| h.unk);
+                    let shunts = heads.iter().filter_map(|head| head.shunt.clone()).collect();
                     (
-                        heads.into_iter().map(|(bus, _, _)| bus).collect(),
+                        heads.into_iter().map(|h| h.bus).collect(),
                         shunts,
                         end,
                         last_unk,
@@ -1250,7 +1249,7 @@ fn bus_run(
     first: usize,
     count: usize,
     budget: &SearchBudget,
-) -> Option<(Vec<BusRunItem>, usize)> {
+) -> Option<(Vec<BusHead>, usize)> {
     let mut map = runs.borrow_mut();
     let (run, family) = match map.entry(first) {
         Entry::Occupied(e) => e.into_mut(),
@@ -1263,28 +1262,36 @@ fn bus_run(
             if !budget.retain(1 + head.bus.name.as_deref().map_or(0, str::len) as u64) {
                 return None;
             }
-            e.insert((Run::start((head.bus, head.unk, head.shunt), end), family))
+            e.insert((Run::start(head, end), family))
         }
     };
     let family = *family;
-    run.prefix(
+    let (mut heads, end) = run.prefix(
         count,
         budget,
-        |item| 1 + item.0.name.as_deref().map_or(0, str::len) as u64,
+        |item| 1 + item.bus.name.as_deref().map_or(0, str::len) as u64,
         |after, prev| {
             // The record tail (undecoded; longer when flag bit 4 inserts a
             // count prefixed list) separates this record from the next; find
             // the next head by bounded scan (see resync_end).
-            (after..resync_end(b, after, prev.1 & 0x10 != 0))
+            (after..resync_end(b, after, prev.unk & 0x10 != 0))
                 .take_while(|_| budget.tick())
                 .find_map(|p| {
                     read_bus_head(b, p)
                         .ok()
                         .filter(|(h, _)| bus_family(h.unk) == family)
-                        .map(|(h, end)| ((h.bus, h.unk, h.shunt), end))
                 })
         },
-    )
+    )?;
+    // An unchecked bit 4 count can land on a later bus's valid marker.
+    // Decode only after the walk has established each record boundary.
+    // The load table candidate bounds the final bus separately.
+    for i in 1..heads.len() {
+        let record = &b[..heads[i].start];
+        let head = &mut heads[i - 1];
+        set_bus_voltage_limits(&mut head.bus, record, run.ends[i - 1], head.unk);
+    }
+    Some((heads, end))
 }
 
 /// Parse one bus record head at `at`; everything through the voltage angle.
@@ -1349,17 +1356,14 @@ fn read_bus_head(b: &[u8], at: usize) -> Probe<(BusHead, usize)> {
     {
         return Err("implausible voltage solution");
     }
-    // The limit lists never decide whether this is a record: an unvalidated
-    // tail keeps the defaults the aux reader also falls back to.
-    let (vmin, vmax) = bus_tail_voltage_limits(b, c.pos, unk).unwrap_or((0.9, 1.1));
     let bus = Bus {
         id: BusId(num),
         kind: BusType::Pq,
         vm,
         va: va_rad.to_degrees(),
         base_kv: kv,
-        vmax,
-        vmin,
+        vmax: 1.1,
+        vmin: 0.9,
         evhi: None,
         evlo: None,
         area,
@@ -1370,7 +1374,15 @@ fn read_bus_head(b: &[u8], at: usize) -> Probe<(BusHead, usize)> {
         extras: Extras::new(),
     };
     let shunt = bus_tail_shunt(b, c.pos, BusId(num));
-    Ok((BusHead { bus, shunt, unk }, c.pos))
+    Ok((
+        BusHead {
+            start: at,
+            bus,
+            shunt,
+            unk,
+        },
+        c.pos,
+    ))
 }
 
 /// Decode latitude/longitude in the validated 425 and 537 bus-tail layouts.
@@ -1433,6 +1445,12 @@ fn bus_tail_location(bytes: &[u8], after_head: usize, flags: u32) -> Option<crat
         y: lat,
         kind: Some(crate::geo::CoordsKind::Source),
     })
+}
+
+/// The optional limits never decide whether a record is accepted. Use
+/// the AUX defaults for absent or unvalidated limit lists.
+fn set_bus_voltage_limits(bus: &mut Bus, bytes: &[u8], after_head: usize, flags: u32) {
+    (bus.vmin, bus.vmax) = bus_tail_voltage_limits(bytes, after_head, flags).unwrap_or((0.9, 1.1));
 }
 
 /// The per bus voltage limits in a bus record tail, as `(vmin, vmax)`: the
@@ -1529,24 +1547,26 @@ fn bus_tail_voltage_limits(bytes: &[u8], after_head: usize, flags: u32) -> Optio
     if c.take(5).ok()?.iter().any(|&x| x != 0) {
         return None;
     }
-    Some((low?, high?))
+    let limits = (low?, high?);
+    (limits.0 <= limits.1).then_some(limits)
 }
 
 /// Decode the optional fixed shunt stored in some bus record tails.
 fn bus_tail_shunt(b: &[u8], after_head: usize, bus: BusId) -> Option<Shunt> {
-    let g_pu = b
-        .get(after_head.checked_add(1)?..after_head.checked_add(5)?)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-        .map(f32::from_le_bytes)
-        .map(f64::from)
-        .filter(|g| g.is_finite() && g.abs() <= 1.0e6)
-        .unwrap_or(0.0);
-    let b_pu = b
-        .get(after_head.checked_add(5)?..after_head.checked_add(9)?)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-        .map(f32::from_le_bytes)
-        .map(f64::from)?;
-    if !b_pu.is_finite() || b_pu.abs() > 1.0e6 || (g_pu.abs() <= 1e-9 && b_pu.abs() <= 1e-9) {
+    let mut c = Cur { b, pos: after_head };
+    // If the presence byte is one, the next f32 is an unrelated field.
+    // Its value cannot be used to infer a shunt.
+    if c.u8().ok()? != 0 {
+        return None;
+    }
+    let g_pu = c.f32().ok()?;
+    let b_pu = c.f32().ok()?;
+    if !g_pu.is_finite()
+        || !b_pu.is_finite()
+        || g_pu.abs() > 1.0e6
+        || b_pu.abs() > 1.0e6
+        || (g_pu.abs() <= 1e-9 && b_pu.abs() <= 1e-9)
+    {
         return None;
     }
     let mut extras = Extras::new();
@@ -1630,7 +1650,8 @@ fn read_shunt_record(b: &[u8], at: usize, bus_ids: &BusIdSet) -> Probe<(Shunt, u
 }
 
 /// Candidates for a count prefixed device table after `from`: every
-/// `(count, glue)` whose full record walk succeeds, in scan order. The caller
+/// `(count, glue)` whose full record walk succeeds, in scan order. Return
+/// the count offset as the preceding table's exclusive boundary. The caller
 /// keeps a candidate only if the tables that must follow it parse too.
 #[expect(clippy::too_many_arguments)]
 fn device_table_candidates<'a, T: Clone + 'a>(
@@ -1642,7 +1663,7 @@ fn device_table_candidates<'a, T: Clone + 'a>(
     max_glue: usize,
     min_record_len: usize,
     budget: &'a SearchBudget,
-) -> impl Iterator<Item = (Vec<T>, usize)> + 'a {
+) -> impl Iterator<Item = (usize, (Vec<T>, usize))> + 'a {
     let limit = scan.end.min(b.len().saturating_sub(4));
     (scan.start..limit)
         .take_while(move |_| !budget.exhausted())
@@ -1657,6 +1678,7 @@ fn device_table_candidates<'a, T: Clone + 'a>(
                 count_fits(b, first, count, min_record_len)
                     .then(|| device_run(b, runs, first, count, bus_ids, read, budget))
                     .flatten()
+                    .map(|run| (at, run))
             })
         })
 }
@@ -2797,6 +2819,19 @@ mod bus_voltage_limit_tests {
         let mut b = tail(577, 6, false, true);
         b[8..16].copy_from_slice(&425u64.to_le_bytes());
         assert!(bus_tail_voltage_limits(&b, 32, 6).is_none());
+    }
+
+    #[test]
+    fn absent_bus_shunt_never_uses_the_next_field_as_conductance() {
+        let mut b = tail(577, 6, false, true);
+        b[33..37].copy_from_slice(&0.75f32.to_le_bytes());
+        assert!(bus_tail_shunt(&b, 32, BusId(1)).is_none());
+        assert!(bus_tail_voltage_limits(&b, 32, 6).is_some());
+
+        let mut present = tail(577, 6, true, true);
+        assert!(bus_tail_shunt(&present, 32, BusId(1)).is_some());
+        present[33..37].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(bus_tail_shunt(&present, 32, BusId(1)).is_none());
     }
 
     #[test]
