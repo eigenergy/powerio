@@ -16,9 +16,9 @@ runs its pinned solver builds and uploads separate numerical evidence.
 
 ## AC power flow and admittance
 
-37 of 40 source profiles have fixtures. 25 original cases were solved. 874 comparisons measured bus or conductor voltages, including 594 with independent readers for both files. 829 comparisons measured admittance.
+37 of 40 source profiles have fixtures. 25 original cases were solved. 879 comparisons measured bus or conductor voltages, including 594 with independent readers for both files. 834 comparisons measured admittance.
 
-Compared with `dd8c32bccf0c`, 3 checks lost coverage. See `changes.json` for changes in measurements, inputs, and solver versions.
+Compared with `782a8326dc16`, 0 checks lost coverage. See `changes.json` for changes in measurements, inputs, and solver versions.
 
 Maximum absolute voltage difference and relative admittance 2-norm
 
@@ -68,7 +68,10 @@ Maximum absolute voltage difference and relative admittance 2-norm
 
 — means that quantity was not measured. The full matrix gives all three comparisons for every route. The JSON gives each metric, tolerance, solver, and reason for missing coverage.
 
-The three coverage reductions above are the three voltage comparisons on
+Matching the writer's bus keys against the network embedded in OPFData
+adds five direct comparisons. All five agree.
+
+Relative to the earlier baseline at `dd8c32bccf0c`, three counts fell on
 the MG-RAVENS to OpenDSS route. The native circuit representation folds
 the internal source impedance into the circuit. All nine named physical
 phases still agree within tolerance. The comparison excludes the three
@@ -166,7 +169,7 @@ numerical differences, and reasons a comparison could not run.
 | ieee-cdf-case14 | — / — / — | — / — / — | — / — / — | 🔴 / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | — / — / — | — / — / — | — / — / — | — / — / — |
 | powerworld-binary-case14 | 🔴 / — / — | 🟢 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🟢 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | — / — / — | 🔴 / — / — | 🔴 / — / — |
 | go-challenge-3 | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — |
-| deepmind-opfdata | 🟢 / — / — | 🟢 / — / — | — / — / — | 🔴 / — / — | — / — / — | — / — / — | 🟢 / — / — | 🟢 / — / — | — / — / — | 🟢 / — / — | 🔴 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | — / — / — | — / — / — | — / — / — | 🔴 / — / — | 🟢 / — / — | — / — / — |
+| deepmind-opfdata | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | — / — / — | — / — / — | 🟢 / — / — | 🔴 / — / — | 🟢 / — / — | — / — / — |
 | sincal-balanced | 🔴 / — / — | 🟢 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | — / — / — |
 | gridfm-case24 | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — |
 
