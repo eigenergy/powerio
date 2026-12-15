@@ -2824,6 +2824,229 @@ fn an_adms_feeder_maps_customers_generation_and_supply() {
 }
 
 #[test]
+fn adms_properties_require_the_supported_uri_independent_of_prefix() {
+    const URI: &str = "http://www.schneider-electric-dms.com/CIM16v33/2017/extension";
+    let renamed = adms_feeder().replace("sedms", "vendor");
+    let net = parse_str(&renamed, "cim-dist").unwrap();
+    assert_eq!(
+        (net.loads().len(), net.ibrs().len(), net.sources().len()),
+        (4, 1, 1)
+    );
+
+    for other in [
+        "http://www.schneider-electric-dms.com/unsupported",
+        "https://example.com/sedms/",
+    ] {
+        let text = adms_feeder().replace(URI, other);
+        let net = parse_str(&text, "cim-dist").unwrap();
+        assert!(net.loads().is_empty() && net.ibrs().is_empty() && net.sources().is_empty());
+        // A genuine property elsewhere must not admit the lookalike ones.
+        let mixed = text.replace(
+            "<sedms:Diagram.type>",
+            &format!(r#"<sedms:Diagram.type xmlns:sedms="{URI}">"#),
+        );
+        let net = parse_str(&mixed, "cim-dist").unwrap();
+        assert!(net.loads().is_empty() && net.ibrs().is_empty() && net.sources().is_empty());
+    }
+}
+
+#[test]
+fn adms_drops_a_customer_and_generation_without_a_phase_conductor() {
+    let fallback = adms_feeder()
+        .replace(
+            "<sedms:ServiceLocation.phases>ABC</sedms:ServiceLocation.phases>",
+            "",
+        )
+        .replace(
+            &cim16_terminal("FU2_t2", "FU2", "CN_HOUSE", "B", 2),
+            &cim16_terminal("FU2_t2", "FU2", "CN_HOUSE", "N", 2),
+        );
+    let explicit =
+        adms_feeder().replace("ServiceLocation.phases>ABC<", "ServiceLocation.phases>N<");
+    for text in [fallback, explicit] {
+        let net = parse_str(&text, "cim-dist").unwrap();
+        assert_eq!(net.loads().len(), 3);
+        assert_eq!(net.ibrs().as_slice(), []);
+        let dropped = findings(&net.warnings, "READ.CIM_DIST.RECORD_DROPPED");
+        for item in ["ServiceLocation SL_PV", "UsagePoint 4", "FlexibleLoad PV1"] {
+            assert!(
+                dropped.iter().any(|d| d.contains(item)),
+                "{item}: {dropped:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adms_two_phase_generation_uses_one_or_two_power_channels() {
+    use powerio_dist::IbrTopology;
+    for (phases, topology, terminals, ratings, average) in [
+        (
+            "AC",
+            IbrTopology::SinglePhase,
+            strings(&["1", "3"]),
+            vec![9000.0],
+            vec![1500.0],
+        ),
+        (
+            "ACN",
+            IbrTopology::FourLeg,
+            strings(&["1", "3", "4"]),
+            vec![4500.0; 2],
+            vec![750.0; 2],
+        ),
+    ] {
+        for dispatchable in [false, true] {
+            let text = adms_feeder()
+                .replace(
+                    "ServiceLocation.phases>ABC<",
+                    &format!("ServiceLocation.phases>{phases}<"),
+                )
+                .replace(
+                    "FlexibleLoad.dispatchable>false<",
+                    &format!("FlexibleLoad.dispatchable>{dispatchable}<"),
+                );
+            let net = parse_str(&text, "cim-dist").unwrap();
+            let [pv] = net.ibrs().as_slice() else {
+                panic!("{:#?}", net.warnings)
+            };
+            assert_eq!(pv.topology, topology);
+            assert_eq!(pv.terminal_map, terminals);
+            assert_eq!(pv.s_max, ratings);
+            let zeros = vec![0.0; ratings.len()];
+            if dispatchable {
+                assert_eq!(pv.p_min.as_ref(), Some(&zeros));
+                assert_eq!(pv.p_max.as_ref(), Some(&ratings));
+                assert!(close(pv.p_avail.unwrap(), 9000.0));
+            } else {
+                assert_eq!(pv.p_min.as_ref(), Some(&average));
+                assert_eq!(pv.p_max.as_ref(), Some(&average));
+                assert_eq!(pv.q_min.as_ref(), Some(&zeros));
+                assert_eq!(pv.q_max.as_ref(), Some(&zeros));
+                assert!(close(pv.p_avail.unwrap(), 1500.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn adms_supply_uses_resolved_terminals_for_defaults_and_phase_children() {
+    let text = adms_feeder()
+        .replace("<cim:Terminal.phases>ABC</cim:Terminal.phases>", "")
+        .replace(
+            "</rdf:RDF>",
+            &format!(
+                "{}</rdf:RDF>",
+                cim16_fuse("FA", "CN_HEAD", "CN_HOUSE", "A", None)
+            ),
+        );
+    let child = r##"<cim:ACLineSegmentPhase rdf:ID="_PC">
+        <cim:ACLineSegmentPhase.ACLineSegment rdf:resource="#_AC1"/>
+        <cim:ACLineSegmentPhase.phase>C</cim:ACLineSegmentPhase.phase>
+    </cim:ACLineSegmentPhase></rdf:RDF>"##;
+    for (case, expected) in [
+        (text.clone(), strings(&["1", "2", "3"])),
+        (text.replace("</rdf:RDF>", child), strings(&["1", "3"])),
+    ] {
+        let net = parse_str(&case, "cim-dist").unwrap();
+        let supply = net
+            .switches()
+            .iter()
+            .find(|s| s.bus_from == "sourcebus")
+            .unwrap();
+        assert_eq!(supply.terminal_map_from, expected, "{:#?}", net.warnings);
+        assert_eq!(supply.terminal_map_to, expected);
+    }
+}
+
+fn adms_heads() -> String {
+    let other = r#"<cim:ConnectivityNode rdf:ID="_SECOND">
+        <sedms:ConnectivityNode.stitchingInfo>LV</sedms:ConnectivityNode.stitchingInfo>
+        <sedms:ConnectivityNode.connectedCircuits>_MV_FEEDER#_LV_NET</sedms:ConnectivityNode.connectedCircuits>
+    </cim:ConnectivityNode>"#;
+    let fuse = cim16_fuse("FB", "SECOND", "CN_FLAT", "B", None).replace(
+        "</cim:Fuse>",
+        "<sedms:ConductingEquipment.ratedVoltage>400</sedms:ConductingEquipment.ratedVoltage></cim:Fuse>",
+    );
+    adms_feeder().replace("</rdf:RDF>", &format!("{other}{fuse}</rdf:RDF>"))
+}
+
+#[test]
+fn adms_supply_requires_a_common_unambiguous_circuit_and_voltage() {
+    let text = adms_heads();
+    let net = parse_str(&text, "cim-dist").unwrap();
+    assert_eq!(net.sources().len(), 1);
+    assert_eq!(
+        net.switches()
+            .iter()
+            .filter(|s| s.bus_from == "sourcebus")
+            .count(),
+        2
+    );
+    let key = "<sedms:ConnectivityNode.connectedCircuits>_MV_FEEDER#_LV_NET</sedms:ConnectivityNode.connectedCircuits>";
+    let distinct = text.replacen("_MV_FEEDER#_LV_NET", "_OTHER#_LV_NET", 1);
+    assert_eq!(parse_str(&distinct, "cim-dist").unwrap().sources().len(), 2);
+    let duplicate = format!(
+        "{key}<sedms:ConnectivityNode.connectedCircuits>_OTHER</sedms:ConnectivityNode.connectedCircuits>"
+    );
+    let conflicting_extension = r##"<cim:ACLineSegment rdf:about="#_AC1">
+        <sedms:ConductingEquipment.ratedVoltage>11000</sedms:ConductingEquipment.ratedVoltage>
+    </cim:ACLineSegment></rdf:RDF>"##;
+    for (case, reason) in [
+        (text.replace(key, ""), "connectedCircuits"),
+        (
+            text.replace("_MV_FEEDER#_LV_NET", "  "),
+            "connectedCircuits",
+        ),
+        (text.replace(key, &duplicate), "connectedCircuits"),
+        (
+            text.replace("ratedVoltage>400<", "ratedVoltage>11000<"),
+            "ratedVoltage",
+        ),
+        (
+            text.replace("ratedVoltage>400<", "ratedVoltage>NaN<"),
+            "ratedVoltage",
+        ),
+        (
+            text.replace("</rdf:RDF>", conflicting_extension),
+            "ratedVoltage",
+        ),
+        (
+            text.replacen("stitchingInfo>LV<", "stitchingInfo>MV<", 1),
+            "stitchingInfo",
+        ),
+    ] {
+        let net = parse_str(&case, "cim-dist").unwrap();
+        assert!(net.sources().is_empty(), "{reason}: {:#?}", net.warnings);
+        assert_eq!(net.switches().len(), 5);
+        assert!(
+            net.warnings
+                .iter()
+                .any(|d| d.contains(reason) && d.contains("no supply")),
+            "{reason}: {:#?}",
+            net.warnings
+        );
+    }
+}
+
+#[test]
+fn adms_stitching_never_adds_a_second_supply_to_an_explicit_source() {
+    let source = r#"<cim:EnergySource rdf:ID="_SRC">
+        <cim:EnergySource.voltageMagnitude>415</cim:EnergySource.voltageMagnitude>
+    </cim:EnergySource>"#;
+    let terminal = cim16_terminal("SRC_t", "SRC", "CN_HEAD", "ABC", 1);
+    let text = adms_feeder().replace("</rdf:RDF>", &format!("{source}{terminal}</rdf:RDF>"));
+    let net = parse_str(&text, "cim-dist").unwrap();
+    let [source] = net.sources().as_slice() else {
+        panic!("{:#?}", net.warnings)
+    };
+    assert_eq!(source.bus, "CN_HEAD");
+    assert!(close(source.v_magnitude[0], 415.0 / 3f64.sqrt()));
+    assert_eq!(net.switches().len(), 4);
+    assert!(!net.buses().iter().any(|b| b.id == "sourcebus"));
+}
+
+#[test]
 fn an_adms_feeder_converts_to_dss_pmd_bmopf_and_cim() {
     // Only the explicit BaseFrequency selects a 50 Hz case.
     let text = adms_feeder().replace(

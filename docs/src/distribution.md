@@ -434,8 +434,8 @@ the schema, not the grid's operating frequency; state `BaseFrequency` for 50 Hz
 or another frequency.
 `Circuit`, `CompositeSwitch`, and `PSRType` are context
 (`READ.CIM_DIST.CONTEXT_UNMAPPED`). The IEC 61968 customer classes route a
-document here but are not mapped yet, so `ServiceLocation` and `UsagePoint`
-are reported as unmapped classes unless the
+document here. The reader reports `ServiceLocation` and `UsagePoint` as
+unmapped unless the
 [ADMS extension](#cim16-lv-exports-with-the-schneider-electric-adms-extension)
 maps them.
 
@@ -515,35 +515,50 @@ producer dialects outside the documented electrical profile.
 
 ### CIM16 LV exports with the Schneider Electric ADMS extension
 
-Some ADMS exports state an LV network as one header-less CIM16 document
-with the extension namespace
-`http://www.schneider-electric-dms.com/CIM16v33/2017/extension`, read as
-`sedms:` whatever prefix the document declares. Such an export states
-sequence impedances, connects customers without an `EnergyConsumer`, writes
-enumerations such as `Terminal.phases` as text, and leaves out the
-substation that supplies the network. The reader maps the extension into
-the multiconductor model, so the network converts to every distribution
-format through the shared writers.
+The reader recognizes Schneider Electric ADMS low-voltage exports by the
+exact namespace URI
+`http://www.schneider-electric-dms.com/CIM16v33/2017/extension`.
+Any XML prefix works. The examples below use `sedms:`.
 
-| CIM | Model |
-|---|---|
-| `UsagePoint` at a `ServiceLocation` | one load per usage point (meter) at the bus of the terminal the location is served from (`sedms:ServiceLocation.Terminal`), on the location's phases (`sedms:ServiceLocation.phases`); `sedms:UsagePoint.p` and `.q` (W and var) are shared evenly over them. A location with the neutral gives a wye or single phase load, one without it a delta load on three phases and a phase to phase load on two |
-| `FlexibleLoad` | an inverter based resource at the service location of its customer (`sedms:FlexibleLoad.Customer`): `pMax` is the nameplate, and a resource that is not dispatchable holds its average output `pAvg` at unity power factor, so its bounds are pinned there. Three phases without the neutral make a three leg inverter |
-| `ConnectivityNode` with `sedms:ConnectivityNode.stitchingInfo` | when no `EnergySource` exists, the nodes stitched to the same circuits (`sedms:ConnectivityNode.connectedCircuits`) join at a new bus `sourcebus` through closed switches named after each node's container (its feeder), and an ideal three phase source sits there at the rated voltage of their equipment (`sedms:ConductingEquipment.ratedVoltage`, read at the single precision the export states it in), 1 pu and 0° |
+Each `UsagePoint` becomes one load on the bus reached through
+`sedms:ServiceLocation.Terminal`. The reader uses
+`sedms:ServiceLocation.phases`, falling back to the terminal's phases when
+the property is absent or unreadable. A neutral alone cannot carry demand.
+The reader drops that service point, its loads and its generation with
+`READ.CIM_DIST.RECORD_DROPPED` diagnostics.
 
-The reader applies this mapping only when a document uses the extension
-namespace; without it, `ServiceLocation` and `UsagePoint` stay unmapped
-classes. In the Diagram Layout, a node that no equipment places takes the
-point of a service location served from it, a `sedms:Diagram.type` of `GIS`
-makes a diagram that names no CRS projected, and a supply busbar the reader
-places sits at the centroid of the nodes it feeds. The supply and every
-value the reader fills in are reported as `READ.CIM_DIST.VALUE_DEFAULTED`
-findings. A
-`cim-dist` write states the network in CIM100 with the placed supply as an
-`EnergySource`; like every inverter based resource, a `FlexibleLoad` is
-reported as dropped there. The mapping is pinned by a synthetic feeder in
-the export's form (`powerio-dist/tests/cim.rs`), not yet by a published
-export.
+The meter's `sedms:UsagePoint.p` (W) and `.q` (var) are shared equally over
+its power channels. A `FlexibleLoad` connects an inverter to the meter named
+by `sedms:FlexibleLoad.Customer`. Its nameplate is `pMax` (W). A dispatchable
+inverter ranges from zero to that rating. A fixed inverter holds `pAvg` (W)
+at unity power factor.
+
+| Service conductors | Load | Inverter | Power channels |
+|---|---|---|---|
+| One phase with a stated or assumed neutral | Single phase | Single phase | 1 |
+| Two phases without neutral | Phase to phase | Single phase | 1 |
+| Two or three phases with neutral | Wye | Four leg | 2 or 3 |
+| Three phases without neutral | Delta | Three leg | 3 |
+
+When no `EnergySource` exists, the reader can infer a supply for nodes marked
+with `sedms:ConnectivityNode.stitchingInfo`. A group needs a shared, nonempty
+`sedms:ConnectivityNode.connectedCircuits` value, consistent stitching
+markers and at least one valid `sedms:ConductingEquipment.ratedVoltage`
+in volts. Conflicting ratings, ambiguous circuit assignments and missing
+phase conductors leave the affected connections unresolved with diagnostics.
+For a valid group the reader places an ideal three-phase source at the rated
+voltage (single precision), 1 pu and 0°. Closed switches join the new busbar
+to each feeder on the conductors its mapped equipment uses. Each inferred
+supply produces a `READ.CIM_DIST.VALUE_DEFAULTED` diagnostic.
+
+A service location drawing can locate a bus when no equipment drawing does.
+A GIS diagram (`sedms:Diagram.type` of `GIS`) without a CRS uses projected
+coordinates. A new supply busbar lies at the centroid of its located feeders.
+
+A `cim-dist` rewrite emits CIM100 with the inferred supply as an
+`EnergySource`. The writer reports dropped inverters, including resources
+from `FlexibleLoad`. Synthetic feeders in `powerio-dist/tests/cim.rs` cover
+the mapping. Validation against a published ADMS export remains open.
 
 ### Distribution CIM status
 

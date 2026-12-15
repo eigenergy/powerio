@@ -118,7 +118,7 @@ fn prefixed_name(
                 format!("entsoe:{local}")
             } else if uri.contains("CIM100-European") {
                 format!("eu:{local}")
-            } else if uri.contains("schneider-electric-dms.com") {
+            } else if uri == "http://www.schneider-electric-dms.com/CIM16v33/2017/extension" {
                 format!("sedms:{local}")
             } else if uri == RDF_NS {
                 format!("rdf:{local}")
@@ -128,7 +128,12 @@ fn prefixed_name(
                     .rsplit(['/', '#'])
                     .next()
                     .unwrap_or("x");
-                format!("{tag}:{local}")
+                // Only the known URI may yield the reader's reserved sedms: keys.
+                if tag.split(':').next() == Some("sedms") {
+                    format!("vendor:{tag}:{local}")
+                } else {
+                    format!("{tag}:{local}")
+                }
             }
         }
         _ => local.to_owned(),

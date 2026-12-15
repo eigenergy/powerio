@@ -15,7 +15,7 @@
 //! extension namespace; every value it fills in is a `READ.CIM_DIST.*`
 //! finding.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::xml::CimDocument;
 use super::{
@@ -23,17 +23,8 @@ use super::{
     IbrPrimeMover, IbrTopology, Mapper, Shapes, VoltageSource, expand_phase_code, three_phases,
     with_neutral, wye_source,
 };
+use crate::cim::is_wire_neutral;
 use crate::diagnostics::{Diagnostic, codes as C};
-
-/// What the extension adds to the network: loads from usage points,
-/// inverter based resources from flexible loads, and the supply the export
-/// leaves out.
-#[derive(Default)]
-pub(super) struct Extension {
-    pub(super) loads: Vec<DistLoad>,
-    pub(super) ibrs: Vec<DistIbr>,
-    pub(super) supply: Supply,
-}
 
 /// Where a `ServiceLocation` connects: the bus of the terminal it is served
 /// from, its phase conductors, and whether it brings out the neutral.
@@ -48,10 +39,10 @@ pub(super) struct ServicePoint {
 /// the busbars, the switches that join them to the stitched nodes, and the
 /// sources on them.
 #[derive(Default)]
-pub(super) struct Supply {
-    pub(super) buses: Vec<String>,
-    pub(super) switches: Vec<DistSwitch>,
-    pub(super) sources: Vec<VoltageSource>,
+struct Supply {
+    buses: Vec<String>,
+    switches: Vec<DistSwitch>,
+    sources: Vec<VoltageSource>,
 }
 
 /// Whether a document uses the extension: the XML reader gives its
@@ -64,15 +55,6 @@ pub(super) fn uses_extension(doc: &CimDocument) -> bool {
 }
 
 impl Mapper<'_> {
-    /// Everything the extension maps.
-    pub(super) fn sedms_extension(&mut self) -> Extension {
-        Extension {
-            loads: self.usage_point_loads(),
-            ibrs: self.flexible_loads(),
-            supply: self.stitched_supply(),
-        }
-    }
-
     /// A model name no element of table `table` holds yet: `base`, else
     /// `base_2`, `base_3`, …, for an element the reader places itself.
     fn fresh_name(&mut self, table: &'static str, base: &str) -> String {
@@ -128,11 +110,11 @@ impl Mapper<'_> {
             .enum_value(location, "sedms:ServiceLocation.phases")
             .map(str::to_owned);
         let map = match stated.as_deref().and_then(expand_phase_code) {
-            Some(map) if map.iter().any(|t| t != "4") => map,
+            Some(map) if !map.is_empty() => map,
             _ => {
                 let label = self.label(location);
                 let why = match &stated {
-                    Some(code) => format!("phase code `{code}` names no phase conductor"),
+                    Some(code) => format!("unreadable phase code `{code}`"),
                     None => "no sedms:ServiceLocation.phases".to_owned(),
                 };
                 self.note(
@@ -144,8 +126,12 @@ impl Mapper<'_> {
                 self.terminal_phases(&terminal).unwrap_or_else(three_phases)
             }
         };
-        let neutral = map.iter().any(|t| t == "4");
-        let phases: Vec<String> = map.into_iter().filter(|t| t != "4").collect();
+        let neutral = map.iter().any(|t| is_wire_neutral(t));
+        let phases: Vec<String> = map.into_iter().filter(|t| !is_wire_neutral(t)).collect();
+        if phases.is_empty() {
+            self.drop_record("ServiceLocation", location, "no phase conductor");
+            return None;
+        }
         Some(ServicePoint {
             bus,
             phases,
@@ -172,7 +158,7 @@ impl Mapper<'_> {
     /// evenly over the location's phases. A location with the neutral is a
     /// wye or single phase load; one without it is delta on three phases and
     /// phase to phase on two.
-    fn usage_point_loads(&mut self) -> Vec<DistLoad> {
+    pub(super) fn usage_point_loads(&mut self) -> Vec<DistLoad> {
         let mut loads = Vec::new();
         for id in self.store.ids_of("UsagePoint") {
             let Some(location) = self.served_location(&id) else {
@@ -184,9 +170,7 @@ impl Mapper<'_> {
                 self.drop_record(
                     "UsagePoint",
                     &id,
-                    &format!(
-                        "its ServiceLocation {location} is not served from a connectivity node"
-                    ),
+                    &format!("its ServiceLocation {location} has no usable service connection"),
                 );
                 continue;
             };
@@ -231,7 +215,7 @@ impl Mapper<'_> {
     /// factor, so its bounds are pinned there; a dispatchable one ranges from
     /// 0 to the nameplate.
     #[allow(clippy::too_many_lines)] // one resource shape per branch
-    fn flexible_loads(&mut self) -> Vec<DistIbr> {
+    pub(super) fn flexible_loads(&mut self) -> Vec<DistIbr> {
         let mut ibrs = Vec::new();
         for id in self.store.ids_of("FlexibleLoad") {
             let Some(customer) = self.target("FlexibleLoad", &id, "sedms:FlexibleLoad.Customer")
@@ -248,22 +232,22 @@ impl Mapper<'_> {
                 self.drop_record(
                     "FlexibleLoad",
                     &id,
-                    &format!("its customer {customer} is not served from a connectivity node"),
+                    &format!("its customer {customer} has no usable service connection"),
                 );
                 continue;
             };
-            let n = point.phases.len();
-            let (topology, map) = match (n, point.neutral) {
+            let (topology, map) = match (point.phases.len(), point.neutral) {
                 (1, _) => (
                     IbrTopology::SinglePhase,
                     with_neutral(point.phases.clone(), Configuration::SinglePhase),
                 ),
+                (2, false) => (IbrTopology::SinglePhase, point.phases.clone()),
                 (3, false) => (IbrTopology::ThreeLeg, point.phases.clone()),
-                (3, true) => (
+                (2 | 3, true) => (
                     IbrTopology::FourLeg,
                     with_neutral(point.phases.clone(), Configuration::Wye),
                 ),
-                _ => {
+                (n, _) => {
                     self.drop_record(
                         "FlexibleLoad",
                         &id,
@@ -271,6 +255,12 @@ impl Mapper<'_> {
                     );
                     continue;
                 }
+            };
+            // A phase-to-phase inverter has two conductors but only one rating.
+            let n = if topology == IbrTopology::SinglePhase {
+                1
+            } else {
+                point.phases.len()
             };
             let label = self.label(&id);
             let prime_mover = match self
@@ -352,6 +342,30 @@ impl Mapper<'_> {
 
     // -- supply ------------------------------------------------------------
 
+    pub(super) fn add_adms_supply(
+        &mut self,
+        used: &mut BTreeMap<String, BTreeSet<String>>,
+        switches: &mut Vec<DistSwitch>,
+        sources: &mut Vec<VoltageSource>,
+    ) -> Vec<String> {
+        let mut supply = self.stitched_supply(used);
+        // Each new switch uses exactly the feeder's resolved terminals.
+        // Only the new source buses add terminals to the network.
+        for source in &supply.sources {
+            used.insert(
+                source.bus.to_ascii_lowercase(),
+                source.terminal_map.iter().cloned().collect(),
+            );
+        }
+        // The generic Switch class leads on a CIM rewrite.
+        if !supply.switches.is_empty() {
+            supply.switches.append(switches);
+            *switches = supply.switches;
+        }
+        sources.extend(supply.sources);
+        supply.buses
+    }
+
     /// The supply of a network exported without its source. A Schneider
     /// Electric ADMS export cuts an LV network out at the nodes where it
     /// joins its supply, marks each with `sedms:ConnectivityNode.stitchingInfo`,
@@ -363,31 +377,33 @@ impl Mapper<'_> {
     /// the node's container (the feeder), and an ideal three phase source on
     /// it at the rated voltage of the nodes' equipment
     /// (`sedms:ConductingEquipment.ratedVoltage`), 1 pu and 0°.
-    fn stitched_supply(&mut self) -> Supply {
+    fn stitched_supply(&mut self, used: &BTreeMap<String, BTreeSet<String>>) -> Supply {
         let mut supply = Supply::default();
         if self.store.count_of("EnergySource") > 0 {
             return supply;
         }
-        // Stitched nodes grouped by the circuits they join, in document order.
-        let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for node in self.store.ids_of("ConnectivityNode") {
-            let Some(info) = self
+            if !self
                 .store
-                .text(&node, "sedms:ConnectivityNode.stitchingInfo")
-                .map(str::trim)
-                .filter(|info| !info.is_empty())
-                .map(str::to_owned)
-            else {
+                .props_all(&node, "sedms:ConnectivityNode.stitchingInfo")
+                .iter()
+                .any(|p| !p.as_str().trim().is_empty())
+            {
                 continue;
-            };
-            let circuits = self
-                .store
-                .text(&node, "sedms:ConnectivityNode.connectedCircuits")
-                .map_or_else(String::new, |c| c.trim().to_owned());
-            match groups.iter_mut().find(|(c, _, _)| *c == circuits) {
-                Some((_, _, nodes)) => nodes.push(node),
-                None => groups.push((circuits, info, vec![node])),
             }
+            let keys = self
+                .store
+                .props_all(&node, "sedms:ConnectivityNode.connectedCircuits");
+            let circuits = keys.first().map_or("", |p| p.as_str().trim());
+            if circuits.is_empty() || keys.iter().any(|p| p.as_str().trim() != circuits) {
+                self.note(
+                    &C::READ_CIM_DIST_VALUE_UNSUPPORTED, "ConnectivityNode", &node,
+                    format!("ConnectivityNode {} has missing or ambiguous sedms:ConnectivityNode.connectedCircuits; no supply is placed", self.label(&node)),
+                );
+                continue;
+            }
+            groups.entry(circuits.to_owned()).or_default().push(node);
         }
         if groups.is_empty() {
             return supply;
@@ -398,61 +414,60 @@ impl Mapper<'_> {
                 terminals_at.entry(node.clone()).or_default().push(terminal);
             }
         }
-        for (circuits, info, nodes) in groups {
-            self.supply_busbar(&mut supply, &terminals_at, &circuits, &info, &nodes);
+        for (circuits, nodes) in groups {
+            self.supply_busbar(&mut supply, &terminals_at, used, &circuits, &nodes);
         }
         supply
     }
 
-    /// One busbar of [`Self::stitched_supply`] for the `nodes` stitched to
-    /// `circuits`: each node's switch takes the phases of the terminals
-    /// there, and the source the first rated voltage their equipment states.
-    fn supply_busbar(
+    /// A common stitching marker and rated voltage, agreed across all
+    /// attached equipment and all documents contributing to the group.
+    fn supply_data(
         &mut self,
-        supply: &mut Supply,
         terminals_at: &HashMap<String, Vec<String>>,
         circuits: &str,
-        info: &str,
         nodes: &[String],
-    ) {
+    ) -> Option<(String, f64)> {
         let mut rated: Option<f64> = None;
-        let mut disagree = false;
-        let mut feeders = Vec::new();
+        let mut infos = BTreeSet::new();
         for node in nodes {
-            let mut phases: BTreeSet<String> = BTreeSet::new();
-            for terminal in terminals_at.get(node).map_or(&[][..], Vec::as_slice) {
-                if let Some(stated) = self.terminal_phases(terminal) {
-                    phases.extend(stated);
-                }
-                let stated = self
-                    .store
-                    .refv(terminal, "Terminal.ConductingEquipment")
-                    .map(str::to_owned)
-                    .and_then(|equipment| {
-                        self.store
-                            .f(&equipment, "sedms:ConductingEquipment.ratedVoltage")
-                    })
-                    .filter(|v| *v > 0.0);
-                match (rated, stated) {
-                    (None, Some(v)) => rated = Some(v),
-                    (Some(first), Some(v)) => {
-                        disagree |= (v - first).abs() > 1e-6 * first;
-                    }
-                    _ => {}
-                }
-            }
-            let mut map: Vec<String> = phases.into_iter().collect();
-            if map.is_empty() {
-                map = three_phases();
-            }
-            let container = self
+            for value in self
                 .store
-                .refv(node, "ConnectivityNode.ConnectivityNodeContainer")
-                .map(str::to_owned);
-            feeders.push((self.bus_of_node[node].clone(), map, container));
+                .props_all(node, "sedms:ConnectivityNode.stitchingInfo")
+            {
+                infos.insert(value.as_str().trim());
+            }
+            for terminal in terminals_at.get(node).into_iter().flatten() {
+                let Some(equipment) = self.store.refv(terminal, "Terminal.ConductingEquipment")
+                else {
+                    continue;
+                };
+                for value in self
+                    .store
+                    .props_all(equipment, "sedms:ConductingEquipment.ratedVoltage")
+                {
+                    let voltage = value.as_str().trim().parse::<f64>().unwrap_or_default();
+                    if !voltage.is_finite()
+                        || voltage <= 0.0
+                        || rated.is_some_and(|first| (voltage - first).abs() > 1e-6 * first)
+                    {
+                        self.note(&C::READ_CIM_DIST_VALUE_CONFLICT, "ConnectivityNode", node,
+                            format!("ConnectivityNode {} has an invalid or conflicting sedms:ConductingEquipment.ratedVoltage on `{circuits}`; no supply is placed", self.label(node)));
+                        return None;
+                    }
+                    rated.get_or_insert(voltage);
+                }
+            }
         }
-        let labels: Vec<String> = nodes.iter().map(|n| self.label(n)).collect();
+        let Some(info) = infos.first().filter(|_| infos.len() == 1) else {
+            self.diags.record(Diagnostic::of(
+                &C::READ_CIM_DIST_VALUE_CONFLICT,
+                format!("the ConnectivityNodes stitched to `{circuits}` disagree on sedms:ConnectivityNode.stitchingInfo; no supply is placed"),
+            ));
+            return None;
+        };
         let Some(rated) = rated else {
+            let labels: Vec<String> = nodes.iter().map(|n| self.label(n)).collect();
             self.diags.record(Diagnostic::of(
                 &C::READ_CIM_DIST_VALUE_UNSUPPORTED,
                 format!(
@@ -462,24 +477,60 @@ impl Mapper<'_> {
                     labels.join(", ")
                 ),
             ));
-            return;
+            return None;
         };
-        if disagree {
-            self.diags.record(Diagnostic::of(
-                &C::READ_CIM_DIST_VALUE_CONFLICT,
-                format!(
-                    "the equipment at the ConnectivityNodes stitched to `{circuits}` ({}) states \
-                     different sedms:ConductingEquipment.ratedVoltage values; the source takes \
-                     the first, {rated} V",
-                    labels.join(", ")
-                ),
-            ));
-        }
         // The export states voltages as single precision kilovolts (0.4 kV
         // reads 400.0000059604645 V); the source takes the rated voltage at
         // that precision.
         #[allow(clippy::cast_possible_truncation)]
         let v_ll = f64::from(rated as f32);
+        if !v_ll.is_finite() || v_ll <= 0.0 {
+            self.diags.record(Diagnostic::of(
+                &C::READ_CIM_DIST_VALUE_UNSUPPORTED,
+                format!("the ratedVoltage at `{circuits}` is outside the supported range; no supply is placed"),
+            ));
+            return None;
+        }
+        Some(((*info).to_owned(), v_ll))
+    }
+
+    /// Each node's switch takes the mapped equipment terminals, including
+    /// inferred phases. Do not join nodes with conflicting supply data.
+    fn supply_busbar(
+        &mut self,
+        supply: &mut Supply,
+        terminals_at: &HashMap<String, Vec<String>>,
+        used: &BTreeMap<String, BTreeSet<String>>,
+        circuits: &str,
+        nodes: &[String],
+    ) {
+        let Some((info, v_ll)) = self.supply_data(terminals_at, circuits, nodes) else {
+            return;
+        };
+        let labels: Vec<String> = nodes.iter().map(|n| self.label(n)).collect();
+        let mut feeders = Vec::new();
+        for node in nodes {
+            let bus = &self.bus_of_node[node];
+            let Some(map) = used
+                .get(&bus.to_ascii_lowercase())
+                .filter(|map| map.iter().any(|t| !is_wire_neutral(t)))
+            else {
+                self.note(
+                    &C::READ_CIM_DIST_VALUE_UNSUPPORTED, "ConnectivityNode", node,
+                    format!("ConnectivityNode {} has no mapped phase conductor; no supply is placed for `{circuits}`", self.label(node)),
+                );
+                return;
+            };
+            let container = self
+                .store
+                .refv(node, "ConnectivityNode.ConnectivityNodeContainer")
+                .map(str::to_owned);
+            feeders.push((
+                bus.clone(),
+                map.iter().cloned().collect::<Vec<_>>(),
+                container,
+            ));
+        }
         let busbar = self.fresh_name("bus", "sourcebus");
         for (bus, map, container) in feeders {
             let name = match container {
@@ -557,23 +608,30 @@ impl Mapper<'_> {
 
 /// Each supply busbar at the centroid of the buses its switches feed.
 pub(super) fn locate_busbars(buses: &mut [DistBus], switches: &[DistSwitch], busbars: &[String]) {
-    let located: HashMap<String, DistLocation> = buses
+    if busbars.is_empty() {
+        return;
+    }
+    let located: HashMap<_, _> = buses
         .iter()
-        .filter_map(|bus| bus.location.map(|location| (bus.id.clone(), location)))
+        .filter_map(|bus| bus.location.map(|location| (bus.id.as_str(), location)))
         .collect();
-    for busbar in busbars {
-        let fed: Vec<DistLocation> = switches
-            .iter()
-            .filter(|switch| switch.bus_from == *busbar)
-            .filter_map(|switch| located.get(&switch.bus_to).copied())
-            .collect();
-        if fed.is_empty() {
-            continue;
+    let mut centres: HashMap<_, _> = busbars
+        .iter()
+        .map(|id| (id.as_str(), (0.0, 0.0, 0.0)))
+        .collect();
+    for switch in switches {
+        if let Some((x, y, n)) = centres.get_mut(switch.bus_from.as_str())
+            && let Some(location) = located.get(switch.bus_to.as_str())
+        {
+            *x += location.x;
+            *y += location.y;
+            *n += 1.0;
         }
-        #[allow(clippy::cast_precision_loss)] // a handful of feeders
-        let n = fed.len() as f64;
-        let (x, y) = fed.iter().fold((0.0, 0.0), |(x, y), p| (x + p.x, y + p.y));
-        if let Some(bus) = buses.iter_mut().find(|bus| bus.id == *busbar) {
+    }
+    for bus in buses {
+        if let Some(&(x, y, n)) = centres.get(bus.id.as_str())
+            && n > 0.0
+        {
             bus.location = Some(DistLocation {
                 x: x / n,
                 y: y / n,

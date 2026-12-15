@@ -2,16 +2,9 @@
 
 ## Unreleased
 
-- The `cim-dist` reader maps the Schneider Electric ADMS extension of CIM16
-  (`sedms:`), so the LV networks such an ADMS exports read into
-  `MulticonductorNetwork` and convert to every distribution format. Each
-  `UsagePoint` is a load at its service location, each `FlexibleLoad` an
-  inverter based resource, and when the documents define no
-  `EnergySource`, the nodes that `sedms:ConnectivityNode.stitchingInfo`
-  marks join a new busbar through closed switches, with an ideal source at
-  their rated voltage. The mapping applies only to documents that use the
-  extension namespace, and every value it fills in is a `READ.CIM_DIST.*`
-  finding.
+- The `cim-dist` reader maps customers and generation from Schneider Electric
+  ADMS CIM16 LV exports. It reports inferred supplies and leaves ambiguous
+  feeder connections unresolved.
 
 - Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
 

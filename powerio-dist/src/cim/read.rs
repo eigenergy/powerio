@@ -84,12 +84,16 @@ const MAPPED_CLASSES: [&str; 23] = [
     "RatioTapChanger",
 ];
 
-/// Association roles that may hold several values: a repeated statement
+/// Properties that need every value: a repeated statement
 /// adds a value, within one document or across documents, rather than
 /// conflicting with the first.
-const MULTI_VALUED: [&str; 2] = [
+const MULTI_VALUED: [&str; 5] = [
     "Asset.PowerSystemResources",
     "ShortCircuitTest.GroundedEnds",
+    // A synthetic supply needs agreement even across separate documents.
+    "sedms:ConnectivityNode.stitchingInfo",
+    "sedms:ConnectivityNode.connectedCircuits",
+    "sedms:ConductingEquipment.ratedVoltage",
 ];
 
 /// Containment, naming, version, and base voltage classes: context the
@@ -696,24 +700,16 @@ fn read_documents(
     let (line_codes, mut lines) = mapper.lines(base_frequency);
     let mut loads = mapper.loads();
     let shunts = mapper.shunts()?;
-    let switches = mapper.switches();
+    let mut switches = mapper.switches();
     let transformers = mapper.transformers()?;
     let mut sources = mapper.sources();
-    let extension = if sedms {
-        mapper.sedms_extension()
+    let ibrs = if sedms {
+        loads.extend(mapper.usage_point_loads());
+        mapper.flexible_loads()
     } else {
-        sedms::Extension::default()
+        Vec::new()
     };
-    loads.extend(extension.loads);
-    let (ibrs, supply) = (extension.ibrs, extension.supply);
-    // The supply switches are the generic `Switch` class, the first class the
-    // switch mapping reads, so they lead and a CIM rewrite reads back in the
-    // same order.
-    let switches: Vec<DistSwitch> = supply.switches.into_iter().chain(switches).collect();
-    sources.extend(supply.sources);
-    let layout = mapper.layout(&mut lines);
-
-    let used = terminal_usage(
+    let mut used = terminal_usage(
         &lines,
         &switches,
         &loads,
@@ -722,10 +718,16 @@ fn read_documents(
         &transformers,
         &sources,
     );
-    let mut buses = derive_buses(&mapper.nodes, &supply.buses, &used);
+    let busbars = if sedms {
+        mapper.add_adms_supply(&mut used, &mut switches, &mut sources)
+    } else {
+        Vec::new()
+    };
+    let layout = mapper.layout(&mut lines);
+    let mut buses = derive_buses(&mapper.nodes, &busbars, &used);
     let geo = layout.map(|layout| {
         locate_buses(&mut buses, &layout);
-        sedms::locate_busbars(&mut buses, &switches, &supply.buses);
+        sedms::locate_busbars(&mut buses, &switches, &busbars);
         layout.meta
     });
     let name = description
