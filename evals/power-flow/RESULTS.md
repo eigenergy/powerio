@@ -1,8 +1,10 @@
 # Conversion benchmark results
 
-This local run used the files and solver versions in [the benchmark instructions](README.md).
-The [Conversion Matrix comment on PR #964](https://github.com/eigenergy/powerio/pull/964#issuecomment-7178483745)
-links to the GitHub run with the full results and machine-readable evidence.
+This run covers all 40 corpus identifiers with the MATPOWER AC/DC entry
+from [#983](https://github.com/eigenergy/powerio/pull/983). It used the
+[benchmark procedure](README.md), MATPOWER 8.1 on Octave 10.3.0, PNNL
+GridLAB-D 6.0.0, and Tellegen 0.8.4 with PowerIO 0.12.5. The workflow also
+runs its pinned solver builds and uploads separate numerical evidence.
 
 ## Original files and new files in the same format
 
@@ -14,9 +16,9 @@ links to the GitHub run with the full results and machine-readable evidence.
 
 ## AC power flow and admittance
 
-36 of 39 source profiles have fixtures. 25 original cases were solved. 873 comparisons measured bus or conductor voltages, including 593 with independent readers for both files. 788 comparisons measured admittance.
+37 of 40 source profiles have fixtures. 25 original cases were solved. 874 comparisons measured bus or conductor voltages, including 594 with independent readers for both files. 829 comparisons measured admittance.
 
-Compared with `ba36069c707d`, 0 checks lost coverage. See `changes.json` for changes in measurements, inputs, and solver versions.
+Compared with `dd8c32bccf0c`, 3 checks lost coverage. See `changes.json` for changes in measurements, inputs, and solver versions.
 
 Maximum absolute voltage difference and relative admittance 2-norm
 
@@ -47,7 +49,7 @@ Maximum absolute voltage difference and relative admittance 2-norm
 | matpower-case14 | pypsa-csv | 4.44e-16 p.u. (pass) | 9.55e-15 (pass) | 4.44e-16 p.u. (pass) | 4.44e-16 p.u. (pass) |
 | opendss-ieee13 | dss | 138 V (differs) | 1.29e-05 (differs) | — | — |
 | opendss-ieee13 | bmopf-json | — | — | 161 V (differs) | — |
-| mg-ravens-case3 | dss | 1.58e-08 V (pass) | — | 2.27e-13 V (pass) | 1.58e-08 V (pass) |
+| mg-ravens-case3 | dss | 4.17e-07 V (pass) | — | 5.68e-14 V (pass) | 4.17e-07 V (pass) |
 | mg-ravens-case3 | pmd-json | 4.86e-10 V (pass) | — | 0 V (pass) | 4.86e-10 V (pass) |
 | mg-ravens-case3 | pmd-math-json | 4.86e-10 V (pass) | — | 0 V (pass) | 4.86e-10 V (pass) |
 | mg-ravens-case3 | bmopf-json | 0 V (pass) | — | 0 V (pass) | 0 V (pass) |
@@ -66,27 +68,22 @@ Maximum absolute voltage difference and relative admittance 2-norm
 
 — means that quantity was not measured. The full matrix gives all three comparisons for every route. The JSON gives each metric, tolerance, solver, and reason for missing coverage.
 
-The earlier local run at `ba36069c707d` measured voltage in 499 comparisons and
-admittance in 196. The new run records checks that used independent file
-readers and checks that used PowerIO to parse a file before solving.
+The three coverage reductions above are the three voltage comparisons on
+the MG-RAVENS to OpenDSS route. The native circuit representation folds
+the internal source impedance into the circuit. All nine named physical
+phases still agree within tolerance. The comparison excludes the three
+internal EMF nodes. On the BMOPF route all 12 nodes remain identifiable.
+The maximum voltage and angle errors are zero on all three comparisons,
+and all three ten-point load schedules match by time and multiplier.
 
-The original IEEE 13-bus feeder and the new OpenDSS files both solved on
-41 conductors. The largest voltage change was 137.631 V at bus 680, phase 1.
-PowerModelsDistribution also solved the original feeder with its neutral
-modeled explicitly. Its result differed from OpenDSS by 154.649 V across
-the same 41 nodes.
+The PowerSystems nine-bus example can return with permuted bus numbers.
+Matching the preserved names restores the branch correspondence. The
+MATPOWER AC/DC example tests fixture coverage. It has no independent
+AC/DC solver configured here.
 
-PowerModelsDistribution could not load the new IEEE 13-bus ENGINEERING
-JSON. The full report records the parser's error. The PNNL GridLAB-D
-IEEE four-node case solved in its original format and after conversion
-to OpenDSS, PMD MATHEMATICAL JSON, and both GLM profiles. Voltage magnitude
-after writing a new GLM differed by about 0.000406 V, within the 0.001 V
-limit. The maximum angle difference exceeded its separate limit.
-
-PSS/E RAW revision 34 could not be solved in PowSybl, PowerModels, or
-Surge. SiennaSchemas 0.1, 0.3, and 0.4 have no pinned original source file
-in this benchmark. Converted files in those formats are included in the
-matrix.
+An exploratory difference still warrants investigation. For example,
+writing the IEEE 13-bus feeder back to OpenDSS changed the voltage at
+bus 680 phase 1 by 137.631 V. The benchmark keeps that measurement visible.
 
 ## Full conversion matrix
 
@@ -98,6 +95,7 @@ numerical differences, and reasons a comparison could not run.
 | Input | Original files recovered | Grid data in new files written in the original format |
 | --- | --- | --- |
 | matpower-case14 | agree | different |
+| matpower-acdc-case5-3-he | agree | unavailable |
 | psse-raw32-savnw | different | agree |
 | psse-raw33-case14 | agree | agree |
 | psse-raw34-case14 | agree | agree |
@@ -142,6 +140,7 @@ numerical differences, and reasons a comparison could not run.
 | Input | matpower | powermodels-json | psse | psse34 | psse35 | psse-rawx | powerworld | egret-json | pandapower-json | surge-json | powersystems-json | sienna-json | sienna-0-1-json | sienna-0-2-json | sienna-0-3-json | sienna-0-4-json | ravens-json | pslf | xiidm | jiidm | cgmes | ucte | pypsa-csv | gridfm |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | matpower-case14 | 🟢 / — / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🔴 / 🔴 | 🔴 / 🟢 / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | — / 🔴 / — | 🟢 / 🟢 / 🟢 | — / 🔴 / 🔴 |
+| matpower-acdc-case5-3-he | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — |
 | psse-raw32-savnw | 🔴 / — / — | 🔴 / — / — | 🟢 / — / — | 🔴 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | 🟢 / — / — | 🟢 / — / — | 🔴 / — / — | — / — / — | 🔴 / — / — | — / — / — |
 | psse-raw33-case14 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | 🟢 / — / — | 🔴 / 🟢 / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | — / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🟢 / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | — / 🔴 / — | 🟢 / 🟢 / 🟢 | — / 🔴 / 🔴 |
 | psse-raw34-case14 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | 🔴 / — / — | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 |
@@ -154,11 +153,11 @@ numerical differences, and reasons a comparison could not run.
 | surge-case14 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🟢 / — / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🟢 / — | — / 🟢 / — | — / 🟢 / — | 🔴 / 🟢 / — | — / 🔴 / — | 🔴 / 🔴 / 🔴 | — / 🔴 / 🔴 |
 | powerworld-activsg200 | 🔴 / 🟢 / 🔴 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🟢 / — / — | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | — / 🟢 / — | 🔴 / 🔴 / — | 🔴 / 🟢 / 🔴 | — / 🔴 / 🔴 |
 | pslf-activsg200 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 | 🔴 / — / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | — / 🔴 / 🔴 | — / 🔴 / 🔴 |
-| xiidm-eurostag | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / — | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / ◐ | — / 🔴 / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / — | 🔴 / — / — | 🔴 / 🔴 / ◐ | ◐ / 🔴 / 🔴 | — / — / — | 🔴 / 🔴 / ◐ | — / 🔴 / 🔴 |
-| jiidm-eurostag | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / — | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / ◐ | 🔴 / 🔴 / ◐ | — / 🔴 / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / — | 🔴 / 🔴 / ◐ | 🔴 / — / — | ◐ / 🔴 / 🔴 | — / — / — | 🔴 / 🔴 / ◐ | — / 🔴 / 🔴 |
+| xiidm-eurostag | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / — | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🟢 | — / 🔴 / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / — | 🔴 / — / — | 🔴 / 🔴 / 🟢 | 🟢 / 🔴 / 🔴 | — / — / — | 🔴 / 🔴 / 🟢 | — / 🔴 / 🔴 |
+| jiidm-eurostag | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / — | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🟢 | 🔴 / 🔴 / 🟢 | — / 🔴 / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / — | 🔴 / 🔴 / 🟢 | 🔴 / — / — | 🟢 / 🔴 / 🔴 | — / — / — | 🔴 / 🔴 / 🟢 | — / 🔴 / 🔴 |
 | cgmes-ieee14 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | — / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🟢 / — / — | 🔴 / 🔴 / 🔴 | 🔴 / 🟢 / 🔴 | — / 🔴 / 🔴 |
-| ucte-sn3-fr2 | 🔴 / 🔴 / 🔴 | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | 🔴 / ◐ / — | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / ◐ / 🔴 | 🔴 / ◐ / — | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / — | 🔴 / ◐ / — | 🔴 / ◐ / — | 🔴 / ◐ / 🔴 | ◐ / — / — | 🔴 / ◐ / 🔴 | — / 🔴 / 🔴 |
-| powersystems-case9 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / — / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🔴 / 🔴 | — / 🔴 / — | 🔴 / 🔴 / 🔴 | — / 🔴 / 🔴 |
+| ucte-sn3-fr2 | 🔴 / 🔴 / 🔴 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🟢 / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🟢 / 🟢 / 🟢 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / — | 🔴 / 🟢 / — | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🟢 / — / — | 🔴 / 🟢 / 🔴 | — / 🔴 / 🔴 |
+| powersystems-case9 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / — / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🟢 / — | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | 🔴 / 🟢 / 🔴 | — / 🔴 / — | 🔴 / 🟢 / 🔴 | — / 🔴 / 🔴 |
 | sienna-example | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — |
 | sienna-0-1-reference | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — | — / — / — |
 | sienna-0-2-example | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — |
@@ -179,8 +178,8 @@ numerical differences, and reasons a comparison could not run.
 | Input | dss | pmd-json | pmd-math-json | bmopf-json | ravens-json | cim-dist | gridlabd | gridlabd-arras |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | opendss-ieee13 | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — | — / 🔴 / — | — / — / — | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — |
-| mg-ravens-case3 | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | ◐ / ◐ / ◐ | ◐ / — / — | 🔴 / ◐ / — | 🔴 / — / — | 🔴 / — / — |
-| pmd-case3 | ◐ / 🔴 / 🔴 | ◐ / — / — | ◐ / ◐ / ◐ | 🔴 / 🔴 / 🔴 | ◐ / ◐ / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / — / — |
+| mg-ravens-case3 | ◐ / ◐ / ◐ | ◐ / 🔴 / ◐ | ◐ / 🔴 / ◐ | ◐ / ◐ / ◐ | ◐ / — / — | 🔴 / 🔴 / — | 🔴 / — / — | 🔴 / — / — |
+| pmd-case3 | ◐ / 🔴 / 🔴 | ◐ / — / — | ◐ / ◐ / ◐ | 🔴 / ◐ / — | ◐ / ◐ / ◐ | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / — / — |
 | pmd-math-case3 | 🔴 / 🔴 / ◐ | ◐ / ◐ / ◐ | ◐ / — / — | 🔴 / 🔴 / — | 🔴 / 🔴 / — | 🔴 / 🔴 / — | 🔴 / — / — | 🔴 / — / — |
 | bmopf-ieee13 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / — / — |
 | cim-distribution-tank | — / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / 🔴 / 🔴 | 🔴 / — / — | 🔴 / — / — | 🔴 / — / — |
