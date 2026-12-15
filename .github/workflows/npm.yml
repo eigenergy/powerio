@@ -130,7 +130,8 @@ jobs:
       - name: Check the tarball
         run: |
           version="${RELEASE_TAG#v}"
-          tarball="dist/$PACKAGE-$version.tgz"
+          # npm treats an unprefixed dist/name.tgz as GitHub owner/repo shorthand.
+          tarball="./dist/$PACKAGE-$version.tgz"
           test -f "$tarball" || { echo "the build artifact has no $tarball" >&2; ls dist >&2; exit 1; }
           tar -xzOf "$tarball" package/package.json \
             | jq -e --arg name "$PACKAGE" --arg version "$version" '.name == $name and .version == $version' >/dev/null \
