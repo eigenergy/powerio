@@ -569,6 +569,12 @@ pub mod codes {
             "a newer PSS/E revision was written into an older layout";
         EMIT_PSSE_RATING_SET_REMAPPED = "EMIT.PSSE.RATING_SET_REMAPPED", Remark,
             "a named branch rating set was written into a PSS/E numbered rating slot";
+        /// PowerModels.jl's `parse_file` validates by default, and its
+        /// `correct_bus_types!` retypes a bus whose type disagrees with the
+        /// in-service generators at it. The writer keeps the stated type and
+        /// reports the retypes that change what a solve computes.
+        EMIT_POWERMODELS_BUS_RETYPED = "EMIT.POWERMODELS.BUS_RETYPED", Warning,
+            "a bus type PowerModels.jl changes on parse, because the in-service generators at the bus disagree with it";
     }
 
     /// Every write target's family, in the order [`super::registry`] reports

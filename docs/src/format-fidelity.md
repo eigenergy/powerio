@@ -73,6 +73,15 @@ PowerModels and egret compute with their own fields only: a transformer or
 switched shunt control, a remote regulated bus, and an HVDC converter's detail
 ride along for PowerIO and do not change what either tool solves.
 
+PowerModels.jl also checks a document as `parse_file` reads it, and its
+`correct_bus_types!` sets bus types from the in-service generators. A PQ bus
+with one becomes PV, where MATPOWER keeps the generator as a fixed injection,
+and a reference bus with none becomes PQ. The writer keeps the stated types and
+reports each such bus as `EMIT.POWERMODELS.BUS_RETYPED`. A PyPSA `PQ`
+generator or a pandapower static generator on a PQ bus is the common case: its
+`voltage_regulation_on = false` rides along, and PowerModels still holds the
+bus voltage.
+
 ## Element maps
 
 An emission to one of seven balanced targets returns an element map: for each

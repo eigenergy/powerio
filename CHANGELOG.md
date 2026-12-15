@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` for the
+  buses PowerModels.jl retypes as `parse_file` validates: a PQ bus with an
+  in-service generator, which it makes PV, and a reference bus with none,
+  which it makes PQ. The document keeps the stated types. A PyPSA `PQ`
+  generator or a pandapower static generator on a PQ bus is the common case.
+
 - The OpenDSS reader reports the source and solution frequencies when a mismatch suppresses
   a voltage source's EMF. Static and sequential imports now name the component
   error when the electrical model cannot be built (#968).
