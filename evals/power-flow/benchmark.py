@@ -210,6 +210,9 @@ def match_labels(source, target, original_ir, element_map):
         return None
     value = json.loads(original_ir.read_text())["value"]
     original = value["data"]
+    if value["type"] == "powerio.AcOpfSolution":
+        # OPFData's writer maps the network embedded in the solved instance.
+        original = original["instance"]["network"]
     if not isinstance(original, dict) or "buses" not in original:
         return None
     if value["type"] == "powerio.MulticonductorNetwork":

@@ -68,6 +68,9 @@ class Comparisons(unittest.TestCase):
             swapped = solution({"2": [1, 0], "1": [0.99, -1]}, [[0, 0, 2, 0], [1, 1, 1, 0]],
                                branches=[["2", "1", 2, 1, -1.9, -0.9]])
             self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "agree")
+            saved = {"type": "powerio.AcOpfSolution", "data": {"instance": {"network": {"buses": buses}}}}
+            ir.write_text(json.dumps({"value": saved}))
+            self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "agree")
             mapping.write_text(json.dumps({"bus": {"a": {"key": "2"}, "b": {"key": "2"}}}))
             self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "not_comparable")
 
