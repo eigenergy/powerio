@@ -83,3 +83,37 @@ fn storage_readiness_requires_a_typed_static_equivalent() {
             .any(|f| f.code == "READINESS.DSS.STORAGE_UNRESOLVED")
     );
 }
+
+mod helpers;
+
+#[test]
+fn only_a_stated_emergency_rating_limits_a_series_reactor() {
+    for (rating, expected) in [
+        ("", None),
+        ("normamps=100", None),
+        ("emergamps=150", Some(150.0)),
+        ("normamps=100 emergamps=150", Some(150.0)),
+        ("\nedit reactor.r emergamps=210", Some(210.0)),
+    ] {
+        let net = parse(&format!(
+            "new circuit.c\nnew reactor.r phases=1 bus1=sourcebus.1 bus2=end.1 r=.1 x=.1 {rating}\n"
+        ));
+        let line = net
+            .lines()
+            .iter()
+            .find(|l| l.name == "_pio_reactor_r")
+            .unwrap();
+        assert_eq!(line.i_max, expected.map(|a| vec![a]), "{rating}");
+        if rating.starts_with("normamps") {
+            assert_eq!(line.extras["normamps"], 100.0);
+        }
+        let doc: serde_json::Value =
+            serde_json::from_str(&helpers::emit_bmopf_json(&net).text).unwrap();
+        let written = doc["line"][&line.name].as_object().unwrap();
+        assert_eq!(
+            written.get("i_max").cloned(),
+            expected.map(|a| serde_json::json!([a])),
+            "{rating}"
+        );
+    }
+}
