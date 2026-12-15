@@ -56,7 +56,22 @@ Tellegen solves a copy of the parsed model with the example's load schedule
 disabled for this static comparison. The results also compare its nine
 physical phase nodes with the upstream OpenDSS example at the same nominal
 demand. The original file and the files written for the conversion tests
-retain their respective schedules.
+retain their respective schedules. PowerIO reads all three inputs. The
+benchmark resolves each load's active and reactive multipliers by name and
+checks their times and samples across all three comparisons. Missing
+references, invalid samples and unknown controls fail this static check.
+
+CI requires all 12 node voltages and angles to agree for that BMOPF round
+trip. It also requires all 14 bus voltages, angles and relative admittance
+errors within tolerance for MATPOWER case14 through XIIDM, JIIDM, PSS/E
+RAW 33 and 35, and RAWX. RAW 34 requires the same agreement on return to
+MATPOWER. Other reference checks track measurement coverage.
+The full electrical job runs on main, manual dispatch and changes to its
+inputs. The ordinary conversion matrix gate also runs for lockfile changes.
+
+Branch flow errors use only uniquely matched endpoint pairs. The report
+lists excluded parallel pairs and circuit counts on both sides. Missing
+measurements and unequal multiplicities still give incomplete coverage.
 
 A comparison can be unavailable because the reference file, a solver, or a
 reliable way to match the buses is missing. The matrix also reports cases that

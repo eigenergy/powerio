@@ -212,16 +212,15 @@ def match_labels(source, target, original_ir, element_map):
 
 def branch_powers(rows, labels):
     values = {}
-    duplicated = set()
+    counts = Counter()
     for a, b, pf, qf, pt, qt in rows:
         if a not in labels or b not in labels:
             continue
         a, b = labels[a], labels[b]
         key = (a, b) if a <= b else (b, a)
-        if key in values:
-            duplicated.add(key)
+        counts[key] += 1
         values[key] = (pf, qf, pt, qt) if a <= b else (pt, qt, pf, qf)
-    return {key: value for key, value in values.items() if key not in duplicated}
+    return {key: value for key, value in values.items() if counts[key] == 1}, counts
 
 
 def single_island(solution):
@@ -242,21 +241,26 @@ def single_island(solution):
 
 
 def compare_branch_powers(source, target, pairing):
-    expected = branch_powers(source.get("branch_power", []), {name: name for name in pairing})
-    actual = branch_powers(target.get("branch_power", []), {b: a for a, b in pairing.items()})
+    expected, original = branch_powers(source.get("branch_power", []), {name: name for name in pairing})
+    actual, output = branch_powers(target.get("branch_power", []), {b: a for a, b in pairing.items()})
     common = expected.keys() & actual.keys()
+    parallel = [{"endpoints": pair, "original": original[pair], "output": output[pair]}
+                for pair in sorted(original.keys() | output.keys()) if max(original[pair], output[pair]) > 1]
+    reported = max(len(source.get("branch_power", [])), len(target.get("branch_power", [])))
+    complete = original == output and sum(original.values()) == reported
     fields = {}
     for column, key in enumerate(("branch_active_MW", "branch_reactive_Mvar")):
         if not common:
-            fields[key] = record("unavailable", "No matching branch power measurements")
+            fields[key] = record("unavailable", "No matching branch power measurements",
+                                 excluded_parallel_pairs=parallel, branches_compared=0, branches_reported=reported)
             continue
         difference, branch = max(
             (max(abs(expected[b][k] - actual[b][k]) for k in (column, column + 2)), b) for b in common
         )
-        wanted = max(len(source["branch_power"]), len(target["branch_power"]))
-        status = "different" if difference > TOLERANCE[key] else "agree" if len(common) == wanted else "partial"
+        status = "different" if difference > TOLERANCE[key] else "agree" if complete else "partial"
         fields[key] = record(status, maximum_difference=difference, tolerance=TOLERANCE[key],
-                             branches_compared=len(common), branches_reported=wanted, worst_branch=branch)
+                             branches_compared=len(common), branches_reported=reported, worst_branch=branch,
+                             excluded_parallel_pairs=parallel)
     return fields
 
 
@@ -364,6 +368,10 @@ def compare(source, target, original_ir=None, element_map=None, pairing=None):
     metrics.update(compare_branch_powers(source, target, pairing))
     power_flow = {m["status"] for m in metrics.values()}
     metrics["admittance_relative_2_norm"] = compare_admittance(source, target, pairing)
+    if source.get("nominal_profiles") and target.get("nominal_profiles"):
+        profiles = source["nominal_profiles"]
+        metrics["schedule_samples"] = record("agree" if profiles == target["nominal_profiles"] else "different",
+                                             loads=len(profiles), samples=sum(len(t) for t, _, _ in profiles.values()))
     statuses = {m["status"] for m in metrics.values()}
     full_nodes = len(pairing) == len(expected) == len(actual)
     status = "different" if "different" in statuses else "agree" if full_nodes and statuses == {"agree"} else "partial"

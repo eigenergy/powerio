@@ -71,7 +71,29 @@ jobs:
           target/conversion-backlog.json
         if-no-files-found: ignore
 
+  electrical-inputs:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.paths.outputs.run }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      if: github.event_name == 'pull_request'
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - id: paths
+      if: github.event_name == 'pull_request'
+      run: |
+        # Compare the proposed merge with its first parent. A failed diff
+        # must fail the job, never silently skip the electrical checks.
+        git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+        if grep -Eq '^(Cargo.toml$|powerio(-archive|-cli|-core|-dist|-matrix|-prob|-tnd|-tx)?/(src/|Cargo.toml$)|powerio-cli/tests/ac_power_flow_corpus.rs$|powerio-dist/tools/pmd/|tests/data/|evals/|[.]github/workflows/conversion-matrix.yml$)' "$RUNNER_TEMP/changed"; then
+          echo "run=true" >> "$GITHUB_OUTPUT"
+        fi
+
   electrical:
+    needs: electrical-inputs
+    if: github.event_name != 'pull_request' || needs.electrical-inputs.outputs.run == 'true'
     name: Compare AC power flow and admittance
     runs-on: ubuntu-latest
     env:
@@ -226,11 +248,15 @@ jobs:
           const fullMatrix = read(`evidence/${electrical}/matrix.md`);
           let body = report || `${marker}\n\n## Conversion Matrix\n\nThe conversion report could not be generated.`;
           body += `\n\n[Conversion diagnostics and ranked findings](${link(diagnostics)})`;
-          body += summary ? `\n\n${summary}` : "\n\n## AC power flow and admittance\n\nThis run did not generate a report.";
-          if (process.env.ELECTRICAL_STATUS !== "success") {
-            body += `\n\nThe electrical comparison job failed. [See workflow logs](${runUrl}).`;
+          if (process.env.ELECTRICAL_STATUS === "skipped") {
+            body += "\n\nElectrical comparisons skipped for this change.";
+          } else {
+            body += summary ? `\n\n${summary}` : "\n\n## AC power flow and admittance\n\nThis run did not generate a report.";
+            if (process.env.ELECTRICAL_STATUS !== "success") {
+              body += `\n\nThe electrical comparison job failed. [See workflow logs](${runUrl}).`;
+            }
+            body += `\n\n[Full electrical matrix and numerical evidence](${link(electrical)})`;
           }
-          body += `\n\n[Full electrical matrix and numerical evidence](${link(electrical)})`;
           const details = `\n\n<details><summary>All source and output formats</summary>\n\n${fullMatrix}\n</details>`;
           if (fullMatrix && body.length + details.length < 60000) body += details;
           const comments = await github.paginate(github.rest.issues.listComments, {
