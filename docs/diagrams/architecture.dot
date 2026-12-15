@@ -32,6 +32,7 @@ digraph powerio_architecture {
 
     "powerio-tx" [label = "powerio-tx\nBalancedNetwork\n+ balanced formats"];
     "powerio-dist" [label = "powerio-dist\nMulticonductorNetwork\n+ OpenDSS, PMD, BMOPF"];
+    "powerio-water" [label = "powerio-water\nWaterNetwork\n+ EPANET .inp"];
 
     "powerio-core" [label = "powerio-core\nSource, Diagnostic, Error,\nPioModule<T>, series, output"];
     "powerio-tnd" [label = "powerio-tnd\nIntegratedNetwork + transforms\nSINCAL adapters"];
@@ -46,6 +47,7 @@ digraph powerio_architecture {
     "powerio-tnd" -> "powerio-tx";
     "powerio-tnd" -> "powerio-dist";
     "powerio-dist" -> "powerio-core";
+    "powerio-water" -> "powerio-core";
     "powerio-tnd" -> "powerio-core";
     "powerio-prob" -> "powerio-core";
     "powerio-prob" -> "powerio-tx";

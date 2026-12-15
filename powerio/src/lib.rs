@@ -160,8 +160,9 @@ pub use powerio_core::{
     DiagnosticInfo, DiagnosticSeverity, DiagnosticStage, Digest, DigestAlgorithm, ElementMap,
     EmitResult, EmittedOutput, Fidelity, FormatId, HistoryEntry, HistoryId, HistoryKind,
     MemoryArtifact, OutputLayout, PioModule, Producer, RowRef, Scenario, ScenarioId, ScenarioSet,
-    Source, SourceBuffer, SourceDescriptor, SourceId, SourceMapEntry, SourceRelation, SourceSpan,
-    SourceTree, SourceTreeLimits, StagedEdit, TimePoint, TimeSeries,
+    SimulationDuration, SimulationInstant, Source, SourceBuffer, SourceDescriptor, SourceId,
+    SourceMapEntry, SourceRelation, SourceSpan, SourceTree, SourceTreeLimits, StagedEdit,
+    TimePoint, TimeSeries,
 };
 
 /// The facade error covers source acquisition, routing, stored modules, and
@@ -192,10 +193,20 @@ pub mod dist {
     }
 }
 pub use powerio_dist::{
-    BmopfEmitOptions, ConductorMatrix, DistComponentLocation, DistGeoMeta, DistGeographicPoint,
-    DistGraphEdgeKind, DistLocationTarget, MulticonductorNetwork, NeutralKronOptions,
-    NeutralKronReport,
+    BmopfEmitOptions, ConductorMatrix, DEFAULT_DSS_COMPATIBILITY_ENGINE,
+    DEFAULT_OPENDSS_DAILY_MULTIPLIERS, DistComponentLocation, DistGeoMeta, DistGeographicPoint,
+    DistGraphEdgeKind, DistGrowthProfile, DistLoadProfile, DistLocationTarget, DistProfileCursor,
+    DistProfileMeaning, DistProfilePrecision, DistProfileSample, DistProfileSchedule,
+    DistSamplingPolicy, DssSimulationImportOptions, FixedStateProjection, InactiveControlRecord,
+    LoadBranch, LoadBranchId, LoadLawQualificationPolicy, MulticonductorNetwork,
+    NeutralKronOptions, NeutralKronReport, SimulationCapabilityFinding, SimulationCapabilityReport,
+    SourceEquivalentMap,
 };
+
+/// Water distribution networks: the EPANET `.inp` model and its SI
+/// hydraulic view.
+pub use powerio_water as water;
+pub use powerio_water::WaterNetwork;
 
 pub use powerio_prob::solution::{SocwrOpfDuals, SocwrOpfSolution, SocwrOpfValues};
 /// The calculation types used by solver consumers. The full problem
@@ -206,14 +217,17 @@ pub use powerio_prob::{
     AcPfInstance, AcPfSolution, AcScucInstance, AcScucSolution, ActivePower, ActivePowerUnit,
     ApparentPower, ApparentPowerUnit, BalancedCalculationInstance, BranchCurrentLimit,
     BranchSelection, BranchSwitchingCost, CalculationUpdate, CurrentLimitPolicy,
-    DcBusSpecification, DcOpfInstance, DcOpfSolution, DcPfInstance, DcPfSolution, IslandingPolicy,
-    LinDist3FlowApplicability, LinDist3FlowApplicabilityStatus, LinDist3FlowBuildOptions,
-    LinDist3FlowLimitCheck, LinDist3FlowLimitKind, LinDist3FlowNode, LinDist3FlowOpfInstance,
-    LinDist3FlowOpfSolution, LinDist3FlowOpfValues, LinDist3FlowPfInstance, LinDist3FlowPfSolution,
+    DcBusSpecification, DcOpfInstance, DcOpfSolution, DcPfInstance, DcPfSolution,
+    EffectiveLoadBranchPower, IslandingPolicy, LinDist3FlowApplicability,
+    LinDist3FlowApplicabilityStatus, LinDist3FlowBuildOptions, LinDist3FlowLimitCheck,
+    LinDist3FlowLimitKind, LinDist3FlowNode, LinDist3FlowOpfInstance, LinDist3FlowOpfSolution,
+    LinDist3FlowOpfValues, LinDist3FlowPfInstance, LinDist3FlowPfSolution,
     LinDist3FlowPreparationAction, LinDist3FlowPreparationActionKind,
     LinDist3FlowPreparationReport, LinDist3FlowReferencePolicy, LinDist3FlowReferenceProvenance,
     LinDist3FlowReferenceState, LinDist3FlowTopology, LinDist3FlowUnsupported, LoadAllocation,
-    McAcOpfInstance, McAcOpfSolution, McAcPfInstance, McAcPfSolution, NetworkUpdate,
+    McAcOpfInstance, McAcOpfSolution, McAcPfInstance, McAcPfSolution, McLoadReactiveSpec,
+    McLoadSimulationBinding, McLoadStatus, McObservationRequest, McSequentialSimulation,
+    McShapeClass, McSimulationMode, McSimulationSettings, McStepSchedule, NetworkUpdate,
     OperatingPointUpdate, ReactivePower, ReactivePowerUnit, Termination,
     ThreeWindingTransformerTerminalActivePower, ThreeWindingTransformerTerminalPower, UpdateChange,
     UpdateReport, UpdatedField, apply_bus_load_active_power, apply_updates,
@@ -419,6 +433,37 @@ pub fn to_geo_layer_from_aux_text(text: &str) -> Result<GeoLayer> {
     Ok(powerio_tx::to_geo_layer_from_aux_substations(&aux))
 }
 
+/// Import a restricted controls-off OpenDSS sequential simulation script
+/// (`Daily`, `Yearly`, `Dutycycle`, or `Time`) into [`McSequentialSimulation`]
+/// with default [`DssSimulationImportOptions`].
+///
+/// Ordinary [`parse`] remains a static snapshot reader and never executes
+/// solves; this explicit entry point decodes circuit construction, profile
+/// files, ordered simulation settings, and at most one `Solve` without running
+/// power flows.
+///
+/// # Errors
+/// Returns an [`Error`] if reading, OpenDSS simulation extraction, or
+/// capability qualification fails.
+pub fn import_dss_sequential_simulation(
+    source: impl powerio_core::IntoSource,
+) -> Result<PioModule<McSequentialSimulation>> {
+    McSequentialSimulation::from_dss_source(source)
+}
+
+/// Import a restricted OpenDSS sequential simulation script with explicit
+/// [`DssSimulationImportOptions`].
+///
+/// # Errors
+/// Returns an [`Error`] if reading, OpenDSS simulation extraction, or
+/// capability qualification fails.
+pub fn import_dss_sequential_simulation_with_options(
+    source: impl powerio_core::IntoSource,
+    options: &DssSimulationImportOptions,
+) -> Result<PioModule<McSequentialSimulation>> {
+    McSequentialSimulation::from_dss_source_with_options(source, options)
+}
+
 /// A possibly partial assignment of instantaneous operating quantities over
 /// one network's fixed equipment identities.
 pub use powerio_prob::OperatingPoint;
@@ -549,6 +594,7 @@ pub fn parse(
 /// # Errors
 /// The input cannot be acquired, the format cannot be selected, or the routed
 /// family fails, each carrying its own diagnostic code.
+#[allow(clippy::too_many_lines)] // one dispatch over every option and routed family
 pub fn parse_with_options(
     input: impl powerio_core::IntoSource,
     options: &ParseOptions,
@@ -635,6 +681,9 @@ pub fn parse_with_options(
         RoutedFamily::Egret => parse_egret(source),
         RoutedFamily::Geo => parse_geo_layer(source),
         RoutedFamily::Contingency(kind) => parse_contingency_file(source, kind),
+        RoutedFamily::Water => {
+            powerio_water::parse(source).map(|module| module.map_value(PioValue::from))
+        }
         RoutedFamily::Balanced(json_class) => format::parse_with_json_class(source, json_class)
             .map(|module| module.map_value(PioValue::from)),
         // The two MG-RAVENS profiles share one token and one top level
@@ -1001,6 +1050,8 @@ enum RoutedFamily {
     Geo,
     /// One of the three text files a PSS/E contingency analysis reads.
     Contingency(ContingencyFile),
+    /// An EPANET `.inp` water distribution network.
+    Water,
     #[cfg(feature = "gridfm")]
     Gridfm,
 }
@@ -1093,6 +1144,7 @@ fn routed_family(
         // JSON document, so content that opens one routes by classification,
         // mirroring the balanced hub's own sniff.
         "pwd" | "geojson" => Ok(RoutedFamily::Geo),
+        "inp" => Ok(RoutedFamily::Water),
         "con" => Ok(RoutedFamily::Contingency(ContingencyFile::Con)),
         "sub" => Ok(RoutedFamily::Contingency(ContingencyFile::Sub)),
         "mon" => Ok(RoutedFamily::Contingency(ContingencyFile::Mon)),
@@ -1303,6 +1355,9 @@ fn family_of_token(token: &str) -> RoutedFamily {
     }
     if let Some(kind) = contingency_file_of_token(token) {
         return RoutedFamily::Contingency(kind);
+    }
+    if powerio_water::is_inp_token(token) {
+        return RoutedFamily::Water;
     }
 
     if format::routing::parse_distribution_format(token)

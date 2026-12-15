@@ -46,6 +46,7 @@ DOCS_CONVERTER_JOBS = {
 CRATE_OWNER = "samtalki"
 CRATES = (
     "powerio-core",
+    "powerio-water",
     "powerio-archive",
     "powerio-tx",
     "powerio-dist",

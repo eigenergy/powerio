@@ -193,6 +193,7 @@ depend on just the layer they use.
 | `powerio-prob` | Operating points, updates, calculation instances and solutions |
 | `powerio-matrix` | Sparse matrices, sensitivities, DC OPF bundles and graph data |
 | `powerio-synth` | Synthetic network generators for tests and benchmarks |
+| `powerio-water` | `WaterNetwork`, the EPANET `.inp` reader and writer, and hydraulic snapshots |
 | `powerio-cli` | The `powerio` command and its terminal interface |
 | `powerio-py` | The native extension used by the Python package |
 | `powerio-capi` | The C ABI, used by Julia and other FFI bindings |
