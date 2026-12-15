@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The C ABI checks the byte length of typed input arrays before borrowing them, including named buffers, updates and voltage angles (#918).
+
 - The PowerWorld `.pwb` reader decodes switched shunt nominal MW and
   transformer phase shift. It reads voltage limit set A on supported bus
   layouts and retains 0.9/1.1 defaults elsewhere (#868, #874).
