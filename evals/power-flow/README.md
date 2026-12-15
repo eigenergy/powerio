@@ -73,6 +73,14 @@ Branch flow errors use only uniquely matched endpoint pairs. The report
 lists excluded parallel pairs and circuit counts on both sides. Missing
 measurements and unequal multiplicities still give incomplete coverage.
 
+PowerSystems can assign a new number to an existing bus on return. The
+comparison uses a complete one-to-one name mapping when available, including
+the geographical name retained in UCTE. For the MG-RAVENS to OpenDSS route
+the benchmark requires the same nine physical phases as the upstream case.
+OpenDSS represents the internal source impedance in the circuit. A static
+projection without profiles can still yield voltages, and missing schedules
+are reported independently. A dangling reference remains an error.
+
 A comparison can be unavailable because the reference file, a solver, or a
 reliable way to match the buses is missing. The matrix also reports cases that
 PowerIO could not convert or that the solver accepted but could not solve.
