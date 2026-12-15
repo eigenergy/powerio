@@ -1,6 +1,7 @@
 //! The one bridge between a runtime module and PowerIO IR.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use powerio_core::{
     Diagnostic, DiagnosticCode, DiagnosticId, DiagnosticSeverity, Digest, HistoryEntry, HistoryId,
@@ -49,7 +50,7 @@ fn with_component_ids(mut network: crate::BalancedNetwork) -> crate::BalancedNet
 pub fn emit_module(module: &PioModule<PioValue>) -> Result<String> {
     let stored = StoredModule {
         schema: crate::IR_SCHEMA_NAME.to_string(),
-        version: crate::IR_VERSION,
+        version: dto::StoredVersion::Text(crate::IR_VERSION.to_owned()),
         producer: dto::Producer {
             name: module.producer().name().to_string(),
             version: module.producer().version().to_string(),
@@ -73,8 +74,8 @@ pub fn emit_module(module: &PioModule<PioValue>) -> Result<String> {
     serde_json::to_string_pretty(&stored).map_err(|error| invalid(error.to_string()))
 }
 
-/// Decode one current PowerIO IR document. Any other identity or version
-/// is refused with what was found named.
+/// Decode one PowerIO IR document this build reads. Any other identity or
+/// version is refused with what was found named.
 ///
 /// # Errors
 /// An unsupported schema or version, or an invalid document.
@@ -82,17 +83,23 @@ pub fn read_module(text: &str) -> Result<PioModule<PioValue>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // One scan decodes the current shape. Only a document that is not one is
     // scanned again, for its header alone, so the refusal can say whether it
-    // is another PowerIO IR version, a current document that is invalid,
-    // or not PowerIO IR at all.
+    // is a version this build does not read, a readable document that is
+    // invalid, or not PowerIO IR at all.
     let decode_error = match serde_json::from_str::<StoredModule>(text) {
-        Ok(stored) if is_readable(&stored.schema, stored.version) => {
+        Ok(mut stored) if is_readable(&stored.schema, &stored.version) => {
+            if matches!(stored.version, dto::StoredVersion::Integer(VERSION_0_11)) {
+                super::legacy::read_ratings(&mut stored.value);
+            }
             dto::validate(&stored).map_err(invalid)?;
             return decode_stored(stored);
         }
         Ok(stored) => {
-            let version = dto::StoredVersion::Integer(stored.version);
             let producer = format!("{} {}", stored.producer.name, stored.producer.version);
-            return Err(unsupported(&stored.schema, Some(&version), Some(&producer)));
+            return Err(unsupported(
+                &stored.schema,
+                Some(&stored.version),
+                Some(&producer),
+            ));
         }
         Err(error) => error,
     };
@@ -100,9 +107,7 @@ pub fn read_module(text: &str) -> Result<PioModule<PioValue>> {
         serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
     let producer = header.producer.as_ref().and_then(describe_producer);
     match (header.schema.as_deref(), header.version) {
-        (Some(schema), Some(dto::StoredVersion::Integer(version)))
-            if is_readable(schema, version) =>
-        {
+        (Some(schema), Some(version)) if is_readable(schema, &version) => {
             Err(invalid(decode_error.to_string()))
         }
         (Some(schema), version) => Err(unsupported(schema, version.as_ref(), producer.as_deref())),
@@ -113,9 +118,79 @@ pub fn read_module(text: &str) -> Result<PioModule<PioValue>> {
     }
 }
 
-fn is_readable(schema: &str, version: u64) -> bool {
+/// The integer `version` every 0.11 release wrote. Those documents use
+/// record layouts this build still reads, so they decode as they always did.
+const VERSION_0_11: u64 = 2;
+
+/// A release a document names, `MAJOR.MINOR.PATCH`, kept to the parts that
+/// decide its series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Release {
+    major: u64,
+    minor: u64,
+}
+
+impl Release {
+    /// Three decimal numbers without signs or leading zeros. A prerelease or
+    /// build suffix is not a release a document states.
+    fn parse(text: &str) -> Option<Self> {
+        fn number(part: &str) -> Option<u64> {
+            let digits = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+            let canonical = part == "0" || !part.starts_with('0');
+            if digits && canonical {
+                part.parse().ok()
+            } else {
+                None
+            }
+        }
+        let mut parts = text.split('.');
+        let release = Self {
+            major: number(parts.next()?)?,
+            minor: number(parts.next()?)?,
+        };
+        number(parts.next()?)?;
+        parts.next().is_none().then_some(release)
+    }
+
+    /// The release whose schema this build writes, [`crate::IR_VERSION`],
+    /// parsed once. `version_tests` checks that the constant parses.
+    fn current() -> Self {
+        static CURRENT: LazyLock<Release> = LazyLock::new(|| {
+            Release::parse(crate::IR_VERSION).expect("IR_VERSION names a release")
+        });
+        *CURRENT
+    }
+
+    /// The release series as Cargo defines it: one minor release within 0.x
+    /// and one major release from 1.0 on. Later series compare greater.
+    fn series(self) -> (u64, u64) {
+        if self.major == 0 {
+            (0, self.minor)
+        } else {
+            (self.major, 0)
+        }
+    }
+
+    /// The series as the documentation writes it: `0.12.x` or `1.x`.
+    fn series_name(self) -> String {
+        if self.major == 0 {
+            format!("0.{}.x", self.minor)
+        } else {
+            format!("{}.x", self.major)
+        }
+    }
+}
+
+/// A `pio-ir` document from a release in this build's series, or one with
+/// the integer version 0.11 wrote.
+fn is_readable(schema: &str, version: &dto::StoredVersion) -> bool {
     schema == crate::IR_SCHEMA_NAME
-        && (crate::IR_MIN_VERSION..=crate::IR_VERSION).contains(&version)
+        && match version {
+            dto::StoredVersion::Integer(version) => *version == VERSION_0_11,
+            dto::StoredVersion::Text(text) => Release::parse(text)
+                .is_some_and(|release| release.series() == Release::current().series()),
+            dto::StoredVersion::Other(_) => false,
+        }
 }
 
 /// The producer a document states, as a refusal names it: `name version`
@@ -138,26 +213,34 @@ fn unsupported(
     version: Option<&dto::StoredVersion>,
     producer: Option<&str>,
 ) -> powerio_core::Error {
-    let guidance = if schema == crate::IR_SCHEMA_NAME
-        && version
-            .and_then(dto::StoredVersion::as_integer)
-            .is_some_and(|version| version > crate::IR_VERSION)
-    {
-        "upgrade PowerIO to a release that supports this later IR version".to_owned()
-    } else {
-        let reads = if crate::IR_MIN_VERSION == crate::IR_VERSION {
-            format!("version {}", crate::IR_VERSION)
-        } else {
-            format!(
-                "versions {} through {}",
-                crate::IR_MIN_VERSION,
-                crate::IR_VERSION
-            )
-        };
-        format!(
-            "this build reads `{}` {reads}; regenerate this document from its source data",
-            crate::IR_SCHEMA_NAME
-        )
+    let current = Release::current();
+    let regenerate = format!(
+        "this build reads `{}` documents from the {} release series and version {VERSION_0_11} \
+         documents from 0.11.x; regenerate this document from its source data",
+        crate::IR_SCHEMA_NAME,
+        current.series_name()
+    );
+    let guidance = match version {
+        Some(dto::StoredVersion::Text(text)) if schema == crate::IR_SCHEMA_NAME => {
+            match Release::parse(text) {
+                Some(release) if release.series() > current.series() => {
+                    format!("upgrade PowerIO to a {} release", release.series_name())
+                }
+                Some(_) => regenerate,
+                None => format!(
+                    "the version is not a release such as \"{}\"; {regenerate}",
+                    crate::IR_VERSION
+                ),
+            }
+        }
+        // 0.11 readers sent a later integer version to a newer release. The
+        // remedy still begins `upgrade PowerIO`, the text bindings match.
+        Some(dto::StoredVersion::Integer(version))
+            if schema == crate::IR_SCHEMA_NAME && *version > VERSION_0_11 =>
+        {
+            "upgrade PowerIO to a release that reads this later version".to_owned()
+        }
+        _ => regenerate,
     };
     let version = version.map_or_else(|| "<none>".to_owned(), ToString::to_string);
     let written_by =
@@ -172,6 +255,14 @@ fn unsupported(
 
 fn encode_value(value: &PioValue) -> Result<dto::StoredValue> {
     Ok(match value {
+        // A water network has no stored layout in this IR release; its
+        // exchange format is EPANET `.inp` through `emit`.
+        PioValue::WaterNetwork(_) => {
+            return Err(powerio_core::Error::new(
+                &codes::EMIT_MODULE_UNSUPPORTED_VALUE,
+                "powerio.WaterNetwork has no PowerIO IR layout in this release; emit it as `epanet-inp`",
+            ));
+        }
         PioValue::BalancedNetwork(network) => {
             dto::StoredValue::BalancedNetwork(Box::new(with_component_ids(network.clone())))
         }
@@ -211,6 +302,9 @@ fn encode_value(value: &PioValue) -> Result<dto::StoredValue> {
         PioValue::McAcOpfInstance(instance) => {
             dto::StoredValue::McAcOpfInstance(encode_mc_ac_opf_instance(instance)?)
         }
+        PioValue::McSequentialSimulation(sim) => dto::StoredValue::McSequentialSimulation(
+            Box::new(encode_mc_sequential_simulation(sim)?),
+        ),
         PioValue::LinDist3FlowPfInstance(instance) => {
             dto::StoredValue::LinDist3FlowPfInstance(encode_lindist3flow_pf_instance(instance)?)
         }
@@ -492,28 +586,9 @@ const MULTICONDUCTOR_NUMERIC_QUANTITIES: [MulticonductorOperatingPointQuantity; 
 const MULTICONDUCTOR_FLAGS: [MulticonductorOperatingPointFlag; 1] =
     [MulticonductorOperatingPointFlag::SwitchClosed];
 
-/// The stable cross language DC formula names, spelled locally because this
-/// branch precedes the shared helper.
-fn dc_formula_name(formula: crate::BranchSusceptanceFormula) -> Result<&'static str> {
-    Ok(match formula {
-        crate::BranchSusceptanceFormula::TapAdjustedReactance => "tap_adjusted_reactance",
-        crate::BranchSusceptanceFormula::ReactanceOnly => "reactance_only",
-        crate::BranchSusceptanceFormula::SeriesSusceptance => "series_susceptance",
-        // The runtime enum is non_exhaustive for additive growth; a new
-        // formula must gain a stored spelling before it can be written.
-        _ => return Err(invalid("unmapped branch susceptance formula")),
-    })
-}
-
 fn dc_formula_from_name(name: &str) -> Result<crate::BranchSusceptanceFormula> {
-    match name {
-        "series_susceptance" => Ok(crate::BranchSusceptanceFormula::SeriesSusceptance),
-        "tap_adjusted_reactance" => Ok(crate::BranchSusceptanceFormula::TapAdjustedReactance),
-        "reactance_only" => Ok(crate::BranchSusceptanceFormula::ReactanceOnly),
-        other => Err(invalid(format!(
-            "unknown branch susceptance formula `{other}`"
-        ))),
-    }
+    crate::BranchSusceptanceFormula::from_formula_name(name)
+        .ok_or_else(|| invalid(format!("unknown branch susceptance formula `{name}`")))
 }
 
 /// Refuse an operating point or solution vector longer than the reader
@@ -1084,7 +1159,10 @@ fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::D
             })
             .transpose()?,
         network: Box::new(network),
-        approximation: dc_formula_name(instance.branch_susceptance_formula())?.to_string(),
+        approximation: instance
+            .branch_susceptance_formula()
+            .formula_name()
+            .to_string(),
         hvdc_treatment: stated_hvdc_treatment(instance.hvdc_treatment()),
     })
 }
@@ -1122,7 +1200,10 @@ fn encode_dc_opf_instance(instance: &powerio_prob::DcOpfInstance) -> Result<dto:
             })
             .transpose()?,
         network: Box::new(network),
-        approximation: dc_formula_name(instance.branch_susceptance_formula())?.to_string(),
+        approximation: instance
+            .branch_susceptance_formula()
+            .formula_name()
+            .to_string(),
         objective: encode_objective(instance.objective())?,
         constraints: instance.constraints().clone(),
     })
@@ -1214,6 +1295,241 @@ fn encode_lindist3flow_pf_instance(
 ) -> Result<dto::LinDist3FlowPfInstance> {
     Ok(dto::LinDist3FlowPfInstance {
         formulation: encode_lindist3flow_opf_instance(instance.formulation())?,
+    })
+}
+
+fn check_profile_len(what: &str, len: usize) -> Result<()> {
+    if len > dto::MAX_STORED_PROFILE_POINTS {
+        return Err(powerio_core::Error::new(
+            &codes::EMIT_MODULE_RECORD_CAP,
+            format!(
+                "a stored {what} would carry {len} points; PowerIO IR reads at most {}",
+                dto::MAX_STORED_PROFILE_POINTS
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn encode_mc_sequential_simulation(
+    sim: &powerio_prob::McSequentialSimulation,
+) -> Result<dto::McSequentialSimulation> {
+    check_collection_len("load profiles", sim.load_profiles().len())?;
+    check_collection_len("growth profiles", sim.growth_profiles().len())?;
+    check_collection_len("load bindings", sim.bindings().len())?;
+    check_collection_len("observations", sim.observations().len())?;
+
+    let load_profiles = sim
+        .load_profiles()
+        .iter()
+        .map(|profile| {
+            check_profile_len("load profile P samples", profile.p_samples().len())?;
+            let schedule = match profile.schedule() {
+                powerio_dist::DistProfileSchedule::FixedInterval { step } => {
+                    dto::McProfileSchedule::FixedInterval {
+                        step: dto::McSimulationDuration {
+                            seconds: step.seconds(),
+                            nanoseconds: step.subsec_nanos(),
+                        },
+                    }
+                }
+                powerio_dist::DistProfileSchedule::ExplicitHours { hours } => {
+                    check_profile_len("load profile hours", hours.len())?;
+                    dto::McProfileSchedule::ExplicitHours {
+                        hours: hours.iter().copied().map(StoredF64).collect(),
+                    }
+                }
+                _ => return Err(invalid("unsupported DistProfileSchedule")),
+            };
+            let q = match profile.q_samples() {
+                Some(q_vals) => {
+                    check_profile_len("load profile Q samples", q_vals.len())?;
+                    Some(q_vals.iter().copied().map(StoredF64).collect())
+                }
+                None => None,
+            };
+            let meaning = match profile.meaning() {
+                powerio_dist::DistProfileMeaning::Multiplier => dto::McProfileMeaning::Multiplier,
+                powerio_dist::DistProfileMeaning::ActualKilowattsKilovars => {
+                    dto::McProfileMeaning::ActualKilowattsKilovars
+                }
+                _ => return Err(invalid("unsupported DistProfileMeaning")),
+            };
+            let precision = match profile.precision() {
+                powerio_dist::DistProfilePrecision::Float64 => dto::McProfilePrecision::Float64,
+                powerio_dist::DistProfilePrecision::Float32 => dto::McProfilePrecision::Float32,
+                _ => return Err(invalid("unsupported DistProfilePrecision")),
+            };
+            let sampling = match profile.sampling() {
+                powerio_dist::DistSamplingPolicy::OpenDssCapiV014 => {
+                    dto::McSamplingPolicy::OpenDssCapiV014
+                }
+                _ => return Err(invalid("unsupported DistSamplingPolicy")),
+            };
+            Ok(dto::McLoadProfile {
+                name: profile.name().to_owned(),
+                schedule,
+                p: profile.p_samples().iter().copied().map(StoredF64).collect(),
+                q,
+                meaning,
+                precision,
+                sampling,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let growth_profiles = sim
+        .growth_profiles()
+        .iter()
+        .map(|growth| {
+            check_collection_len("growth profile years", growth.years().len())?;
+            check_profile_len("growth profile multipliers", growth.multipliers().len())?;
+            Ok(dto::McGrowthProfile {
+                name: growth.name().to_owned(),
+                years: growth.years().to_vec(),
+                multipliers: growth
+                    .multipliers()
+                    .iter()
+                    .copied()
+                    .map(StoredF64)
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let bindings = sim
+        .bindings()
+        .iter()
+        .map(|binding| {
+            let reactive_spec = match binding.reactive_spec {
+                powerio_prob::McLoadReactiveSpec::Kilovars { kvar } => {
+                    dto::McLoadReactiveSpec::Kilovars {
+                        kvar: StoredF64(kvar),
+                    }
+                }
+                powerio_prob::McLoadReactiveSpec::PowerFactor { pf } => {
+                    dto::McLoadReactiveSpec::PowerFactor { pf: StoredF64(pf) }
+                }
+                _ => return Err(invalid("unsupported McLoadReactiveSpec")),
+            };
+            let status = match binding.status {
+                powerio_prob::McLoadStatus::Variable => dto::McLoadStatus::Variable,
+                powerio_prob::McLoadStatus::Fixed => dto::McLoadStatus::Fixed,
+                powerio_prob::McLoadStatus::Exempt => dto::McLoadStatus::Exempt,
+                _ => return Err(invalid("unsupported McLoadStatus")),
+            };
+            Ok(dto::McLoadSimulationBinding {
+                load: binding.load.clone(),
+                enabled: binding.enabled,
+                base_kw: StoredF64(binding.base_kw),
+                base_kvar: StoredF64(binding.base_kvar),
+                reactive_spec,
+                status,
+                daily_profile: binding.daily_profile.clone(),
+                yearly_profile: binding.yearly_profile.clone(),
+                duty_profile: binding.duty_profile.clone(),
+                growth_profile: binding.growth_profile.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let s = sim.settings();
+    let mode = match s.mode {
+        powerio_prob::McSimulationMode::Daily => dto::McSimulationMode::Daily,
+        powerio_prob::McSimulationMode::Yearly => dto::McSimulationMode::Yearly,
+        powerio_prob::McSimulationMode::Dutycycle => dto::McSimulationMode::Dutycycle,
+        powerio_prob::McSimulationMode::Time => dto::McSimulationMode::Time,
+        _ => return Err(invalid("unsupported McSimulationMode")),
+    };
+    let shape_class = match s.shape_class {
+        powerio_prob::McShapeClass::Daily => dto::McShapeClass::Daily,
+        powerio_prob::McShapeClass::Yearly => dto::McShapeClass::Yearly,
+        powerio_prob::McShapeClass::Duty => dto::McShapeClass::Duty,
+        powerio_prob::McShapeClass::None => dto::McShapeClass::None,
+        _ => return Err(invalid("unsupported McShapeClass")),
+    };
+    let load_law_policy = match s.load_law_policy {
+        powerio_dist::LoadLawQualificationPolicy::QualifiedDssSubset => {
+            dto::McLoadLawPolicy::QualifiedDssSubset
+        }
+        powerio_dist::LoadLawQualificationPolicy::NativeSolverLaws => {
+            dto::McLoadLawPolicy::NativeSolverLaws
+        }
+        _ => return Err(invalid("unsupported LoadLawQualificationPolicy")),
+    };
+    let settings = dto::McSimulationSettings {
+        mode,
+        shape_class,
+        initial_time: dto::McSimulationInstant {
+            seconds: s.initial_time.seconds(),
+            nanoseconds: s.initial_time.subsec_nanos(),
+        },
+        step: dto::McSimulationDuration {
+            seconds: s.step.seconds(),
+            nanoseconds: s.step.subsec_nanos(),
+        },
+        step_count: s.step_count,
+        year: s.year,
+        load_multiplier: StoredF64(s.load_multiplier),
+        default_growth_percent: StoredF64(s.default_growth_percent),
+        controls_off: s.controls_off,
+        control_mode_override_recorded: s.control_mode_override_recorded,
+        load_law_policy,
+        compatibility_engine: s.compatibility_engine.clone(),
+    };
+
+    let observations = sim
+        .observations()
+        .iter()
+        .map(|obs| match obs {
+            powerio_prob::McObservationRequest::AllTerminalVoltages => {
+                Ok(dto::McObservationRequest::AllTerminalVoltages)
+            }
+            powerio_prob::McObservationRequest::TerminalVoltages { terminals } => {
+                check_collection_len("observation terminals", terminals.len())?;
+                Ok(dto::McObservationRequest::TerminalVoltages {
+                    terminals: terminals.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::SourcePowers { sources } => {
+                check_collection_len("observation sources", sources.len())?;
+                Ok(dto::McObservationRequest::SourcePowers {
+                    sources: sources.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::LoadPowers { loads } => {
+                check_collection_len("observation loads", loads.len())?;
+                Ok(dto::McObservationRequest::LoadPowers {
+                    loads: loads.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::LineFlows { lines } => {
+                check_collection_len("observation lines", lines.len())?;
+                Ok(dto::McObservationRequest::LineFlows {
+                    lines: lines.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::TransformerFlows { transformers } => {
+                check_collection_len("observation transformers", transformers.len())?;
+                Ok(dto::McObservationRequest::TransformerFlows {
+                    transformers: transformers.clone(),
+                })
+            }
+            powerio_prob::McObservationRequest::SummaryEnergyAndLosses => {
+                Ok(dto::McObservationRequest::SummaryEnergyAndLosses)
+            }
+            _ => Err(invalid("unsupported McObservationRequest")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(dto::McSequentialSimulation {
+        network: Box::new(sim.network().clone()),
+        load_profiles,
+        growth_profiles,
+        bindings,
+        settings,
+        observations,
     })
 }
 
@@ -1672,10 +1988,10 @@ fn encode_socwr_opf_solution(
             )?,
             generator_active_power: stored_values(&values.generator_active_power)?,
             generator_reactive_power: stored_values(&values.generator_reactive_power)?,
-            branch_from_active_power: stored_values(&values.branch_from_active_power)?,
-            branch_from_reactive_power: stored_values(&values.branch_from_reactive_power)?,
-            branch_to_active_power: stored_values(&values.branch_to_active_power)?,
-            branch_to_reactive_power: stored_values(&values.branch_to_reactive_power)?,
+            branch_from_active_flow: stored_values(&values.branch_from_active_flow)?,
+            branch_from_reactive_flow: stored_values(&values.branch_from_reactive_flow)?,
+            branch_to_active_flow: stored_values(&values.branch_to_active_flow)?,
+            branch_to_reactive_flow: stored_values(&values.branch_to_reactive_flow)?,
             three_winding_transformer_terminal_powers:
                 encode_three_winding_transformer_terminal_powers(
                     &values.three_winding_transformer_terminal_powers,
@@ -1791,6 +2107,10 @@ fn encode_mc_ac_opf_solution(
         })?,
         source_active_injection: stored_values(solution.source_active_injections())?,
         generator_active_power: stored_values(solution.generator_active_powers())?,
+        generator_coil_active_power: solution
+            .generator_coil_active_powers()
+            .map(stored_values)
+            .transpose()?,
         objective: StoredF64(solution.objective()),
     })
 }
@@ -1910,6 +2230,7 @@ fn validate_decoded_networks(value: &PioValue) -> Result<()> {
         // A layer and the three contingency analysis files carry no network to
         // validate; their own rules run in the stored document validator.
         PioValue::GeoLayer(_)
+        | PioValue::WaterNetwork(_)
         | PioValue::ContingencySet(_)
         | PioValue::SubsystemSet(_)
         | PioValue::MonitoredSet(_) => Ok(()),
@@ -1929,6 +2250,7 @@ fn validate_decoded_networks(value: &PioValue) -> Result<()> {
         PioValue::AcScucInstance(instance) => balanced(instance.network()),
         PioValue::McAcPfInstance(instance) => multiconductor(instance.network()),
         PioValue::McAcOpfInstance(instance) => multiconductor(instance.network()),
+        PioValue::McSequentialSimulation(sim) => multiconductor(sim.network()),
         PioValue::LinDist3FlowPfInstance(instance) => multiconductor(instance.network()),
         PioValue::LinDist3FlowOpfInstance(instance) => multiconductor(instance.network()),
         PioValue::DcPfSolution(solution) => balanced(solution.network()),
@@ -2163,10 +2485,10 @@ fn decode_socwr_opf_solution(
         plain_row(&stored.values.branch_voltage_product_imaginary);
     values.generator_active_power = plain_row(&stored.values.generator_active_power);
     values.generator_reactive_power = plain_row(&stored.values.generator_reactive_power);
-    values.branch_from_active_power = plain_row(&stored.values.branch_from_active_power);
-    values.branch_from_reactive_power = plain_row(&stored.values.branch_from_reactive_power);
-    values.branch_to_active_power = plain_row(&stored.values.branch_to_active_power);
-    values.branch_to_reactive_power = plain_row(&stored.values.branch_to_reactive_power);
+    values.branch_from_active_flow = plain_row(&stored.values.branch_from_active_flow);
+    values.branch_from_reactive_flow = plain_row(&stored.values.branch_from_reactive_flow);
+    values.branch_to_active_flow = plain_row(&stored.values.branch_to_active_flow);
+    values.branch_to_reactive_flow = plain_row(&stored.values.branch_to_reactive_flow);
     values.three_winding_transformer_terminal_powers =
         decode_three_winding_transformer_terminal_powers(
             &stored.values.three_winding_transformer_terminal_powers,
@@ -2281,6 +2603,9 @@ fn decode_value(value: dto::StoredValue) -> Result<PioValue> {
         }
         dto::StoredValue::McAcOpfInstance(instance) => {
             PioValue::McAcOpfInstance(decode_mc_ac_opf_instance(instance)?)
+        }
+        dto::StoredValue::McSequentialSimulation(sim) => {
+            PioValue::McSequentialSimulation(decode_mc_sequential_simulation(*sim)?)
         }
         dto::StoredValue::LinDist3FlowPfInstance(instance) => {
             PioValue::LinDist3FlowPfInstance(decode_lindist3flow_pf_instance(instance)?)
@@ -2539,6 +2864,11 @@ fn decode_mc_ac_opf_solution(
     if let Some(powers) = solution.terminal_active_power {
         value = value
             .with_terminal_powers(plain_row(&powers))
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    if let Some(coils) = solution.generator_coil_active_power {
+        value = value
+            .with_generator_coil_active_powers(plain_row(&coils))
             .map_err(|error| invalid(error.to_string()))?;
     }
     value = value.with_residuals(solution.residuals);
@@ -2838,6 +3168,185 @@ fn decode_lindist3flow_pf_instance(
     powerio_prob::LinDist3FlowPfInstance::from_formulation(decode_lindist3flow_opf_instance(
         instance.formulation,
     )?)
+    .map_err(|error| invalid(error.to_string()))
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_mc_sequential_simulation(
+    sim: dto::McSequentialSimulation,
+) -> Result<powerio_prob::McSequentialSimulation> {
+    use std::sync::Arc;
+
+    let load_profiles = sim
+        .load_profiles
+        .into_iter()
+        .map(|profile| {
+            let schedule = match profile.schedule {
+                dto::McProfileSchedule::FixedInterval { step } => {
+                    let dur = powerio_core::SimulationDuration::new(step.seconds, step.nanoseconds)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    powerio_dist::DistProfileSchedule::FixedInterval { step: dur }
+                }
+                dto::McProfileSchedule::ExplicitHours { hours } => {
+                    let h: Vec<f64> = hours.into_iter().map(|v| v.0).collect();
+                    powerio_dist::DistProfileSchedule::ExplicitHours {
+                        hours: Arc::from(h),
+                    }
+                }
+            };
+            let p: Vec<f64> = profile.p.into_iter().map(|v| v.0).collect();
+            let q: Option<Arc<[f64]>> = profile
+                .q
+                .map(|vals| Arc::from(vals.into_iter().map(|v| v.0).collect::<Vec<f64>>()));
+            let meaning = match profile.meaning {
+                dto::McProfileMeaning::Multiplier => powerio_dist::DistProfileMeaning::Multiplier,
+                dto::McProfileMeaning::ActualKilowattsKilovars => {
+                    powerio_dist::DistProfileMeaning::ActualKilowattsKilovars
+                }
+            };
+            let precision = match profile.precision {
+                dto::McProfilePrecision::Float64 => powerio_dist::DistProfilePrecision::Float64,
+                dto::McProfilePrecision::Float32 => powerio_dist::DistProfilePrecision::Float32,
+            };
+            let sampling = match profile.sampling {
+                dto::McSamplingPolicy::OpenDssCapiV014 => {
+                    powerio_dist::DistSamplingPolicy::OpenDssCapiV014
+                }
+            };
+            powerio_dist::DistLoadProfile::new(
+                profile.name,
+                schedule,
+                Arc::from(p),
+                q,
+                meaning,
+                precision,
+                sampling,
+            )
+            .map_err(|error| invalid(error.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let growth_profiles = sim
+        .growth_profiles
+        .into_iter()
+        .map(|growth| {
+            let multipliers: Vec<f64> = growth.multipliers.into_iter().map(|v| v.0).collect();
+            powerio_dist::DistGrowthProfile::new(
+                growth.name,
+                Arc::from(growth.years),
+                Arc::from(multipliers),
+            )
+            .map_err(|error| invalid(error.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let bindings = sim
+        .bindings
+        .into_iter()
+        .map(|binding| {
+            let reactive_spec = match binding.reactive_spec {
+                dto::McLoadReactiveSpec::Kilovars { kvar } => {
+                    powerio_prob::McLoadReactiveSpec::Kilovars { kvar: kvar.0 }
+                }
+                dto::McLoadReactiveSpec::PowerFactor { pf } => {
+                    powerio_prob::McLoadReactiveSpec::PowerFactor { pf: pf.0 }
+                }
+            };
+            let status = match binding.status {
+                dto::McLoadStatus::Variable => powerio_prob::McLoadStatus::Variable,
+                dto::McLoadStatus::Fixed => powerio_prob::McLoadStatus::Fixed,
+                dto::McLoadStatus::Exempt => powerio_prob::McLoadStatus::Exempt,
+            };
+            powerio_prob::McLoadSimulationBinding::new(
+                binding.load,
+                binding.base_kw.0,
+                binding.base_kvar.0,
+            )
+            .with_enabled(binding.enabled)
+            .with_reactive_spec(reactive_spec)
+            .with_status(status)
+            .with_daily_profile(binding.daily_profile)
+            .with_yearly_profile(binding.yearly_profile)
+            .with_duty_profile(binding.duty_profile)
+            .with_growth_profile(binding.growth_profile)
+        })
+        .collect::<Vec<_>>();
+
+    let s = sim.settings;
+    let mode = match s.mode {
+        dto::McSimulationMode::Daily => powerio_prob::McSimulationMode::Daily,
+        dto::McSimulationMode::Yearly => powerio_prob::McSimulationMode::Yearly,
+        dto::McSimulationMode::Dutycycle => powerio_prob::McSimulationMode::Dutycycle,
+        dto::McSimulationMode::Time => powerio_prob::McSimulationMode::Time,
+    };
+    let shape_class = match s.shape_class {
+        dto::McShapeClass::Daily => powerio_prob::McShapeClass::Daily,
+        dto::McShapeClass::Yearly => powerio_prob::McShapeClass::Yearly,
+        dto::McShapeClass::Duty => powerio_prob::McShapeClass::Duty,
+        dto::McShapeClass::None => powerio_prob::McShapeClass::None,
+    };
+    let initial_time = powerio_core::SimulationInstant::from_parts(
+        s.initial_time.seconds,
+        s.initial_time.nanoseconds,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    let step = powerio_core::SimulationDuration::new(s.step.seconds, s.step.nanoseconds)
+        .map_err(|error| invalid(error.to_string()))?;
+    let load_law_policy = match s.load_law_policy {
+        dto::McLoadLawPolicy::QualifiedDssSubset => {
+            powerio_dist::LoadLawQualificationPolicy::QualifiedDssSubset
+        }
+        dto::McLoadLawPolicy::NativeSolverLaws => {
+            powerio_dist::LoadLawQualificationPolicy::NativeSolverLaws
+        }
+    };
+    let settings = powerio_prob::McSimulationSettings::new(mode, step, s.step_count)
+        .with_shape_class(shape_class)
+        .with_initial_time(initial_time)
+        .with_year(s.year)
+        .with_load_multiplier(s.load_multiplier.0)
+        .with_default_growth_percent(s.default_growth_percent.0)
+        .with_controls_off(s.controls_off)
+        .with_control_mode_override_recorded(s.control_mode_override_recorded)
+        .with_load_law_policy(load_law_policy)
+        .with_compatibility_engine(s.compatibility_engine);
+
+    let observations = sim
+        .observations
+        .into_iter()
+        .map(|obs| match obs {
+            dto::McObservationRequest::AllTerminalVoltages => {
+                powerio_prob::McObservationRequest::AllTerminalVoltages
+            }
+            dto::McObservationRequest::TerminalVoltages { terminals } => {
+                powerio_prob::McObservationRequest::TerminalVoltages { terminals }
+            }
+            dto::McObservationRequest::SourcePowers { sources } => {
+                powerio_prob::McObservationRequest::SourcePowers { sources }
+            }
+            dto::McObservationRequest::LoadPowers { loads } => {
+                powerio_prob::McObservationRequest::LoadPowers { loads }
+            }
+            dto::McObservationRequest::LineFlows { lines } => {
+                powerio_prob::McObservationRequest::LineFlows { lines }
+            }
+            dto::McObservationRequest::TransformerFlows { transformers } => {
+                powerio_prob::McObservationRequest::TransformerFlows { transformers }
+            }
+            dto::McObservationRequest::SummaryEnergyAndLosses => {
+                powerio_prob::McObservationRequest::SummaryEnergyAndLosses
+            }
+        })
+        .collect::<Vec<_>>();
+
+    powerio_prob::McSequentialSimulation::new(
+        *sim.network,
+        load_profiles,
+        growth_profiles,
+        bindings,
+        settings,
+        observations,
+    )
     .map_err(|error| invalid(error.to_string()))
 }
 
@@ -3337,10 +3846,10 @@ mod collection_ir_tests {
         values.branch_voltage_product_imaginary = vec![0.01; branches];
         values.generator_active_power = vec![10.0; generators];
         values.generator_reactive_power = vec![2.0; generators];
-        values.branch_from_active_power = vec![3.0; branches];
-        values.branch_from_reactive_power = vec![0.5; branches];
-        values.branch_to_active_power = vec![-2.9; branches];
-        values.branch_to_reactive_power = vec![-0.4; branches];
+        values.branch_from_active_flow = vec![3.0; branches];
+        values.branch_from_reactive_flow = vec![0.5; branches];
+        values.branch_to_active_flow = vec![-2.9; branches];
+        values.branch_to_reactive_flow = vec![-0.4; branches];
         let solution = powerio_prob::solution::SocwrOpfSolution::new(
             instance,
             powerio_prob::Termination::Converged,
@@ -3399,6 +3908,76 @@ mod collection_ir_tests {
             decoded.history()[0].output_type(),
             Some(BALANCED_NETWORK_TYPE)
         );
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn ir_version_names_a_release() {
+        assert!(Release::parse(crate::IR_VERSION).is_some());
+        assert_eq!(
+            crate::IR_SCHEMA_ID,
+            format!(
+                "https://powerio.dev/schema/pio-ir/{}/schema.json",
+                crate::IR_VERSION
+            )
+        );
+    }
+
+    /// Reading the integer version 0.11 wrote is a choice the 0.12.x series
+    /// made. The next series has to make its own choice rather than inherit
+    /// this one unnoticed.
+    #[test]
+    fn only_the_0_12_series_reads_0_11_documents() {
+        let reads_0_11 = is_readable(
+            crate::IR_SCHEMA_NAME,
+            &dto::StoredVersion::Integer(VERSION_0_11),
+        );
+        assert!(
+            !reads_0_11 || Release::current().series() == (0, 12),
+            "IR_VERSION {} starts a new release series. Decide which earlier series it reads, \
+             then update `VERSION_0_11` and `is_readable` here, `SCHEMAS_0_11` in \
+             powerio/tests/frozen_schemas.rs, and the docs that state the rule.",
+            crate::IR_VERSION
+        );
+    }
+
+    #[test]
+    fn a_release_is_three_canonical_numbers() {
+        for text in ["0.12.0", "0.12.10", "1.0.0", "10.20.30"] {
+            assert!(Release::parse(text).is_some(), "{text}");
+        }
+        for text in [
+            "",
+            "0.12",
+            "0.12.0.1",
+            "v0.12.0",
+            "0.12.0-rc.1",
+            "0.12.0+build",
+            "0.012.0",
+            "+0.12.0",
+            "0.-1.0",
+            " 0.12.0",
+            "0..0",
+        ] {
+            assert!(Release::parse(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_series_is_the_minor_release_before_1_0_and_the_major_after() {
+        let series = |text| Release::parse(text).unwrap().series();
+        assert_eq!(series("0.12.0"), series("0.12.9"));
+        assert_ne!(series("0.12.0"), series("0.13.0"));
+        assert_eq!(series("1.0.0"), series("1.4.2"));
+        assert_ne!(series("1.0.0"), series("2.0.0"));
+        assert!(series("0.13.0") > series("0.12.5"));
+        assert!(series("1.0.0") > series("0.99.0"));
+        assert_eq!(Release::parse("0.12.3").unwrap().series_name(), "0.12.x");
+        assert_eq!(Release::parse("1.4.2").unwrap().series_name(), "1.x");
     }
 }
 

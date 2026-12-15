@@ -11,17 +11,17 @@
 //! - exact: the diagonal only; the parsed module re-emits its retained source
 //!   byte for byte, and the fresh write is lossless.
 //! - lossless: no warning and no change to the typed model.
-//! - restated: the target required a value the source does not state, and the
-//!   writer supplied it (a default, a remapped name or rating set, a
-//!   relabeled element). Any remark lands here too.
-//! - approximate: a stated value was changed to fit the target.
+//! - restated: a representation change, synthesized default, remapped name
+//!   or rating set, or relabeled element. Any remark lands here too.
+//! - approximate: an adjustment is reported, or an electrical comparison
+//!   is explicitly incomplete. These reasons remain distinct in the evidence.
 //! - dropped: source data has no target field.
 //! - failed: an error, a write or read failure, an invariant failure, or a
 //!   change against the baseline.
 //!
 //! A warning whose code has no level fails the test, so a new code must be
 //! classified before it can land. Source parse findings are the same for
-//! every cell of a row, so they are graded once, in the Source column.
+//! every cell of a row, so they are graded once, in the Read input column.
 //!
 //! The cell also holds these properties:
 //!
@@ -102,17 +102,25 @@ mod source_equivalents;
 
 const REPORT_ENV: &str = "POWERIO_CONVERSION_MATRIX_REPORT";
 const DETAILS_ENV: &str = "POWERIO_CONVERSION_MATRIX_DETAILS";
+const JSON_ENV: &str = "POWERIO_CONVERSION_MATRIX_JSON";
+
+#[path = "conversion_matrix/evidence.rs"]
+mod evidence;
+#[path = "conversion_matrix/native.rs"]
+mod native;
 const BLESS_ENV: &str = "POWERIO_MATRIX_BLESS";
 const REPORT_MARKER: &str = "<!-- powerio-conversion-matrix-report -->";
 const DETAILS_MARKER: &str = "<!-- powerio-conversion-matrix-details -->";
 const BASELINE_FILE: &str = "tests/conversion_matrix.baseline";
 static DSS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const LEGEND: [&str; 4] = [
-    "Each cell writes the source as the target and reads it back. The symbol is the worst finding.",
-    "⚪ exact  🟢 lossless  🔵 restated: only values the target requires were synthesized",
-    "🟡 approximate: values changed to fit  🟠 dropped: source data has no target field",
-    "🔴 failed: error, invariant, or baseline change",
+const LEGEND: [&str; 6] = [
+    "Read input grades parsing alone. Original bytes checks whether writing the retained input reproduces every byte. Each target column grades writing a fresh file from the parsed model and reading it back, including on the diagonal.",
+    "🟢 **Preserved**. The checks found no loss or change in the model data they compared.",
+    "🔵 **Representation or default**. The values use a different representation, an identifier changed, or the writer supplied a required default. For example, PMD can store impedance on a line. PowerIO stores those numbers in a named line-code record and writes them back on the line.",
+    "🟡 **Adjusted or partly checked**. A value changed or an electrical comparison was incomplete. The cell names the unchecked component when this determines its grade.",
+    "🟠 **Data omitted or kept only in the source format**. A writer omitted data or the reader could keep it only as a format-specific record. 🔴 **Failed**. A read, write or comparison failed, or the result differs from its baseline.",
+    "The symbol follows the most serious finding across all tested inputs. Counts are occurrences at that severity. The detailed report lists each affected input and record.",
 ];
 
 /// How faithfully a conversion kept what the source stated, best first.
@@ -129,8 +137,7 @@ enum Level {
 impl Level {
     fn symbol(self) -> &'static str {
         match self {
-            Self::Exact => "⚪",
-            Self::Lossless => "🟢",
+            Self::Exact | Self::Lossless => "🟢",
             Self::Restated => "🔵",
             Self::Approximate => "🟡",
             Self::Dropped => "🟠",
@@ -183,16 +190,23 @@ fn warning_level(segment: &str, leg: Leg) -> Option<(Level, String)> {
         "NAME_REMAPPED" => (Level::Restated, "name"),
         "RATING_SET_REMAPPED" => (Level::Restated, "rating set"),
         "ELEMENT_RELABELED" => (Level::Restated, "element"),
-        "VALUE_DEFAULTED" | "VALUE_SUBSTITUTED" | "VALUE_APPROXIMATED" | "VALUE_TRUNCATED"
-        | "VALUE_COLLAPSED" | "VALUE_INFERRED" | "VALUE_UNSUPPORTED" => {
-            (Level::Approximate, "value")
-        }
+        // The three-phase pandapower reader's own adjustments count as values.
+        "VALUE_DEFAULTED"
+        | "VALUE_SUBSTITUTED"
+        | "VALUE_APPROXIMATED"
+        | "VALUE_TRUNCATED"
+        | "VALUE_COLLAPSED"
+        | "VALUE_INFERRED"
+        | "VALUE_UNSUPPORTED"
+        | "VALUE_CONFLICT"
+        | "PANDAPOWER_APPROXIMATED"
+        | "PANDAPOWER_NONPASSIVE_CORRECTION" => (Level::Approximate, "value"),
         "NOT_A_NUMBER" => (Level::Approximate, "nonfinite"),
         "REFERENCE_MISSING" => (Level::Approximate, "reference"),
         "SECTION_UNSUPPORTED" => (Level::Dropped, "section"),
-        "TABLE_UNSUPPORTED" => (Level::Dropped, "table"),
+        "TABLE_UNSUPPORTED" | "PANDAPOWER_TABLE_UNSUPPORTED" => (Level::Dropped, "table"),
         "RECORD_IGNORED" => (Level::Dropped, "record"),
-        "RETAINED_SOURCE_ONLY" => (Level::Dropped, "source only"),
+        "RETAINED_SOURCE_ONLY" => (Level::Dropped, "source-format record"),
         "DOWNGRADED" => (Level::Dropped, "downgraded"),
         "EXPERIMENTAL_LOSS" => (Level::Dropped, "experimental"),
         "TRANSFORMER_UNSUPPORTED" => (Level::Dropped, "transformer"),
@@ -207,6 +221,9 @@ fn warning_level(segment: &str, leg: Leg) -> Option<(Level, String)> {
         // Untyped source objects pass through the neutral reduction
         // unchanged; they stay source only.
         "KRON_UNTYPED_RETAINED" => (Level::Dropped, "untyped"),
+        // An out-of-service pandapower element is kept energized.
+        "PANDAPOWER_OUT_OF_SERVICE" => (Level::Approximate, "status"),
+        "PANDAPOWER_ELEMENT_UNSUPPORTED" => (Level::Dropped, "element"),
         _ => {
             let stem = segment
                 .strip_suffix("_DROPPED")
@@ -232,7 +249,11 @@ fn grade_finding(leg: Leg, diagnostic: &Diagnostic) -> Result<Option<(Level, Str
         DiagnosticSeverity::Error => Ok(Some((Level::Failed, "error".to_owned()))),
         DiagnosticSeverity::Remark => Ok(Some((
             Level::Restated,
-            warning_level(segment, leg).map_or_else(|| kind_words(segment), |(_, kind)| kind),
+            if code == "READ.PMD.VALUE_INLINED" {
+                "line impedance stored by name".to_owned()
+            } else {
+                warning_level(segment, leg).map_or_else(|| kind_words(segment), |(_, kind)| kind)
+            },
         ))),
         DiagnosticSeverity::Warning => warning_level(segment, leg)
             .map(Some)
@@ -257,7 +278,7 @@ fn every_level_has_a_finding_shape() {
     assert_eq!(leveled("SOURCE_MALFORMED"), None);
 }
 
-/// One source and target pair, or a row's Source column.
+/// One source and target pair, or a row's Read input column.
 #[derive(Default)]
 struct Cell {
     findings: Vec<(&'static str, Leg, Diagnostic)>,
@@ -269,10 +290,18 @@ struct Cell {
     /// Narrow field equivalences; the original measured differences stay visible.
     model_restatements: BTreeMap<(&'static str, String), &'static str>,
     /// Explicit physical projections and component-scoped unavailable checks.
-    verification_notes: Vec<(&'static str, String)>,
+    verification_notes: Vec<VerificationNote>,
     /// On the diagonal, whether every payload re-emitted its retained source
     /// byte for byte.
     echo_exact: Option<bool>,
+    /// Whether the latest fresh emission was read back successfully.
+    readback_ok: bool,
+}
+
+struct VerificationNote {
+    case: &'static str,
+    summary: &'static str,
+    detail: String,
 }
 
 /// What a cell's findings add up to, before the baseline comparison.
@@ -280,7 +309,7 @@ struct Grade {
     level: Level,
     /// Findings at `level`.
     count: usize,
-    /// The most common kind at `level`.
+    /// The kind if all findings at this level have the same kind.
     kind: String,
     /// Every graded finding's code and how often it appears.
     codes: BTreeMap<String, usize>,
@@ -362,12 +391,11 @@ impl Cell {
             *kinds.entry(kind).or_insert(0) += 1;
         }
         let count = kinds.values().sum();
-        // The first most common kind in alphabetical order, so the label is
-        // stable across runs.
-        let kind = kinds
-            .iter()
-            .max_by(|(a, x), (b, y)| x.cmp(y).then_with(|| b.cmp(a)))
-            .map_or_else(String::new, |(kind, _)| (*kind).to_owned());
+        let kind = if kinds.len() == 1 {
+            (*kinds.first_key_value().unwrap().0).to_owned()
+        } else {
+            String::new()
+        };
         Grade {
             level,
             count,
@@ -433,7 +461,7 @@ fn cell_problems(cell: &Cell, grade: &Grade, expected: Option<&str>) -> Vec<Stri
     problems
 }
 
-fn render_cell(grade: &Grade, problems: &[String]) -> String {
+fn render_cell(cell: &Cell, grade: &Grade, problems: &[String]) -> String {
     if !problems.is_empty() {
         let only_baseline = problems.iter().all(|p| p.starts_with("baseline changed"));
         return if only_baseline {
@@ -447,7 +475,17 @@ fn render_cell(grade: &Grade, problems: &[String]) -> String {
     }
     match grade.level {
         Level::Exact | Level::Lossless => grade.level.symbol().to_owned(),
-        level => format!("{} {} {}", level.symbol(), grade.count, grade.kind),
+        Level::Approximate if grade.count == 0 => {
+            let reasons: BTreeSet<_> = cell
+                .verification_notes
+                .iter()
+                .map(|note| note.summary)
+                .collect();
+            format!("🟡 {}", reasons.into_iter().collect::<Vec<_>>().join(", "))
+        }
+        Level::Restated if grade.count == 0 => "🔵 equivalent model values".to_owned(),
+        level if grade.kind.is_empty() => format!("{} {} findings", level.symbol(), grade.count),
+        level => format!("{} {} × {}", level.symbol(), grade.count, grade.kind),
     }
 }
 
@@ -458,7 +496,7 @@ struct Matrix {
     /// Each entry a table title and the target columns it renders. Every
     /// table keeps every source row.
     groups: Vec<(&'static str, Vec<usize>)>,
-    /// The Source column: source parse findings per row.
+    /// The Read input column: source parse findings per row.
     source_cells: Vec<Cell>,
     cells: Vec<Vec<Cell>>,
 }
@@ -540,6 +578,11 @@ fn conversion_matrix_report_matches_baseline() {
     assert_no_report_path_leaks(&details);
     write_env_report(REPORT_ENV, &report);
     write_env_report(DETAILS_ENV, &details);
+    let evidence =
+        serde_json::to_string_pretty(&evidence::render(&matrices, &judged, &expected, &failures))
+            .unwrap();
+    assert_no_report_path_leaks(&evidence);
+    write_env_report(JSON_ENV, &evidence);
     println!("{report}");
     assert_eq!(
         failures,
@@ -589,25 +632,45 @@ fn render_report(matrices: &[(&str, Matrix)], judged: &BTreeMap<String, Judged>)
             writeln!(markdown).unwrap();
             writeln!(markdown, "### {title}: {group}").unwrap();
             writeln!(markdown).unwrap();
-            write!(markdown, "| From ↓ / to → | Source |").unwrap();
+            write!(markdown, "| From ↓ / to → | Read input | Original bytes |").unwrap();
             for column in columns {
                 write!(markdown, " {} |", matrix.targets[*column]).unwrap();
             }
             writeln!(markdown).unwrap();
-            write!(markdown, "| --- | --- |").unwrap();
+            write!(markdown, "| --- | --- | --- |").unwrap();
             for _ in columns {
                 write!(markdown, " --- |").unwrap();
             }
             writeln!(markdown).unwrap();
-            for source in &matrix.sources {
-                let shown = |key: String| {
+            for (row, source) in matrix.sources.iter().enumerate() {
+                let shown = |key: String, cell: &Cell| {
                     let judged = &judged[&key];
-                    render_cell(&judged.grade, &judged.problems)
+                    render_cell(cell, &judged.grade, &judged.problems)
                 };
-                write!(markdown, "| {source} | {} |", shown(source_key(source))).unwrap();
+                let echo = matrix
+                    .targets
+                    .iter()
+                    .position(|t| t == source)
+                    .and_then(|i| matrix.cells[row][i].echo_exact);
+                let original = match echo {
+                    Some(true) => "🟢 identical",
+                    Some(false) => "🔴 changed",
+                    None => "—",
+                };
+                write!(
+                    markdown,
+                    "| {source} | {} | {original} |",
+                    shown(source_key(source), &matrix.source_cells[row])
+                )
+                .unwrap();
                 for column in columns {
                     let target = matrix.targets[*column];
-                    write!(markdown, " {} |", shown(pair_key(source, target))).unwrap();
+                    write!(
+                        markdown,
+                        " {} |",
+                        shown(pair_key(source, target), &matrix.cells[row][*column])
+                    )
+                    .unwrap();
                 }
                 writeln!(markdown).unwrap();
             }
@@ -628,7 +691,10 @@ fn render_details(matrices: &[(&str, Matrix)], judged: &BTreeMap<String, Judged>
         writeln!(markdown).unwrap();
         for (key, cell) in matrix.keyed_cells() {
             let judged = &judged[&key];
-            if cell.findings.is_empty() && judged.problems.is_empty() && cell.model_diffs.is_empty()
+            if cell.findings.is_empty()
+                && judged.problems.is_empty()
+                && cell.model_diffs.is_empty()
+                && cell.verification_notes.is_empty()
             {
                 continue;
             }
@@ -651,11 +717,12 @@ fn render_details(matrices: &[(&str, Matrix)], judged: &BTreeMap<String, Judged>
             // Always expose measured changes, including cells with declared
             // losses. Otherwise an unrelated metadata warning hides numerical
             // corruption from the detailed artifact as well as the summary.
-            for (case, note) in &cell.verification_notes {
+            for note in &cell.verification_notes {
                 writeln!(
                     markdown,
-                    "  - electrical verification [{case}]: {}",
-                    one_line(note)
+                    "  - electrical verification [{}]: {}",
+                    note.case,
+                    one_line(&note.detail)
                 )
                 .unwrap();
             }
@@ -1030,7 +1097,7 @@ const fn read_only(
 /// Every 0.11 transmission format. The writable ones are both source rows and
 /// target columns, in this order; the read only ones are source rows only and
 /// come last, so a target column index indexes this array directly.
-const TRANSMISSION_FORMATS: [TransmissionFormat; 20] = [
+const TRANSMISSION_FORMATS: [TransmissionFormat; 25] = [
     transmission("MATPOWER .m", "matpower", Emission::Document, Family::Case),
     transmission(
         "PowerModels JSON",
@@ -1059,6 +1126,36 @@ const TRANSMISSION_FORMATS: [TransmissionFormat; 20] = [
         Family::Case,
     ),
     transmission("Surge JSON", "surge-json", Emission::Document, Family::Case),
+    transmission(
+        "PowerSystems JSON",
+        "powersystems-json",
+        Emission::Document,
+        Family::Case,
+    ),
+    transmission(
+        "SiennaSchemas 0.1",
+        "sienna-0-1-json",
+        Emission::Document,
+        Family::Case,
+    ),
+    transmission(
+        "SiennaSchemas 0.2",
+        "sienna-0-2-json",
+        Emission::Document,
+        Family::Case,
+    ),
+    transmission(
+        "SiennaSchemas 0.3",
+        "sienna-0-3-json",
+        Emission::Document,
+        Family::Case,
+    ),
+    transmission(
+        "SiennaSchemas 0.4",
+        "sienna-0-4-json",
+        Emission::Document,
+        Family::Case,
+    ),
     transmission(
         "MG-RAVENS JSON (balanced)",
         "ravens-json",
@@ -1308,6 +1405,16 @@ fn validate_transmission_pair(
             return;
         }
     };
+    validate_transmission_emission(payload, target, cell, &conversion);
+}
+
+fn validate_transmission_emission(
+    payload: &TransmissionPayload,
+    target: TransmissionFormat,
+    cell: &mut Cell,
+    conversion: &TransmissionEmission,
+) {
+    cell.readback_ok = false;
     cell.record(payload.label, Leg::Write, &conversion.diagnostics);
     let parsed = match parse_transmission_emitted(&conversion.emitted, target) {
         Ok(parsed) => parsed,
@@ -1319,6 +1426,7 @@ fn validate_transmission_pair(
             return;
         }
     };
+    cell.readback_ok = true;
     cell.record(payload.label, Leg::Readback, &parsed.diagnostics);
     let held = network_a_target_holds(&payload.network, target);
     let tolerance = electrical_tolerance(target, &held);
@@ -1750,6 +1858,17 @@ const DISTRIBUTION_CASES: [(&str, &str, DistributionFormat); 9] = [
     ),
 ];
 
+/// The read only distribution sources: a source row each and no target
+/// column, as [`read_only`] states a transmission one. Each row name, its one
+/// fixture's label, the token the fixture is declared as and the fixture. The
+/// row converts the vendored fixture itself, since the format has no writer.
+const DISTRIBUTION_READ_ONLY_SOURCES: [(&str, &str, &str, &str); 1] = [(
+    "pandapower JSON (three-phase)",
+    "pandapower three-phase",
+    "pandapower-json",
+    "dist/pandapower/tiny_3ph.json",
+)];
+
 struct DistributionPayload {
     label: &'static str,
     network: MulticonductorNetwork,
@@ -1850,9 +1969,40 @@ fn run_distribution_matrix() -> Matrix {
         cells.push(row);
     }
 
+    let mut sources = formats.clone();
+    for (name, label, token, fixture) in DISTRIBUTION_READ_ONLY_SOURCES {
+        let payload = read_only_distribution_payload(label, token, fixture);
+        let mut source_cell = Cell::default();
+        match &payload {
+            Ok(payload) => source_cell.record(payload.label, Leg::Source, &payload.parse_findings),
+            Err(err) => source_cell.failures.push(err.clone()),
+        }
+        source_cells.push(source_cell);
+        let mut row = Vec::new();
+        for target in &DISTRIBUTION_FORMATS {
+            let mut cell = Cell::default();
+            match &payload {
+                Ok(payload) => {
+                    validate_distribution_pair(payload, name, *target, false, &mut cell);
+                    let expected = BTreeSet::from([label]);
+                    if cell.cases != expected {
+                        cell.failures.push(format!(
+                            "incomplete fixture coverage: expected {expected:?}, checked {:?}",
+                            cell.cases
+                        ));
+                    }
+                }
+                Err(err) => cell.failures.push(err.clone()),
+            }
+            row.push(cell);
+        }
+        sources.push(name);
+        cells.push(row);
+    }
+
     let groups = vec![("into a distribution format", (0..formats.len()).collect())];
     Matrix {
-        sources: formats.clone(),
+        sources,
         targets: formats,
         groups,
         source_cells,
@@ -1879,6 +2029,62 @@ fn distribution_payloads(format: DistributionFormat) -> Result<Vec<DistributionP
             })
         })
         .collect()
+}
+
+/// A read only source's one payload: the vendored fixture parsed through the
+/// facade, which routes the token to the reader of the network the document
+/// states. The canonical legs start from the value without its source format.
+fn read_only_distribution_payload(
+    label: &'static str,
+    token: &str,
+    fixture: &str,
+) -> Result<DistributionPayload, String> {
+    let text =
+        std::fs::read_to_string(data(fixture)).map_err(|err| format!("read {fixture}: {err}"))?;
+    let parsed = load_read_only_distribution_case(&data(fixture), token)
+        .map_err(|err| format!("parse {fixture}: {err}"))?;
+    let mut network = parsed.network;
+    *network.source_format_mut() = None;
+    Ok(DistributionPayload {
+        label,
+        network,
+        module: parsed.module,
+        text,
+        parse_findings: parsed.diagnostics,
+    })
+}
+
+fn load_read_only_distribution_case(path: &Path, token: &str) -> Result<DistParsed, String> {
+    let format = powerio_core::FormatId::new(token).map_err(|err| err.to_string())?;
+    let source = powerio_core::Source::open(path)
+        .map_err(|err| err.to_string())?
+        .with_format(format);
+    let module = powerio::parse(source).map_err(|err| err.to_string())?;
+    module
+        .try_map_value(|value| match value {
+            powerio::PioValue::MulticonductorNetwork(network) => Ok(network),
+            other => Err(format!(
+                "read as {}, not a multiconductor network",
+                other.type_name()
+            )),
+        })
+        .map(dist_module_to_parsed)
+}
+
+/// A read only source has no target column. Its module still echoes the
+/// retained source byte for byte under its own token.
+#[test]
+fn read_only_distribution_sources_echo_their_bytes() {
+    for (_, label, token, fixture) in DISTRIBUTION_READ_ONLY_SOURCES {
+        let parsed = load_read_only_distribution_case(&data(fixture), token).unwrap();
+        let echo =
+            emit_distribution_module(&parsed.module, DistTargetFormat::PandapowerJson).unwrap();
+        assert_eq!(
+            echo.text,
+            std::fs::read_to_string(data(fixture)).unwrap(),
+            "{label}"
+        );
+    }
 }
 
 /// The canonical write and readback legs start from the electrical value,
@@ -1931,6 +2137,7 @@ fn validate_distribution_emission(
     cell: &mut Cell,
     conversion: &TextEmission,
 ) {
+    cell.readback_ok = false;
     cell.record(payload.label, Leg::Write, &conversion.diagnostics);
     let echoed = diagonal && conversion.text == payload.text;
     if diagonal {
@@ -1944,6 +2151,7 @@ fn validate_distribution_emission(
     }
     match parse_distribution_text(conversion, target) {
         Ok(parsed) => {
+            cell.readback_ok = true;
             if !echoed {
                 cell.record(payload.label, Leg::Readback, &parsed.diagnostics);
             }
@@ -1958,11 +2166,19 @@ fn validate_distribution_emission(
             let after = source_equivalents::contract_source_pairs(&parsed.network);
             let before = source_equivalents::contract_transformer_pairs(&before);
             let after = source_equivalents::contract_transformer_pairs(&after);
-            source_equivalents::assert_source_constraints(
-                &before,
-                &after,
-                &format!("{} as {row} to {}", payload.label, target.name),
+            let after = contract_dss_admittance_shunts(
+                after,
+                target.target,
+                conversion,
+                payload.label,
+                cell,
             );
+            cell.failures
+                .extend(source_equivalents::source_constraint_differences(
+                    &before,
+                    &after,
+                    &format!("{} as {row} to {}", payload.label, target.name),
+                ));
             let actual = distribution_core(&after);
             let expected = distribution_core(&before);
             if !core_survives(&expected, &actual, target.target) {
@@ -2037,61 +2253,17 @@ fn distribution_target_projection(
         let (projected, problems) =
             electrical_projection::ravens_projection(&held, &emission.diagnostics);
         held = projected;
-        for transformer in held.transformers_mut() {
-            // These are measured, documented losses in two exact fixtures,
-            // not permission to waive other transformer parameters.
-            if label == "center tap transformer"
-                && transformer.name == "t1"
-                && transformer.windings.len() == 3
-                && transformer.xsc_pct.len() == 3
-                && transformer.xsc_pct[1..].iter().any(|x| *x != 0.0)
-            {
-                let prefix =
-                    "transformer t1: only the first winding pair's short-circuit reactance";
-                if !emission.diagnostics.iter().any(|d| {
-                    d.code() == "EMIT.RAVENS_DIST.VALUE_COLLAPSED"
-                        && d.message().starts_with(prefix)
-                }) {
-                    cell.failures.push(format!(
-                        "{label}: missing named multi-winding reactance loss finding"
-                    ));
-                }
-                cell.verification_notes.push((label, format!("known RAVENS projection: transformer t1 leakage pairs 1 and 2 {:?} -> [0, 0]; exact projected values checked; electrical equivalence is not claimed", &transformer.xsc_pct[1..])));
-                transformer.xsc_pct[1..].fill(0.0);
-            }
-            if label == "PMD MATH two winding"
-                && ["tx1", "tx1_1", "tx1_2", "tx1_3"].contains(&transformer.name.as_str())
-            {
-                for (index, winding) in transformer.windings.iter_mut().enumerate() {
-                    if winding.tap.total_cmp(&1.0).is_eq() {
-                        continue;
-                    }
-                    let prefix = format!(
-                        "transformer {}: winding {} tap {} is dropped",
-                        transformer.name,
-                        index + 1,
-                        winding.tap
-                    );
-                    if !emission.diagnostics.iter().any(|d| {
-                        d.code() == "EMIT.RAVENS_DIST.FIELD_DROPPED"
-                            && d.message().starts_with(&prefix)
-                    }) {
-                        cell.failures.push(format!(
-                            "{label}: missing named winding {} tap loss finding",
-                            index + 1
-                        ));
-                    }
-                    cell.verification_notes.push((label, format!("known RAVENS projection: transformer {} winding {} tap {} -> 1; exact projected ratio checked; electrical equivalence is not claimed", transformer.name, index + 1, winding.tap)));
-                    winding.tap = 1.0;
-                }
-            }
-        }
         cell.failures.extend(
             problems
                 .into_iter()
                 .map(|problem| format!("{label}: {problem}")),
         );
     }
+    // Fixed by #863: the DSS writer now splits a generator with unequal
+    // phase powers into one single phase generator per phase, the same
+    // allowance `core_survives` gives a split load (#266). `held` needs no
+    // adjustment for this target; its stated per-phase powers are compared
+    // exactly against the split result.
     if target == DistTargetFormat::Dss && label == "BMOPF IEEE 13" {
         // In these two buses the ungrounded named return conductor is bus-local;
         // DSS's diagnosed n -> 2 rename is bijective (the other conductor is
@@ -2130,7 +2302,7 @@ fn distribution_target_projection(
                         }
                     }
                 }
-                cell.verification_notes.push((label, format!("equivalent DSS conductor rename: bus {bus_id} ungrounded n -> 2, with phase {phase} unchanged; the two-terminal injection and all other ports remain checked")));
+                cell.verification_notes.push(VerificationNote { case: label, summary: "conductor numbering checked", detail: format!("equivalent DSS conductor rename: bus {bus_id} ungrounded n -> 2, with phase {phase} unchanged; the two-terminal injection and all other ports remain checked") });
             }
         }
     }
@@ -2153,6 +2325,115 @@ fn distribution_target_projection(
         }
     }
     held
+}
+
+/// The DSS writer states a full shunt admittance matrix as phase to phase
+/// branches and diagonal reactors under one `_pio_shunt_<k>_` prefix, which
+/// its `EMIT.DSS.IMPEDANCE_EQUIVALENT` finding names. For this fixture the
+/// readback's branches and reactors are folded back into the one shunt
+/// matrix they state, so the shunt values are compared entry for entry. The
+/// fold is exact algebra, never a tolerance.
+fn contract_dss_admittance_shunts(
+    mut network: MulticonductorNetwork,
+    target: DistTargetFormat,
+    emission: &TextEmission,
+    label: &'static str,
+    cell: &mut Cell,
+) -> MulticonductorNetwork {
+    use num_complex::Complex64;
+
+    if target != DistTargetFormat::Dss || label != "pandapower three-phase" {
+        return network;
+    }
+    let name = "trafo_0_zero_sequence_lv";
+    let head = format!("shunt {name}: full admittance");
+    let Some(prefix) = emission.diagnostics.iter().find_map(|d| {
+        (d.code() == "EMIT.DSS.IMPEDANCE_EQUIVALENT" && d.message().starts_with(&head))
+            .then(|| d.message().split("under prefix ").nth(1))
+            .flatten()
+            .and_then(|rest| rest.split(';').next())
+            .map(str::to_owned)
+    }) else {
+        cell.failures.push(format!(
+            "{label}: missing named full admittance equivalent finding for {name}"
+        ));
+        return network;
+    };
+    let terminals = ["1", "2", "3"].map(str::to_owned);
+    let index = |terminal: &str| terminals.iter().position(|t| t == terminal);
+    let mut matrix = [[Complex64::new(0.0, 0.0); 3]; 3];
+    let mut bus = None;
+    let mut folded = 0;
+    for line in network
+        .lines()
+        .iter()
+        .filter(|l| l.name.starts_with(&format!("{prefix}pair_")))
+    {
+        let code = network
+            .line_codes()
+            .iter()
+            .find(|code| code.name.eq_ignore_ascii_case(&line.linecode));
+        let (Some(from), Some(to), Some(code)) = (
+            line.terminal_map_from.first().and_then(|t| index(t)),
+            line.terminal_map_to.first().and_then(|t| index(t)),
+            code,
+        ) else {
+            cell.failures
+                .push(format!("{label}: unreadable shunt branch {}", line.name));
+            continue;
+        };
+        if line.bus_from != line.bus_to || line.terminal_map_from.len() != 1 {
+            cell.failures.push(format!(
+                "{label}: shunt branch {} is not a one-bus pair",
+                line.name
+            ));
+            continue;
+        }
+        let z = Complex64::new(code.r_series[0][0], code.x_series[0][0]) * line.length;
+        let branch = 1.0 / z;
+        matrix[from][from] += branch;
+        matrix[to][to] += branch;
+        matrix[from][to] -= branch;
+        matrix[to][from] -= branch;
+        bus = Some(line.bus_from.clone());
+        folded += 1;
+    }
+    for shunt in network
+        .shunts()
+        .iter()
+        .filter(|s| s.name.starts_with(&format!("{prefix}diagonal_")))
+    {
+        let Some(at) = shunt.terminal_map.first().and_then(|t| index(t)) else {
+            cell.failures
+                .push(format!("{label}: unreadable shunt reactor {}", shunt.name));
+            continue;
+        };
+        matrix[at][at] += Complex64::new(shunt.g[0][0], shunt.b[0][0]);
+        bus = Some(shunt.bus.clone());
+        folded += 1;
+    }
+    let Some(bus) = bus else {
+        cell.failures
+            .push(format!("{label}: no `{prefix}` objects in the readback"));
+        return network;
+    };
+    network
+        .lines_mut()
+        .retain(|l| !l.name.starts_with(&format!("{prefix}pair_")));
+    network
+        .shunts_mut()
+        .retain(|s| !s.name.starts_with(&format!("{prefix}diagonal_")));
+    let g = matrix.map(|row| row.map(|v| v.re).to_vec()).to_vec();
+    let b = matrix.map(|row| row.map(|v| v.im).to_vec()).to_vec();
+    network.shunts_mut().push(powerio_dist::DistShunt::new(
+        name,
+        bus,
+        terminals.to_vec(),
+        g,
+        b,
+    ));
+    cell.verification_notes.push(VerificationNote { case: label, summary: "equivalent shunt checked", detail: format!("equivalent DSS shunt: {folded} `{prefix}` branches and reactors folded back into shunt {name}; every matrix entry checked") });
+    network
 }
 
 /// Retain each winding's original orientation and the grounding identity of
@@ -2204,7 +2485,7 @@ fn distribution_check_scope(
     // Preparation may already have guessed a phase count or terminal map, but
     // it cannot turn the original ambiguous winding into independent evidence.
     if label == "BMOPF IEEE 13" {
-        cell.verification_notes.push((label, "UNVERIFIED component xfm2: source declares one phase with winding terminals [1, 2, 3]; no branch identity is specified. Transformer electrical comparison excludes only xfm2; its typed changes and all other component checks remain visible.".to_owned()));
+        cell.verification_notes.push(VerificationNote { case: label, summary: "xfm2 winding connection unchecked", detail: "UNVERIFIED component xfm2: source declares one phase with winding terminals [1, 2, 3]; no branch identity is specified. Transformer electrical comparison excludes only xfm2; its typed changes and all other component checks remain visible.".to_owned() });
         let unchecked = ["xfm2", "xfm2_1", "xfm2_2", "xfm2_3"];
         before
             .transformers_mut()
@@ -2280,11 +2561,12 @@ fn parse_distribution_text(
 ///
 /// Source-equivalent series pairs are already contracted after checking their
 /// exact cancellation and exclusive internal nodes. Everything else must match,
-/// with one allowance: a dss target splits a load whose
-/// phases carry different power into one single phase `Load` per phase (#266),
-/// because a dss `Load` divides its `kw` evenly and cannot state the profile
-/// otherwise. That grows the object count and nothing else — the power the
-/// loads carry is compared exactly, on this leg as on every other.
+/// with one allowance: a dss target splits a load, or a generator (#863),
+/// whose phases carry different power into one single phase record per phase
+/// (#266), because a dss `Load` or `Generator` divides its `kw` evenly and
+/// cannot state the profile otherwise. That grows the object count and
+/// nothing else, the power the loads and generators carry is compared
+/// exactly, on this leg as on every other.
 fn core_survives(
     before: &DistributionCore,
     after: &DistributionCore,
@@ -2296,7 +2578,7 @@ fn core_survives(
     target == DistTargetFormat::Dss
         && after.loads >= before.loads
         && after.buses == before.buses
-        && after.generators == before.generators
+        && after.generators >= before.generators
         && after.shunts == before.shunts
         && after.load_p == before.load_p
         && after.load_q == before.load_q
@@ -2672,8 +2954,12 @@ fn an_unverified_transformer_cannot_mask_a_changed_line_or_another_transformer()
     assert_eq!(cell.verification_notes.len(), 1);
     assert!(
         cell.verification_notes[0]
-            .1
+            .detail
             .contains("UNVERIFIED component xfm2")
+    );
+    assert_eq!(
+        render_cell(&cell, &cell.grade(), &[]),
+        "🟡 xfm2 winding connection unchecked"
     );
     assert!(!before.transformers().iter().any(|t| t.name == "xfm2"));
     assert_eq!(

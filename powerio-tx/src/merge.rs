@@ -272,7 +272,7 @@ pub struct RemovedBranch {
     /// Total line charging susceptance, per unit. [`MergedCharging`] decides
     /// whether it moves to the survivor or goes with the branch.
     pub b: f64,
-    /// Thermal ratings in MVA; `0` means unlimited.
+    /// Explicit thermal ratings in MVA, including finite zero bounds.
     pub rate_a: f64,
     pub rate_b: f64,
     pub rate_c: f64,
@@ -452,7 +452,7 @@ pub struct RemovedFlows {
 /// admitting it is deferred, so for now normalization refuses it with
 /// `BUILD.SWITCH.CLOSED`.
 struct MergeSets {
-    parent: Vec<usize>,
+    sets: crate::union_find::UnionFind,
     /// Per root, the three winding transformers with a winding in the set.
     windings: HashMap<usize, Vec<usize>>,
     /// Keep the first argument's root on a join, so the roots are the
@@ -470,24 +470,14 @@ enum Join {
 impl MergeSets {
     fn new(n: usize, windings: HashMap<usize, Vec<usize>>, keep_first: bool) -> Self {
         Self {
-            parent: (0..n).collect(),
+            sets: crate::union_find::UnionFind::new(n),
             windings,
             keep_first,
         }
     }
 
     fn root(&mut self, node: usize) -> usize {
-        let mut root = node;
-        while self.parent[root] != root {
-            root = self.parent[root];
-        }
-        let mut walk = node;
-        while self.parent[walk] != root {
-            let next = self.parent[walk];
-            self.parent[walk] = root;
-            walk = next;
-        }
-        root
+        self.sets.find(node)
     }
 
     fn join(&mut self, a: usize, b: usize) -> Join {
@@ -505,7 +495,7 @@ impl MergeSets {
         } else {
             (rb, ra)
         };
-        self.parent[gone] = keep;
+        self.sets.union(keep, gone);
         if let Some(moved) = self.windings.remove(&gone) {
             self.windings.entry(keep).or_default().extend(moved);
         }
@@ -625,21 +615,25 @@ fn fold_admittance(
         } else {
             branch.shift.to_radians()
         };
-        let (sin, cos) = shift.sin_cos();
-        // The squared norm avoids cancellation between the four Y entries
-        // for a near-unity tap. It is exactly zero for a nominal jumper.
-        let factor = (tap.recip() - cos).powi(2) + sin.powi(2);
-        let (mut g, mut b) = match branch.calc_series_admittance(removed.row)? {
-            Some((g, b)) => (g * factor, b * factor),
-            None if tap == 1.0 && shift == 0.0 => (0.0, 0.0),
+        let series = match branch.calc_series_admittance(removed.row)? {
+            Some((g, b)) => num_complex::Complex64::new(g, b),
+            None if tap == 1.0 && shift == 0.0 => num_complex::Complex64::new(0.0, 0.0),
             None => return Err(Error::ZeroImpedance { row: removed.row }),
         };
-        if charging == MergedCharging::FoldToShunt {
+        let zero = num_complex::Complex64::new(0.0, 0.0);
+        let (from_charging, to_charging) = if charging == MergedCharging::FoldToShunt {
             let terminal = branch.calc_terminal_charging();
-            let inverse_tap_squared = tap.recip().powi(2);
-            g += terminal.g_fr * inverse_tap_squared + terminal.g_to;
-            b += terminal.b_fr * inverse_tap_squared + terminal.b_to;
-        }
+            (
+                num_complex::Complex64::new(terminal.g_fr, terminal.b_fr),
+                num_complex::Complex64::new(terminal.g_to, terminal.b_to),
+            )
+        } else {
+            (zero, zero)
+        };
+        // The one self-loop fold of the pi model.
+        let folded =
+            crate::PiModel::new(series, from_charging, to_charging, tap, shift).calc_folded();
+        let (g, b) = (folded.re, folded.im);
         let (g, b) = (g * scale, b * scale);
         if !g.is_finite() || !b.is_finite() {
             return Err(Error::NonFiniteSusceptance { row: removed.row });
@@ -867,6 +861,7 @@ impl BalancedNetwork {
     /// removed branch's equivalent cannot be represented finitely.
     #[allow(clippy::too_many_lines)] // one stanza per stage, in order
     pub fn merge_buses(&self, rule: &BusMergeRule) -> Result<BusMerge> {
+        self.require_no_ac_dc_equivalent()?;
         rule.check()?;
         let buses = self.buses();
         let index_of: HashMap<BusId, usize> = buses
@@ -1131,7 +1126,9 @@ impl BalancedNetwork {
             } else {
                 charged += usize::from(removed.b != 0.0);
                 rated += usize::from(
-                    removed.rate_a > 0.0 || removed.rate_b > 0.0 || removed.rate_c > 0.0,
+                    removed.rate_a.is_finite()
+                        || removed.rate_b.is_finite()
+                        || removed.rate_c.is_finite(),
                 );
             }
             removed_branches.push(removed);
@@ -1427,8 +1424,9 @@ impl BusMerge {
         for shunt in source.shunts().iter().filter(|shunt| shunt.in_service) {
             inject(shunt.bus, -shunt.g, true);
         }
+        let storage_scale = source.storage_power_scale();
         for storage in source.storage().iter().filter(|storage| storage.in_service) {
-            inject(storage.bus, -storage.ps, true);
+            inject(storage.bus, -storage.ps * storage_scale, true);
         }
         for line in source.hvdc().iter().filter(|line| line.in_service) {
             inject(line.from, -line.pf, true);
@@ -1770,7 +1768,7 @@ fn solve_loop(
         .collect();
     let size = members.len() - 1;
     let mut matrix = vec![0.0; size * size];
-    let mut rhs: Vec<f64> = members[1..].iter().map(|&node| injection[node]).collect();
+    let rhs: Vec<f64> = members[1..].iter().map(|&node| injection[node]).collect();
     for &index in link_indices {
         let (from, to, x) = links[index];
         let conductance = 1.0 / x;
@@ -1786,7 +1784,7 @@ fn solve_loop(
             }
         }
     }
-    let angle = solve_dense(&mut matrix, &mut rhs, size)?;
+    let angle = solve_dense(&matrix, &rhs, size)?;
     let theta = |node: usize| match position[&node] {
         0 => 0.0,
         p => angle[p - 1],
@@ -1802,48 +1800,25 @@ fn solve_loop(
     )
 }
 
-/// Gaussian elimination with partial pivoting on a dense row major system.
-fn solve_dense(matrix: &mut [f64], rhs: &mut [f64], size: usize) -> Option<Vec<f64>> {
+/// The solution of a dense row major system through the one dense inverse
+/// ([`powerio_core::dense::invert_dense_matrix`], partial pivoting). `None`
+/// when a pivot is not finite or is at most `1e-13` times the system's
+/// largest entry.
+fn solve_dense(matrix: &[f64], rhs: &[f64], size: usize) -> Option<Vec<f64>> {
     let largest = matrix.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    let floor = largest * 1e-13;
-    for column in 0..size {
-        let pivot = (column..size).max_by(|&a, &b| {
-            matrix[a * size + column]
-                .abs()
-                .total_cmp(&matrix[b * size + column].abs())
-        })?;
-        if matrix[pivot * size + column].abs() <= floor
-            || !matrix[pivot * size + column].is_finite()
-        {
-            return None;
-        }
-        if pivot != column {
-            for k in 0..size {
-                matrix.swap(pivot * size + k, column * size + k);
-            }
-            rhs.swap(pivot, column);
-        }
-        let diagonal = matrix[column * size + column];
-        for row in column + 1..size {
-            let factor = matrix[row * size + column] / diagonal;
-            if factor == 0.0 {
-                continue;
-            }
-            for k in column..size {
-                matrix[row * size + k] -= factor * matrix[column * size + k];
-            }
-            rhs[row] -= factor * rhs[column];
-        }
-    }
-    let mut solution = vec![0.0; size];
-    for row in (0..size).rev() {
-        let mut value = rhs[row];
-        for k in row + 1..size {
-            value -= matrix[row * size + k] * solution[k];
-        }
-        solution[row] = value / matrix[row * size + row];
-    }
-    Some(solution)
+    let rows: Vec<Vec<f64>> = matrix.chunks(size.max(1)).map(<[f64]>::to_vec).collect();
+    let inverse = powerio_core::dense::invert_dense_matrix(
+        &rows,
+        powerio_core::dense::DensePivot::Partial,
+        largest * 1e-13,
+        0.0,
+    )?;
+    Some(
+        inverse
+            .iter()
+            .map(|row| row.iter().zip(rhs).map(|(a, b)| a * b).sum())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1851,7 +1826,7 @@ fn solve_dense(matrix: &mut [f64], rhs: &mut [f64], size: usize) -> Option<Vec<f
 mod tests {
     use super::*;
     use crate::network::{
-        Area, Branch, Bus, Generator, Hvdc, Impedance, Load, Shunt, SolverParams, Switch,
+        Area, Branch, Bus, Generator, Hvdc, Impedance, Load, Shunt, SolverParams, Storage, Switch,
         SwitchedShuntControl, SwitchedShuntMode, Transformer3W, TransformerControl,
         TransformerControlMode, Winding,
     };
@@ -2458,6 +2433,35 @@ mod tests {
                 .all(|flow| flow.method == RemovedFlowMethod::Tree)
         );
         assert!(flows.diagnostics.is_empty(), "{:#?}", flows.diagnostics);
+    }
+
+    #[test]
+    fn removed_flows_read_storage_in_mw_in_a_normalized_network() {
+        // Normalization keeps storage `ps` in MW, so the normalized copy
+        // must scale it like the loads it sits next to. Exact zero impedance
+        // lines merge in both copies; normalization folds closed switches.
+        let mut network = fed_group(vec![line(2, 3, 0.0, 0.0), line(3, 4, 0.0, 0.0)]);
+        let mut storage = Storage::new(BusId(4));
+        storage.ps = 20.0;
+        network.storage_mut().push(storage);
+        let normalized = network.to_normalized().unwrap();
+        assert_eq!(normalized.storage()[0].ps, 20.0);
+        let raw = network
+            .merge_buses(&BusMergeRule::exact())
+            .unwrap()
+            .calc_removed_flows(&MergedFlows::new(&[100.0], &[-100.0]))
+            .unwrap();
+        let per_unit = normalized
+            .merge_buses(&BusMergeRule::exact())
+            .unwrap()
+            .calc_removed_flows(&MergedFlows::new(&[1.0], &[-1.0]))
+            .unwrap();
+        let p: Vec<f64> = raw.branches.iter().map(|flow| flow.p_from).collect();
+        assert_eq!(p, [100.0, 70.0]);
+        assert_eq!(per_unit.branches.len(), 2);
+        for (raw, per_unit) in raw.branches.iter().zip(&per_unit.branches) {
+            assert!((raw.p_from - per_unit.p_from * 100.0).abs() < 1e-9);
+        }
     }
 
     #[test]

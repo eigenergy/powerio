@@ -737,7 +737,7 @@ impl Reader<'_> {
                 extras,
                 ..DistBus::default()
             };
-            let indices = bus.phase_indices(self.net.extras().get("bmopf_terminal_conventions"));
+            let indices = bus.phase_indices(self.net.terminal_conventions());
             let bound = |key: &str| -> (Option<f64>, Option<Vec<f64>>) {
                 let Some(values) = floats(key, o.get(key)) else {
                     return (None, None);
@@ -840,7 +840,7 @@ impl Reader<'_> {
                 );
                 self.net.line_codes_mut().push(lc);
                 self.diagnostics.push(&C::READ_PMD_VALUE_INLINED, format!(
-                    "line {name}: inline impedance materialized as linecode {lc_name}; the PMD writer re-inlines it"
+                    "line {name} stores impedance on its line record. PowerIO keeps the values in line code {lc_name} and writes them back on the line when exporting PMD"
                 ));
                 extras.insert("pmd_inline".into(), Value::Bool(true));
                 linecode = lc_name;

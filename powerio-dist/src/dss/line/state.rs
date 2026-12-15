@@ -38,9 +38,12 @@ pub(in crate::dss) struct State {
     kxg: f64,
     dirty: bool,
     cached: Option<(f64, LineMatrices)>,
-    geometry: Option<usize>,
-    spacing: Option<Binding>,
+    pub(in crate::dss) geometry: Option<usize>,
+    pub(in crate::dss) spacing: Option<Binding>,
     ratings_specified: bool,
+    // True only when emergamps comes from an explicit rating or a rated
+    // LineCode/geometry conductor, never from the Line constructor default.
+    pub(in crate::dss) emergamps_available: bool,
     geometry_frequency: Option<f64>,
     // Native Zinv survives MakeLike and LineCode assignment while geometry
     // remains bound; those operations copy Z/Yc without copying Zinv.
@@ -95,6 +98,7 @@ impl State {
             geometry: None,
             spacing: None,
             ratings_specified: false,
+            emergamps_available: false,
             geometry_frequency: None,
             geometry_impedance: None,
             earth_model: EarthModel::Deri,
@@ -134,8 +138,16 @@ impl State {
         Ok(())
     }
 
+    fn earth_return(&self) -> linecode::EarthReturn {
+        linecode::EarthReturn {
+            rg: self.rg,
+            xg: self.xg,
+            kxg: self.kxg,
+        }
+    }
+
     fn update_kxg(&mut self) {
-        self.kxg = self.xg / (658.5 * (self.rho / self.frequency).sqrt()).ln();
+        self.kxg = linecode::calc_earth_return_kxg(self.xg, self.rho, self.frequency);
     }
 
     fn recalc(&mut self) {
@@ -145,11 +157,15 @@ impl State {
             self.sequence.values[5] = self.sequence.values[4];
         }
         let sequence = |positive: f64, zero: f64| {
-            let mut rows = vec![vec![(zero - positive) / 3.0; self.n]; self.n];
-            for (i, row) in rows.iter_mut().enumerate() {
-                row[i] = (2.0 * positive + zero) / 3.0;
-            }
-            rows
+            // OpenDSS Line.RecalcElementData divides by three
+            // (`Zs := (Ztemp + Cmplx(R0, X0)) / 3`); only LineCode
+            // multiplies by its rounded `OneThird`.
+            crate::sequence::calc_phase_from_sequence(
+                self.n,
+                positive,
+                zero,
+                crate::sequence::SequenceThird::Divide,
+            )
         };
         self.matrices = LineMatrices {
             r: sequence(self.sequence.values[0], self.sequence.values[2]),
@@ -176,6 +192,7 @@ impl State {
         self.units_convert = conversion(code.units, self.units);
         self.normamps = code.normamps;
         self.emergamps = code.emergamps;
+        self.emergamps_available = code.emergamps_available;
         self.resize_terminals(code.n);
         self.sequence.model = code.sequence;
         if code.sequence {
@@ -250,24 +267,12 @@ impl State {
             return Err("Line AC frequency must exceed 0.51 Hz".into());
         }
         let ratio = frequency / self.frequency;
-        let xgmod = if self.xg == 0.0 {
-            0.0
-        } else {
-            0.5 * self.kxg * ratio.ln()
-        };
         let mut matrix = self.matrices.clone();
-        for i in 0..self.n {
-            for j in 0..self.n {
-                matrix.r[i][j] = (matrix.r[i][j] + self.rg * (ratio - 1.0)) / meters;
-                matrix.x[i][j] = (matrix.x[i][j] - xgmod) * ratio / meters;
-                matrix.b[i][j] = matrix.b[i][j] * ratio / meters;
-                if !matrix.r[i][j].is_finite()
-                    || !matrix.x[i][j].is_finite()
-                    || !matrix.b[i][j].is_finite()
-                {
-                    return Err("Line per-meter matrices became nonfinite".into());
-                }
-            }
+        if !self
+            .earth_return()
+            .correct(&mut matrix, ratio, linecode::LineScale::PerMeter(meters))
+        {
+            return Err("Line per-meter matrices became nonfinite".into());
         }
         Ok(matrix)
     }
@@ -284,6 +289,7 @@ impl State {
         self.enabled = true;
         self.normamps = source.normamps;
         self.emergamps = source.emergamps;
+        self.emergamps_available = source.emergamps_available;
         self.sequence.values = source.sequence.values;
         self.matrices = source.matrices.clone();
         self.length = source.length;
@@ -296,6 +302,19 @@ impl State {
         self.units_convert = 1.0;
         self.units = 0;
         self.code_units = None;
+    }
+
+    fn apply_rating(&mut self, key: &str, value: f64) -> Result<(), String> {
+        if key == "normamps" {
+            self.normamps = value;
+        } else if key == "emergamps" {
+            self.emergamps = value;
+            self.emergamps_available = true;
+        } else {
+            return Err(format!("unqualified Line rating property {key}"));
+        }
+        self.ratings_specified = true;
+        Ok(())
     }
 
     pub fn apply(&mut self, prop: &RawProp, raw: &RawDss) -> Result<(), String> {
@@ -385,14 +404,7 @@ impl State {
             "earthmodel" => self.earth_model = EarthModel::parse(&prop.value.text)?,
             "enabled" => self.enabled = yes(&prop.value.text),
             "switch" => self.set_switch(yes(&prop.value.text)),
-            "normamps" | "emergamps" => {
-                if key == "normamps" {
-                    self.normamps = number()?;
-                } else {
-                    self.emergamps = number()?;
-                }
-                self.ratings_specified = true;
-            }
+            "normamps" | "emergamps" => self.apply_rating(key, number()?)?,
             "seasons" | "ratings" => self.ratings_specified = true,
             // These fields do not alter an ordinary matrix/sequence primitive.
             "faultrate" | "pctperm" | "repair" | "linetype" => {}
@@ -405,6 +417,8 @@ impl State {
     fn set_switch(&mut self, enabled: bool) {
         self.is_switch = enabled;
         if enabled {
+            // A switch changes the impedance, not the rating: an unstated
+            // emergency rating stays unstated (#762).
             self.sequence.values = [1.0, 1.0, 1.0, 1.0, 1.1e-9, 1e-9];
             self.length = 0.001;
             self.reset_units();
@@ -488,6 +502,7 @@ impl State {
         self.sequence.model = false;
         self.sequence.changed = false;
         self.ratings_specified = false;
+        self.emergamps_available = false;
         self.dirty = true;
         Ok(())
     }
@@ -521,6 +536,7 @@ impl State {
                 let state = context.conductor(*object)?;
                 self.normamps = state.normamps;
                 self.emergamps = state.emergamps;
+                self.emergamps_available = state.emergamps > 0.0;
             }
         }
         if cable {
@@ -552,6 +568,7 @@ impl State {
         self.resize_terminals(n);
         self.normamps = definition.normamps;
         self.emergamps = definition.emergamps;
+        self.emergamps_available = definition.emergamps_available;
         self.sequence.model = false;
         self.sequence.changed = false;
         self.dirty = true;
@@ -603,6 +620,7 @@ impl State {
                 if !self.ratings_specified {
                     self.normamps = normamps;
                     self.emergamps = emergamps;
+                    self.emergamps_available = emergamps > 0.0;
                 }
                 matrix
             };
@@ -683,24 +701,12 @@ impl State {
         }
         let ratio = frequency / self.frequency;
         let length = self.length / self.units_convert;
-        let xgmod = if self.xg == 0.0 {
-            0.0
-        } else {
-            0.5 * self.kxg * ratio.ln()
-        };
         let mut matrix = self.matrices.clone();
-        for i in 0..self.n {
-            for j in 0..self.n {
-                matrix.r[i][j] = (matrix.r[i][j] + self.rg * (ratio - 1.0)) * length;
-                matrix.x[i][j] = (matrix.x[i][j] - xgmod) * length * ratio;
-                matrix.b[i][j] *= length * ratio;
-                if !matrix.r[i][j].is_finite()
-                    || !matrix.x[i][j].is_finite()
-                    || !matrix.b[i][j].is_finite()
-                {
-                    return Err("Line primitive became nonfinite".into());
-                }
-            }
+        if !self
+            .earth_return()
+            .correct(&mut matrix, ratio, linecode::LineScale::Length(length))
+        {
+            return Err("Line primitive became nonfinite".into());
         }
         let impedance: Vec<Vec<_>> = matrix
             .r

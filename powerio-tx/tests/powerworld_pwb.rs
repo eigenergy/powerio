@@ -196,13 +196,15 @@ fn activsg200_pwb_matches_its_aux_sibling() {
             a.b
         );
         assert!(
-            (p.rate_a - a.rate_a).abs() < 1e-4 * a.rate_a.abs().max(1.0),
+            thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                < 1e-4 * y.abs().max(1.0)),
             "{key:?} rate_a {} vs {}",
             p.rate_a,
             a.rate_a
         );
         assert!(
-            (p.rate_b - a.rate_b).abs() < 1e-4 * a.rate_b.abs().max(1.0),
+            thermal_compare(p.rate_b, a.rate_b, |x, y| (x - y).abs()
+                < 1e-4 * y.abs().max(1.0)),
             "{key:?} rate_b {} vs {}",
             p.rate_b,
             a.rate_b
@@ -381,7 +383,7 @@ fn texas2000_june2016_pwb_matches_its_aux_sibling() {
             (p.rate_c, a.rate_c, "rate_c"),
         ] {
             assert!(
-                (x - y).abs() <= 1e-3 + 1e-6 * y.abs(),
+                thermal_compare(x, y, |x, y| (x - y).abs() <= 1e-3 + 1e-6 * y.abs()),
                 "{key:?} {what} {x} vs {y}"
             );
         }
@@ -620,7 +622,7 @@ fn rejects_unrecognized_binaries() {
     // A decoded constant over a garbage body dies at the bus layout gate,
     // through the same loud vintage path; pinned for each constant the
     // header gate admits.
-    for v in [338u64, 368, 425, 483, 508, 537, 550, 551] {
+    for v in [338u64, 368, 425, 483, 508, 537, 550, 551, 554, 577] {
         let mut garbage = Vec::new();
         garbage.extend_from_slice(&15000u64.to_le_bytes());
         garbage.extend_from_slice(&v.to_le_bytes());
@@ -747,7 +749,8 @@ fn rts_gmlc_pwb_matches_its_matpower_and_raw_siblings() {
                 a.b
             );
             assert!(
-                (p.rate_a - a.rate_a).abs() <= 1e-3 + 1e-6 * a.rate_a.abs(),
+                thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                    <= 1e-3 + 1e-6 * y.abs()),
                 "{k:?} rate_a {} vs {}",
                 p.rate_a,
                 a.rate_a
@@ -793,6 +796,87 @@ fn parse_file_dispatches_pwb_and_converts() {
     let back = parse_str(&conv.text, "matpower").unwrap().network;
     assert_eq!(back.buses().len(), 200);
     assert_eq!(back.branches().len(), 246);
+}
+
+/// PowerWorld Simulator 24 saves of case14 in every layout the reader
+/// decodes: its own (header 577) and the ones it writes for Simulator 17
+/// through 23 (`PWB17` 338, `PWB18` 368, `PWB19` 425, `PWB20` 483, `PWB21`
+/// 508, `PWB22` 537; `PWB23` 554 stores the 577 records), each cut before the
+/// record that lists the saving installation's licensed add-ons
+/// (`tests/data/powerworld/README.md`). The aux Simulator loaded states three
+/// remote regulators (the machines at 2, 6, and 8 regulate 4, 13, and 7), so
+/// the generator bus check also pins the terminal bus against the regulated
+/// one, through the older generator record reader as well as the regulated
+/// record ones. Every save decodes to the MATPOWER case at its print quantum,
+/// with every machine's status located.
+#[test]
+fn simulator24_saves_of_case14_match_the_matpower_case() {
+    let mut case14 = parse_file(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case14.m"),
+        None,
+    )
+    .unwrap()
+    .network;
+    // case14.m states no nominal voltage (0 kV); Simulator 24 gives such a
+    // bus 138 kV when it loads the aux, and that is what the save stores.
+    for bus in case14.buses_mut().iter_mut() {
+        assert_eq!(bus.base_kv.to_bits(), 0.0f64.to_bits(), "bus {}", bus.id);
+        bus.base_kv = 138.0;
+    }
+    let mut decodes = Vec::new();
+    for (file, header) in [
+        ("case14_v577.pwb", 577u64),
+        ("case14_v483.pwb", 483),
+        ("case14_v338.pwb", 338),
+        ("case14_v368.pwb", 368),
+        ("case14_v425.pwb", 425),
+        ("case14_v508.pwb", 508),
+        ("case14_v537.pwb", 537),
+    ] {
+        let path = vendored(file);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            header,
+            "{file} header constant"
+        );
+        let parsed = parse_bytes(&bytes, "pwb").unwrap();
+        assert!(
+            parsed.render_diagnostics().is_empty(),
+            "{file}: {:?}",
+            parsed.render_diagnostics()
+        );
+        let pwb = parsed.network;
+        assert_eq!(
+            (
+                pwb.buses().len(),
+                pwb.generators().len(),
+                pwb.loads().len(),
+                pwb.shunts().len(),
+                pwb.branches().len()
+            ),
+            (14, 5, 11, 1, 20),
+            "{file} counts"
+        );
+        assert_decoded_shape(&pwb, &path);
+        let terminals: Vec<usize> = pwb.generators().iter().map(|g| g.bus.0).collect();
+        assert_eq!(
+            terminals,
+            [1, 2, 3, 6, 8],
+            "{file} generator terminal buses"
+        );
+        assert_pwb_matches_text(&pwb, &case14, Quanta::MATPOWER, file);
+        decodes.push((file, pwb));
+    }
+    // Every layout stores the same records.
+    let (_, v577) = &decodes[0];
+    for (file, other) in &decodes[1..] {
+        assert_eq!(v577.buses(), other.buses(), "{file} buses");
+        assert_eq!(v577.generators(), other.generators(), "{file} generators");
+        assert_eq!(v577.loads(), other.loads(), "{file} loads");
+        assert_eq!(v577.shunts(), other.shunts(), "{file} shunts");
+        assert_eq!(v577.branches(), other.branches(), "{file} branches");
+    }
 }
 
 /// The published ACTIVSg2000 set's current era export (bus flag bits 6/8)
@@ -902,13 +986,15 @@ fn activsg2000_current_era_pwb_matches_its_aux_sibling() {
         assert!((p.x - a.x).abs() <= 5e-7, "{key:?} X {} vs {}", p.x, a.x);
         assert!((p.b - a.b).abs() <= 5e-7, "{key:?} B {} vs {}", p.b, a.b);
         assert!(
-            (p.rate_a - a.rate_a).abs() <= 1e-3 + 1e-6 * a.rate_a.abs(),
+            thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_a {} vs {}",
             p.rate_a,
             a.rate_a
         );
         assert!(
-            (p.rate_b - a.rate_b).abs() <= 1e-3 + 1e-6 * a.rate_b.abs(),
+            thermal_compare(p.rate_b, a.rate_b, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_b {} vs {}",
             p.rate_b,
             a.rate_b
@@ -1029,13 +1115,15 @@ fn activsg500_pwb_matches_its_aux_sibling() {
         assert!((p.x - a.x).abs() <= 5e-7, "{key:?} X {} vs {}", p.x, a.x);
         assert!((p.b - a.b).abs() <= 5e-7, "{key:?} B {} vs {}", p.b, a.b);
         assert!(
-            (p.rate_a - a.rate_a).abs() <= 1e-3 + 1e-6 * a.rate_a.abs(),
+            thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_a {} vs {}",
             p.rate_a,
             a.rate_a
         );
         assert!(
-            (p.rate_b - a.rate_b).abs() <= 1e-3 + 1e-6 * a.rate_b.abs(),
+            thermal_compare(p.rate_b, a.rate_b, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_b {} vs {}",
             p.rate_b,
             a.rate_b
@@ -1153,13 +1241,15 @@ fn hawaii40_pwb_matches_its_aux_sibling() {
         assert!((p.x - a.x).abs() <= 5e-7, "{key:?} X {} vs {}", p.x, a.x);
         assert!((p.b - a.b).abs() <= 5e-7, "{key:?} B {} vs {}", p.b, a.b);
         assert!(
-            (p.rate_a - a.rate_a).abs() <= 1e-3 + 1e-6 * a.rate_a.abs(),
+            thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_a {} vs {}",
             p.rate_a,
             a.rate_a
         );
         assert!(
-            (p.rate_b - a.rate_b).abs() <= 1e-3 + 1e-6 * a.rate_b.abs(),
+            thermal_compare(p.rate_b, a.rate_b, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_b {} vs {}",
             p.rate_b,
             a.rate_b
@@ -1418,7 +1508,8 @@ fn texas7k_pwb_matches_its_aux_and_matpower_siblings() {
             a.b
         );
         assert!(
-            (p.rate_a - a.rate_a).abs() <= 1e-3 + 1e-6 * a.rate_a.abs(),
+            thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                <= 1e-3 + 1e-6 * y.abs()),
             "{key:?} rate_a {} vs {}",
             p.rate_a,
             a.rate_a
@@ -1480,7 +1571,8 @@ fn texas7k_pwb_matches_its_aux_and_matpower_siblings() {
                 a.b
             );
             assert!(
-                (p.rate_a - a.rate_a).abs() <= 5.1e-3 + 1e-5 * a.rate_a.abs(),
+                thermal_compare(p.rate_a, a.rate_a, |x, y| (x - y).abs()
+                    <= 5.1e-3 + 1e-5 * y.abs()),
                 "{k:?} rate_a {} vs .m {}",
                 p.rate_a,
                 a.rate_a
@@ -1870,9 +1962,9 @@ fn assert_pwb_matches_text(pwb: &BalancedNetwork, text: &BalancedNetwork, q: Qua
         close(p.r, t.r, q.impedance, label, &format!("{at} R"));
         close(p.x, t.x, q.impedance, label, &format!("{at} X"));
         close(p.b, t.b, q.charging, label, &format!("{at} B"));
-        close(p.rate_a, t.rate_a, q.rating, label, &format!("{at} rate A"));
-        close(p.rate_b, t.rate_b, q.rating, label, &format!("{at} rate B"));
-        close(p.rate_c, t.rate_c, q.rating, label, &format!("{at} rate C"));
+        close_thermal(p.rate_a, t.rate_a, q.rating, label, &format!("{at} rate A"));
+        close_thermal(p.rate_b, t.rate_b, q.rating, label, &format!("{at} rate B"));
+        close_thermal(p.rate_c, t.rate_c, q.rating, label, &format!("{at} rate C"));
         close(p.shift, t.shift, q.va, label, &format!("{at} shift"));
         // The effective ratio compares across the two spellings of an
         // untapped branch (a stored zero and a stored one both mean one).
@@ -1939,5 +2031,19 @@ fn assert_power_by_bus(
         );
         close(a.0, b.0, quantum, label, &format!("{kind} {bus} {first}"));
         close(a.1, b.1, quantum, label, &format!("{kind} {bus} {second}"));
+    }
+}
+
+// Unlimited and finite zero are different even when their historical spelling
+// was the same. Apply each source precision tolerance only to finite pairs.
+fn thermal_compare(a: f64, b: f64, finite: impl FnOnce(f64, f64) -> bool) -> bool {
+    (a == f64::INFINITY && b == f64::INFINITY) || (a.is_finite() && b.is_finite() && finite(a, b))
+}
+
+fn close_thermal(a: f64, b: f64, quantum: f64, label: &str, at: &str) {
+    if a.is_finite() && b.is_finite() {
+        close(a, b, quantum, label, at);
+    } else {
+        assert_eq!(a, b, "{label}: {at}");
     }
 }

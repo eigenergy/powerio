@@ -1,6 +1,6 @@
 fn parse_mpc(content: &str) -> crate::Result<crate::network::BalancedNetwork> {
     let mut warnings = crate::collect::Diagnostics::new();
-    super::parse_matpower_source(content, None, &mut warnings)
+    super::parse_matpower_source(content, None, false, &mut warnings)
 }
 
 /// Parse a case with the collector located in a source named `/input`, and
@@ -8,7 +8,7 @@ fn parse_mpc(content: &str) -> crate::Result<crate::network::BalancedNetwork> {
 fn parse_mpc_located(content: &str) -> (crate::Error, Option<powerio_core::SourceSpan>) {
     let mut warnings = crate::collect::Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    let error = super::parse_matpower_source(content, None, &mut warnings)
+    let error = super::parse_matpower_source(content, None, false, &mut warnings)
         .expect_err("the case is malformed");
     (error, warnings.record_span())
 }
@@ -94,7 +94,7 @@ fn a_cost_count_mismatch_marks_the_cost_table() {
 fn a_well_formed_case_leaves_no_record_on_the_collector() {
     let mut warnings = crate::collect::Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    super::parse_matpower_source(CASE_TINY, None, &mut warnings).unwrap();
+    super::parse_matpower_source(CASE_TINY, None, false, &mut warnings).unwrap();
     assert_eq!(warnings.record_span(), None);
 }
 use super::write_matpower;
@@ -616,7 +616,7 @@ mpc.branch(:, [BR_R BR_X]) = mpc.branch(:, [BR_R BR_X]) / 2; % scale impedance\n
 mpc.bus(:, [PD, QD]) = mpc.bus(:, [PD, QD]) / 1e3;\n";
     let mut warnings = crate::collect::Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    super::parse_matpower_source(src, None, &mut warnings).expect("literal case parses");
+    super::parse_matpower_source(src, None, false, &mut warnings).expect("literal case parses");
 
     let records = warnings.records();
     assert_eq!(records.len(), 2);
@@ -645,7 +645,7 @@ fn indexed_assignment_diagnostic_ignores_comments_and_literal_assignments() {
 mpc.bus = [1 3 0 0 0 0 1 1 0 345 1 1.1 0.9];\n\
 mpc.branch = [1 1 0.01 0.05 0.02 0 0 0 0 0 1 -360 360];\n";
     let mut warnings = crate::collect::Diagnostics::new();
-    super::parse_matpower_source(src, None, &mut warnings).expect("literal case parses");
+    super::parse_matpower_source(src, None, false, &mut warnings).expect("literal case parses");
     assert!(
         warnings.is_empty(),
         "unexpected diagnostics: {:?}",
@@ -659,7 +659,7 @@ fn indexed_assignment_scanner_handles_nested_index_expressions_and_comparisons()
     let src = format!("{CASE_TINY}\n{mutation}\nmpc.bus(:, 3) == 0;\n");
     let mut warnings = crate::collect::Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    super::parse_matpower_source(&src, None, &mut warnings).expect("literal case parses");
+    super::parse_matpower_source(&src, None, false, &mut warnings).expect("literal case parses");
     let records = warnings.records();
     assert_eq!(records.len(), 1, "{:?}", warnings.lines());
     assert_eq!(records[0].code(), "READ.MATPOWER.INDEXED_ASSIGNMENT");
@@ -683,7 +683,7 @@ fn indexed_assignment_scanner_handles_ellipsis_continuation_and_statement_bounda
         let src = format!("{CASE_TINY}\n{mutation}\n");
         let mut warnings = crate::collect::Diagnostics::new();
         warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-        super::warn_indexed_assignments(&src, &mut warnings);
+        super::warn_indexed_assignments(&super::indexed_assignment_spans(&src), &mut warnings);
         let records = warnings.records();
         assert_eq!(records.len(), 1, "{mutation:?}: {:?}", warnings.lines());
         assert_eq!(records[0].code(), "READ.MATPOWER.INDEXED_ASSIGNMENT");
@@ -711,7 +711,7 @@ fn indexed_assignment_scanner_ignores_block_comments_and_quoted_literals() {
         "{CASE_TINY}\n%{{\nmpc.bus(:, [3 4]) = 0;\n%}}\nmpc.bus_name = {{'mpc.bus(:, [3 4]) = 0;'}};\n"
     );
     let mut warnings = crate::collect::Diagnostics::new();
-    super::parse_matpower_source(&src, None, &mut warnings).expect("literal case parses");
+    super::parse_matpower_source(&src, None, false, &mut warnings).expect("literal case parses");
     assert!(
         warnings.is_empty(),
         "inactive/commented or quoted text must not warn: {:?}",
@@ -725,7 +725,7 @@ fn indexed_assignment_scanner_finds_only_assignments_at_statement_start() {
     let src = format!("{CASE_TINY}\nif true, mpc.bus(:, [3 4]) == 0; end\n{mutation}\n");
     let mut warnings = crate::collect::Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    super::parse_matpower_source(&src, None, &mut warnings).expect("literal case parses");
+    super::parse_matpower_source(&src, None, false, &mut warnings).expect("literal case parses");
     let records = warnings.records();
     assert_eq!(records.len(), 1, "{:?}", warnings.lines());
     let span = &records[0].spans()[0];
@@ -769,7 +769,7 @@ fn indexed_assignment_scanner_keeps_comparisons_and_quoted_continuations_inactiv
          other = \"... mpc.bus(:, 3) = 0;\";\n"
     );
     let mut warnings = crate::collect::Diagnostics::new();
-    super::parse_matpower_source(&src, None, &mut warnings).unwrap();
+    super::parse_matpower_source(&src, None, false, &mut warnings).unwrap();
     assert!(warnings.is_empty(), "{:?}", warnings.lines());
 }
 
@@ -784,7 +784,7 @@ fn indexed_assignment_scanner_stops_spans_at_top_level_commas() {
 fn assert_indexed_warning_span(source: &str, mutation: &str) {
     let mut warnings = crate::collect::Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    super::warn_indexed_assignments(source, &mut warnings);
+    super::warn_indexed_assignments(&super::indexed_assignment_spans(source), &mut warnings);
     let records = warnings.records();
     assert_eq!(records.len(), 1, "{mutation:?}: {:?}", warnings.lines());
     assert_eq!(records[0].code(), "READ.MATPOWER.INDEXED_ASSIGNMENT");
@@ -804,11 +804,60 @@ fn assert_indexed_warning_span(source: &str, mutation: &str) {
 fn case33bw_applies_post_literal_unit_conversions() {
     let src = include_str!("../../../../tests/data/case33bw.m");
     let mut warnings = crate::collect::Diagnostics::new();
-    let net = super::parse_matpower_source(src, None, &mut warnings).unwrap();
+    let net = super::parse_matpower_source(src, None, false, &mut warnings).unwrap();
     assert!((net.loads().iter().map(|load| load.p).sum::<f64>() - 3.715).abs() < 1e-12);
     assert!((net.loads().iter().map(|load| load.q).sum::<f64>() - 2.3).abs() < 1e-12);
     let zbase = 12.66_f64.powi(2) / 10.0;
     assert!((net.branches()[0].r - 0.0922 / zbase).abs() < 1e-14);
     assert!((net.branches()[0].x - 0.0470 / zbase).abs() < 1e-14);
     assert!(warnings.is_empty());
+}
+
+#[test]
+fn a_solved_branch_matrix_states_its_flows() {
+    let src = "mpc.baseMVA = 100;\n\
+               mpc.bus = [\n\t1 3 0 0 0 0 1 1.0 0 345 1 1.1 0.9;\n\t2 1 10 5 0 0 1 1.0 0 345 1 1.1 0.9;\n\t3 1 0 0 0 0 1 1.0 0 345 1 1.1 0.9;\n];\n\
+               mpc.gen = [\n\t1 10 5 100 -100 1.0 100 1 200 0;\n];\n\
+               mpc.branch = [\n\t1 2 0.01 0.1 0 0 0 0 0 0 1 -360 360 10.1 5.2 -10 -5.1;\n\t2 3 0.01 0.1 0 0 0 0 0 0 1 -360 360 0 0 0 0;\n];\n";
+    let net = parse_mpc(src).unwrap();
+    assert_eq!(
+        net.branches()[0].solution,
+        Some(crate::network::BranchSolution::new(10.1, 5.2, -10.0, -5.1))
+    );
+
+    // The writer states the flow columns for every row, so they read back.
+    let written = super::writer::write_matpower_conversion(&net);
+    assert!(
+        written
+            .render_diagnostics()
+            .iter()
+            .all(|w| !w.contains("branch solution")),
+        "{:?}",
+        written.render_diagnostics()
+    );
+    let back = parse_mpc(&written.text).unwrap();
+    for (a, b) in net.branches().iter().zip(back.branches()) {
+        assert_eq!(b.solution, a.solution);
+    }
+
+    // A matrix states the columns for every row or none, so a partial
+    // solution set is dropped and reported.
+    let mut partial = net.clone();
+    partial.branches_mut()[1].solution = None;
+    let written = super::writer::write_matpower_conversion(&partial);
+    assert!(
+        written
+            .render_diagnostics()
+            .iter()
+            .any(|w| w.contains("1 of 2 branch solution value set(s) dropped")),
+        "{:?}",
+        written.render_diagnostics()
+    );
+    assert!(
+        parse_mpc(&written.text)
+            .unwrap()
+            .branches()
+            .iter()
+            .all(|b| b.solution.is_none())
+    );
 }

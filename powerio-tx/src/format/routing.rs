@@ -64,6 +64,14 @@ pub enum TransmissionFormat {
     SincalBalanced,
     /// MG-RAVENS JSON, the LANL CIM-derived interchange schema, balanced profile.
     RavensJson,
+    /// Version selected from the SystemDocument on input, latest on fresh output.
+    SiennaJson,
+    Sienna01Json,
+    Sienna02Json,
+    Sienna03Json,
+    Sienna04Json,
+    PowerSystemsJson,
+    MatpowerAcDc,
 }
 
 impl TransmissionFormat {
@@ -71,6 +79,7 @@ impl TransmissionFormat {
         match self {
             Self::SincalBalanced => "sincal-balanced",
             Self::Matpower => "matpower",
+            Self::MatpowerAcDc => "matpower-acdc",
             Self::PowerModelsJson => "powermodels-json",
             Self::EgretJson => "egret-json",
             Self::Psse => "psse",
@@ -85,6 +94,12 @@ impl TransmissionFormat {
             Self::Gridfm => "gridfm",
             Self::Goc3Json => "goc3-json",
             Self::SurgeJson => "surge-json",
+            Self::SiennaJson => "sienna-json",
+            Self::Sienna01Json => "sienna-0-1-json",
+            Self::Sienna02Json => "sienna-0-2-json",
+            Self::Sienna03Json => "sienna-0-3-json",
+            Self::Sienna04Json => "sienna-0-4-json",
+            Self::PowerSystemsJson => "powersystems-json",
             Self::RavensJson => "ravens-json",
             Self::DeepMindOpfDataJson => "opfdata-json",
             Self::Xiidm => "xiidm",
@@ -172,6 +187,7 @@ pub fn parse_transmission_format(name: &str) -> Option<TransmissionFormat> {
     let key = canonical_key(name);
     match key.as_str() {
         "sincalbalanced" => Some(TransmissionFormat::SincalBalanced),
+        "matpoweracdc" => Some(TransmissionFormat::MatpowerAcDc),
         "matpower" | "m" => Some(TransmissionFormat::Matpower),
         "powermodelsjson" | "powermodels" | "pm" => Some(TransmissionFormat::PowerModelsJson),
         "egretjson" | "egret" => Some(TransmissionFormat::EgretJson),
@@ -187,6 +203,12 @@ pub fn parse_transmission_format(name: &str) -> Option<TransmissionFormat> {
         "gridfm" => Some(TransmissionFormat::Gridfm),
         "goc3" | "goc3json" | "go3" | "gochallenge3" | "c3" => Some(TransmissionFormat::Goc3Json),
         "surge" | "surgejson" => Some(TransmissionFormat::SurgeJson),
+        "powersystems" | "powersystemsjson" => Some(TransmissionFormat::PowerSystemsJson),
+        "sienna" | "siennajson" => Some(TransmissionFormat::SiennaJson),
+        "sienna01json" | "sienna0.1json" | "sienna0.1.0" => Some(TransmissionFormat::Sienna01Json),
+        "sienna02json" | "sienna0.2json" | "sienna0.2.0" => Some(TransmissionFormat::Sienna02Json),
+        "sienna03json" | "sienna0.3json" | "sienna0.3.0" => Some(TransmissionFormat::Sienna03Json),
+        "sienna04json" | "sienna0.4json" | "sienna0.4.0" => Some(TransmissionFormat::Sienna04Json),
         "ravens" | "ravensjson" | "mgravens" | "mgravensjson" => {
             Some(TransmissionFormat::RavensJson)
         }
@@ -287,14 +309,15 @@ pub fn classify_json_text(text: &str) -> JsonClass {
     }
     // Windows tooling saves JSON with a UTF-8 byte order mark, which
     // serde_json rejects; strip it so a BOM never hides the format.
-    let Ok(header) = serde_json::from_str::<JsonHeader>(text.trim_start_matches('\u{feff}')) else {
+    let text = text.trim_start_matches('\u{feff}');
+    let Ok(header) = serde_json::from_str::<JsonHeader>(text) else {
         return JsonClass::Case(Detection::Unknown);
     };
     // PowerIO IR names itself in its header.
     if header.schema.as_deref() == Some(POWERIO_IR_SCHEMA) {
         return JsonClass::Module;
     }
-    header.classify()
+    header.classify(text)
 }
 
 /// Classify JSON bytes without performing lossy text replacement.
@@ -474,6 +497,12 @@ struct JsonHeader {
     format: Option<String>,
     #[serde(default, deserialize_with = "present")]
     schema_version: bool,
+    #[serde(default, deserialize_with = "present")]
+    data_format_version: bool,
+    #[serde(default, deserialize_with = "present")]
+    components: bool,
+    #[serde(default, deserialize_with = "present")]
+    time_series_storage_file: bool,
     #[serde(default, deserialize_with = "maybe_object")]
     grid: Option<GridHeader>,
     #[serde(default, deserialize_with = "maybe_object")]
@@ -529,7 +558,7 @@ struct JsonHeader {
 }
 
 impl JsonHeader {
-    fn classify(&self) -> JsonClass {
+    fn classify(&self, text: &str) -> JsonClass {
         let is_pandapower = self.pandapower_class.as_deref() == Some("pandapowerNet");
         let is_egret = self.elements && self.system;
         let is_goc3 = self.time_series_output
@@ -538,6 +567,7 @@ impl JsonHeader {
                     || self.network.header.ac_line
                     || self.network.header.two_winding_transformer));
         let is_rawx = self.network.header.caseid;
+        let is_sienna = self.components && self.time_series_storage_file;
         let is_surge = self.format.as_deref() == Some("surge-json")
             && self.schema_version
             && self.network.present;
@@ -554,11 +584,20 @@ impl JsonHeader {
                 .as_ref()
                 .is_some_and(|metadata| metadata.objective);
         let is_ravens = self.connectivity_node || self.power_system_resource;
-        // A multiconductor table at the top level selects the distribution
-        // profile here; a per-phase class nested deeper is caught by the
-        // facade's content check before the balanced reader sees it.
-        let is_ravens_multiconductor =
-            is_ravens && (self.per_length_line_parameter || self.asset_info);
+        // PerLengthLineParameter and AssetInfo select distribution directly. Fragments
+        // without them can still carry explicit phase connections on equipment.
+        let is_ravens_multiconductor = if !is_ravens {
+            false
+        } else if self.per_length_line_parameter || self.asset_info {
+            true
+        } else {
+            use powerio_core::cim::ravens::{Profile, detect_profile};
+            match detect_profile(text) {
+                Profile::Balanced => false,
+                Profile::Multiconductor => true,
+                _ => return JsonClass::Case(Detection::Ambiguous),
+            }
+        };
         // PMD's `data_model` marker is its own: a MATHEMATICAL document
         // carries `branch` and `gen` tables shaped like PowerModels', and the
         // marker says which reader they belong to.
@@ -570,6 +609,8 @@ impl JsonHeader {
             || is_goc3
             || is_rawx
             || is_surge
+            || is_sienna
+            || self.data_format_version
             || (is_ravens && !is_ravens_multiconductor)
             || is_opfdata
             || is_power_models;
@@ -594,6 +635,10 @@ impl JsonHeader {
                     TransmissionFormat::PsseRawx
                 } else if is_goc3 {
                     TransmissionFormat::Goc3Json
+                } else if self.data_format_version {
+                    TransmissionFormat::PowerSystemsJson
+                } else if is_sienna {
+                    TransmissionFormat::SiennaJson
                 } else if is_surge {
                     TransmissionFormat::SurgeJson
                 } else if is_ravens {
@@ -633,8 +678,8 @@ mod tests {
             classify_json_text(r#"{"schema":"pio-ir","version":2}"#),
             JsonClass::Module
         );
-        // Routing is the schema name's job alone. Every PowerIO IR generation
-        // reaches the deserializer, which owns the version rule and can then
+        // Routing is the schema name's job alone. A document stating any
+        // version reaches the deserializer, which owns the version rule and can then
         // name the version it refuses.
         for version in ["1", "3", r#""0.11.0""#, "null"] {
             assert_eq!(

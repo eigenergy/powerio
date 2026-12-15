@@ -4,8 +4,8 @@ name: Julia binding
 # A change to the pio_* surface or the Network JSON schema then fails in the repo
 # that caused it. The probe step checks out eigenergy/PowerIO.jl anonymously when
 # it is public; while it is private, add a token with read access to it as the
-# POWERIO_JL_REPO_TOKEN secret. With neither, the job prints a skip notice and
-# passes, so missing external access never blocks a PR.
+# POWERIO_JL_REPO_TOKEN secret. Missing access fails the compatibility gate;
+# a green result must mean that the binding suite actually ran.
 #
 # Explicit fork companions: PRs may pin a reviewed commit in
 # .github/powerio-jl-companion.json. This takes precedence over branch discovery,
@@ -26,11 +26,11 @@ name: Julia binding
 # reruns the compatibility suite.
 on:
   push:
+    # Every main head can be a release candidate and needs its own binding check.
     branches: [ "main" ]
-    paths: [ "Cargo.toml", "Cargo.lock", "powerio/**", "powerio-core/**", "powerio-tnd/**", "powerio-tx/**", "powerio-capi/**", "powerio-matrix/**", "powerio-dist/**", "powerio-prob/**", ".github/workflows/julia-binding.yml", ".github/powerio-jl-companion.json", "scripts/*julia-companion.py" ]
   # No branch filter: stacked PRs must run this too (see rust.yml).
   pull_request:
-    paths: [ "Cargo.toml", "Cargo.lock", "powerio/**", "powerio-core/**", "powerio-tnd/**", "powerio-tx/**", "powerio-capi/**", "powerio-matrix/**", "powerio-dist/**", "powerio-prob/**", ".github/workflows/julia-binding.yml", ".github/powerio-jl-companion.json", "scripts/*julia-companion.py" ]
+    paths: [ "Cargo.toml", "Cargo.lock", "powerio/**", "powerio-archive/**", "powerio-core/**", "powerio-tnd/**", "powerio-tx/**", "powerio-capi/**", "powerio-matrix/**", "powerio-dist/**", "powerio-prob/**", ".github/workflows/julia-binding.yml", ".github/powerio-jl-companion.json", "scripts/*julia-companion.py" ]
 
 # One run per workflow per branch. A force push to a stacked pull request
 # otherwise leaves the superseded run going: it finishes, it fails or it
@@ -72,7 +72,8 @@ jobs:
           echo "available=true" >> "$GITHUB_OUTPUT"
         else
           echo "available=false" >> "$GITHUB_OUTPUT"
-          echo "eigenergy/PowerIO.jl is unreachable (no POWERIO_JL_REPO_TOKEN secret, and the repo is not public); skipping the compatibility test."
+          echo "::error::PowerIO.jl is unreachable; compatibility tests have not run."
+          exit 1
         fi
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       if: steps.powerio-jl.outputs.available == 'true'
@@ -86,7 +87,7 @@ jobs:
       if: steps.powerio-jl.outputs.available == 'true'
     - name: Build powerio-capi
       if: steps.powerio-jl.outputs.available == 'true'
-      # Match the release feature tuple. Only gridfm enables code; ABI 7
+      # Match the release feature tuple. Only gridfm enables code; the C ABI
       # exposes the same typed symbol set with or without these feature names.
       run: cargo build -p powerio-capi --release --features matrix,gridfm,dist,prob
     - name: Read pinned PowerIO.jl companion
@@ -187,12 +188,12 @@ jobs:
     - uses: julia-actions/cache@9353db09a0f2bbbdec6f41791918c75d37391b36 # v3.5.0
       if: steps.powerio-jl.outputs.available == 'true'
     # The entry point names in both directions: every pio_* the companion binding
-    # calls is declared by ABI 7, and every entry point ABI 7 declares is
-    # either called by the binding or listed in its
+    # calls is declared by powerio.h, and every entry point powerio.h declares
+    # is either called by the binding or listed in its
     # gen/unbound_entry_points.txt with a reason.
-    - name: ABI 7 companion coverage in both directions
+    - name: C ABI companion coverage in both directions
       if: steps.powerio-jl.outputs.available == 'true'
-      run: POWERIO_JL=PowerIO.jl bash scripts/check-capi-v7.sh
+      run: POWERIO_JL=PowerIO.jl bash scripts/check-capi.sh
     # The Julia column of the language guide and the Julia diagnostic
     # registry are checked only when a checkout is present; without one the
     # two gates skip their Julia half.
@@ -210,10 +211,31 @@ jobs:
         POWERIO_CAPI: ${{ github.workspace }}/target/release/libpowerio_capi.so
         POWERIO_HEADER: ${{ github.workspace }}/powerio-capi/include/powerio.h
       run: julia --project=PowerIO.jl -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+    - name: Record tested binding commits
+      if: steps.powerio-jl.outputs.available == 'true'
+      run: |
+        python3 - <<'PYTHON'
+        import json, os, pathlib, subprocess
+        def head(path):
+            return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+        report = {"schema": "powerio-binding-evidence", "schema_version": 1,
+                  "rust_commit": head("."), "julia_commit": head("PowerIO.jl"),
+                  "suite": "PowerIO.jl Pkg.test()", "passed": True,
+                  "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+        pathlib.Path("target/binding-evidence.json").write_text(json.dumps(report, indent=2) + "\n")
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            summary.write("Julia suite passed for Rust `" + report["rust_commit"] + "` and Julia `" + report["julia_commit"] + "`.\n")
+        PYTHON
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.powerio-jl.outputs.available == 'true'
+      with:
+        name: binding-evidence
+        path: target/binding-evidence.json
+
     - name: Probe PowerIO.jl against a library without prob
       if: steps.powerio-jl.outputs.available == 'true'
       run: |
         cargo build -p powerio-capi --release --no-default-features --features dist --target-dir target/no-prob
         POWERIO_CAPI="${{ github.workspace }}/target/no-prob/release/libpowerio_capi.so" \
           julia --project=PowerIO.jl -e \
-          'using PowerIO; @assert library_available(); @assert abi_version() == 7; module_ = parse("PowerIO.jl/test/data/case9.m"); @assert module_.value isa BalancedNetwork'
+          'using PowerIO; @assert library_available(); module_ = parse("PowerIO.jl/test/data/case9.m"); @assert module_.value isa BalancedNetwork'

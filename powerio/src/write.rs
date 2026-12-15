@@ -179,7 +179,8 @@ fn echo_retained_source(module: &PioModule<PioValue>, format: &str) -> Option<Ve
     }
     let source = module.source()?;
     let buffer = source.primary_buffer().ok()?;
-    Some(buffer.bytes().to_vec())
+    let bytes = buffer.bytes();
+    bmopf_echo_allowed(format, bytes).then(|| bytes.to_vec())
 }
 
 fn unsupported_type(module: &PioModule<PioValue>, format: &str) -> Error {
@@ -265,6 +266,13 @@ where
     T: Clone + Into<PioValue>,
 {
     let module = module.clone().map_value(Into::into);
+    if powerio_tx::format::parse_target_format(format)
+        != Some(powerio_tx::TargetFormat::MatpowerAcDc)
+        && contains_ac_dc_equipment(module.value())
+    {
+        let e = powerio_tx::Error::UnsupportedAcDc;
+        return Err(Error::new(e.code(), e.to_string()));
+    }
     let destination = output.into_destination()?;
     #[cfg(feature = "sincal")]
     if let Some(options) = &options.sincal_experimental {
@@ -338,63 +346,76 @@ pub(crate) fn network_with_balanced_operating_point(
     format: &str,
 ) -> (BalancedNetwork, Vec<Diagnostic>) {
     let mut network = point.network().clone();
+    let mut overrides_electrical_state = false;
 
     if let Some(values) = point.values(BalancedOperatingPointQuantity::BusVoltageMagnitude) {
+        overrides_electrical_state = true;
         for (bus, (_, value)) in network.buses_mut().iter_mut().zip(values) {
             bus.vm = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::BusVoltageAngle) {
+        overrides_electrical_state = true;
         for (bus, (_, value)) in network.buses_mut().iter_mut().zip(values) {
             bus.va = value.to_degrees();
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::GeneratorActivePower) {
+        overrides_electrical_state = true;
         for (generator, (_, value)) in network.generators_mut().iter_mut().zip(values) {
             generator.pg = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::GeneratorReactivePower) {
+        overrides_electrical_state = true;
         for (generator, (_, value)) in network.generators_mut().iter_mut().zip(values) {
             generator.qg = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::GeneratorVoltageSetpoint) {
+        overrides_electrical_state = true;
         for (generator, (_, value)) in network.generators_mut().iter_mut().zip(values) {
             generator.vg = value;
         }
     }
     if let Some(flags) = point.flags(BalancedOperatingPointFlag::GeneratorInService) {
+        overrides_electrical_state = true;
         for (generator, (_, value)) in network.generators_mut().iter_mut().zip(flags) {
             generator.in_service = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::LoadActivePower) {
+        overrides_electrical_state = true;
         for (load, (_, value)) in network.loads_mut().iter_mut().zip(values) {
             load.p = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::LoadReactivePower) {
+        overrides_electrical_state = true;
         for (load, (_, value)) in network.loads_mut().iter_mut().zip(values) {
             load.q = value;
         }
     }
     if let Some(flags) = point.flags(BalancedOperatingPointFlag::BranchInService) {
+        overrides_electrical_state = true;
         for (branch, (_, value)) in network.branches_mut().iter_mut().zip(flags) {
             branch.in_service = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::BranchTapRatio) {
+        overrides_electrical_state = true;
         for (branch, (_, value)) in network.branches_mut().iter_mut().zip(values) {
             branch.tap = value;
         }
     }
     if let Some(values) = point.values(BalancedOperatingPointQuantity::BranchPhaseShift) {
+        overrides_electrical_state = true;
         for (branch, (_, value)) in network.branches_mut().iter_mut().zip(values) {
             branch.shift = value;
         }
     }
     if let Some(flags) = point.flags(BalancedOperatingPointFlag::SwitchClosed) {
+        overrides_electrical_state = true;
         for (switch, (_, value)) in network.switches_mut().iter_mut().zip(flags) {
             switch.closed = value;
         }
@@ -406,10 +427,28 @@ pub(crate) fn network_with_balanced_operating_point(
         || point
             .values(BalancedOperatingPointQuantity::BusReactiveInjection)
             .is_some();
-    let diagnostics = has_unrepresented_injections
+    let mut diagnostics: Vec<_> = has_unrepresented_injections
         .then(|| operating_point_data_omitted(format))
         .into_iter()
         .collect();
+    // An operating-point column describes a new state, not a solved branch
+    // result. Even an unchanged first point of a series must not inherit flows
+    // that later points cannot supply. A point with no overrides keeps them.
+    if overrides_electrical_state || has_unrepresented_injections {
+        let mut cleared = false;
+        for branch in network.branches_mut() {
+            cleared |= branch.solution.take().is_some();
+            for key in ["pf", "qf", "pt", "qt"] {
+                cleared |= branch.extras.remove(key).is_some();
+            }
+        }
+        if cleared {
+            diagnostics.push(Diagnostic::of(
+                &codes::EMIT_OPERATING_POINT_DATA_OMITTED,
+                format!("{format}: base-network branch results were cleared because operating-point columns supply a new electrical state without branch results"),
+            ));
+        }
+    }
     (network, diagnostics)
 }
 
@@ -780,6 +819,50 @@ fn emit_geo_layer(
     )
 }
 
+/// Emit a water network as EPANET `.inp`: the retained source bytes when the
+/// module still holds the `.inp` it was parsed from, else the canonical text.
+fn emit_water_network(
+    module: &PioModule<PioValue>,
+    network: &powerio_water::WaterNetwork,
+    format: &str,
+    destination: Destination,
+) -> Result<EmitResult, Error> {
+    if !powerio_water::is_inp_token(format) {
+        return Err(if known_format_name(format) {
+            Error::new(
+                &codes::REQUEST_EMIT_UNSUPPORTED_VALUE_TYPE,
+                format!(
+                    "{format} states a grid case, not powerio.WaterNetwork; write a water network as `{}`",
+                    powerio_water::EPANET_INP
+                ),
+            )
+        } else {
+            unknown_format(format)
+        });
+    }
+    let retained = module.source().and_then(|source| {
+        source
+            .format()
+            .is_some_and(|f| f.as_str() == powerio_water::EPANET_INP)
+            .then(|| source.primary_buffer().ok())
+            .flatten()
+            .map(|buffer| buffer.bytes().to_vec())
+    });
+    let (fidelity, bytes) = match retained {
+        Some(bytes) => (powerio_core::Fidelity::ExactSameFormat, bytes),
+        None => (
+            powerio_core::Fidelity::Canonical,
+            powerio_water::inp::write_inp(network).into_bytes(),
+        ),
+    };
+    let artifact = powerio_core::MemoryArtifact::new(
+        powerio_core::ArtifactPath::new("network.inp")
+            .expect("static name is a valid artifact path"),
+        bytes,
+    );
+    destination.__commit_artifacts(false, fidelity, vec![artifact], Vec::new())
+}
+
 /// The three PSS/E contingency analysis files that a module value can be, or
 /// `None` for every other value.
 fn contingency_file_of_value(value: &PioValue) -> Option<crate::ContingencyFile> {
@@ -862,6 +945,29 @@ fn emit_contingency_file(
     )
 }
 
+fn contains_ac_dc_equipment(value: &PioValue) -> bool {
+    let network = match value {
+        PioValue::BalancedNetwork(n) => Some(n),
+        PioValue::BalancedOperatingPoint(p) => Some(p.network()),
+        PioValue::TimeSeries(s) => return s.iter().any(|(_, v)| contains_ac_dc_equipment(v)),
+        PioValue::ScenarioSet(s) => {
+            return s
+                .iter()
+                .any(|entry| contains_ac_dc_equipment(entry.value()));
+        }
+        PioValue::AcOtsInstance(i) => Some(i.network()),
+        PioValue::DcPfSolution(s) => Some(s.network()),
+        PioValue::AcPfSolution(s) => Some(s.network()),
+        PioValue::DcOpfSolution(s) => Some(s.network()),
+        PioValue::AcOpfSolution(s) => Some(s.network()),
+        PioValue::SocwrOpfSolution(s) => Some(s.network()),
+        PioValue::AcScucSolution(s) => Some(s.instance().network()),
+        PioValue::AcOtsSolution(s) => Some(s.network()),
+        _ => balanced_calculation_network(value),
+    };
+    network.is_some_and(|n| n.ac_dc_equivalent().is_some())
+}
+
 fn balanced_calculation_network(value: &PioValue) -> Option<&BalancedNetwork> {
     match value {
         PioValue::DcPfInstance(instance) => Some(instance.network()),
@@ -879,6 +985,7 @@ fn multiconductor_calculation_network(
     match value {
         PioValue::McAcPfInstance(instance) => Some(instance.network()),
         PioValue::McAcOpfInstance(instance) => Some(instance.network()),
+        PioValue::McSequentialSimulation(sim) => Some(sim.network()),
         // The source network, not the prepared formulation network: emitting
         // the latter would silently drop lowered and omitted components.
         PioValue::LinDist3FlowPfInstance(instance) => Some(instance.source_network()),
@@ -1040,78 +1147,25 @@ fn emit_solution(
     }
 }
 
-fn emit_versioned_bmopf(
-    module: &PioModule<PioValue>,
-    version: &str,
-    destination: Destination,
-) -> Result<EmitResult, Error> {
-    let format = format!("bmopf-json@{version}");
-    let profile = match version {
-        "0.1.0" => powerio_dist::BmopfSchemaVersion::Bmopf010,
-        "0.2.0" => powerio_dist::BmopfSchemaVersion::Bmopf020,
-        _ => return Err(unknown_format(&format)),
-    };
-    let (network, diagnostics) = match module.value() {
-        PioValue::MulticonductorNetwork(network) => (network.clone(), Vec::new()),
-        PioValue::McAcPfInstance(instance) => (
-            instance.network().clone(),
-            vec![calculation_data_omitted(
-                module.value().type_name(),
-                &format,
-            )],
-        ),
-        PioValue::McAcOpfInstance(instance) => (
-            instance.network().clone(),
-            vec![calculation_data_omitted(
-                module.value().type_name(),
-                &format,
-            )],
-        ),
-        PioValue::LinDist3FlowPfInstance(instance) => (
-            instance.source_network().clone(),
-            vec![calculation_data_omitted(
-                module.value().type_name(),
-                &format,
-            )],
-        ),
-        PioValue::LinDist3FlowOpfInstance(instance) => (
-            instance.source_network().clone(),
-            vec![calculation_data_omitted(
-                module.value().type_name(),
-                &format,
-            )],
-        ),
-        PioValue::MulticonductorOperatingPoint(point) => {
-            network_with_multiconductor_operating_point(point, &format)
-        }
-        PioValue::McAcPfSolution(solution) => (
-            solution.instance().network().clone(),
-            vec![solution_data_omitted(module.value().type_name(), &format)],
-        ),
-        PioValue::McAcOpfSolution(solution) => (
-            solution.instance().network().clone(),
-            vec![solution_data_omitted(module.value().type_name(), &format)],
-        ),
-        PioValue::LinDist3FlowPfSolution(solution) => (
-            solution.instance().source_network().clone(),
-            vec![solution_data_omitted(module.value().type_name(), &format)],
-        ),
-        PioValue::LinDist3FlowOpfSolution(solution) => (
-            solution.instance().source_network().clone(),
-            vec![solution_data_omitted(module.value().type_name(), &format)],
-        ),
-        _ => return Err(unsupported_type(module, &format)),
-    };
-    let typed = typed_sibling(module, network)?.sever_source();
-    let mut options = powerio_dist::EmitOptions::default();
-    options.bmopf.schema_version = profile;
-    powerio_dist::emit_with_options(
-        &typed,
-        powerio_dist::DistTargetFormat::BmopfJson,
-        &options,
-        destination,
-    )
-    .map(|result| result.__with_diagnostics(diagnostics))
+/// Refuses a `bmopf-json@<version>` request. PowerIO writes one BMOPF, as
+/// `bmopf-json`, so a token naming a version selects nothing.
+fn refuse_bmopf_version_suffix(format: &str) -> Result<(), Error> {
+    if format.starts_with("bmopf-json@") {
+        return Err(Error::new(
+            &codes::REQUEST_EMIT_UNKNOWN_FORMAT,
+            format!("{format} names a BMOPF version; PowerIO writes one BMOPF, as `bmopf-json`"),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether retained BMOPF source bytes may be echoed: only a document that
+/// states the schema PowerIO writes. A document from an older draft, or
+/// stating none, is written fresh instead.
+fn bmopf_echo_allowed(format: &str, bytes: &[u8]) -> bool {
+    powerio_dist::parse_dist_target_format(format)
+        != Some(powerio_dist::DistTargetFormat::BmopfJson)
+        || std::str::from_utf8(bytes).is_ok_and(powerio_dist::bmopf::__states_written_version)
 }
 
 pub(crate) fn is_sincal_format(format: &str) -> bool {
@@ -1171,6 +1225,34 @@ fn echo_sincal(
     )
 }
 
+fn emit_egret_series(
+    module: &PioModule<PioValue>,
+    series: &crate::PioTimeSeries,
+    format: &str,
+    destination: Destination,
+) -> Result<EmitResult, Error> {
+    let mut diagnostics = Vec::new();
+    let networks = series
+        .iter()
+        .map(|(_, value)| match value {
+            PioValue::BalancedNetwork(network) => Ok(network.clone()),
+            PioValue::BalancedOperatingPoint(point) => {
+                let (network, findings) = network_with_balanced_operating_point(point, format);
+                for finding in findings {
+                    if !diagnostics.contains(&finding) {
+                        diagnostics.push(finding);
+                    }
+                }
+                Ok(network)
+            }
+            _ => Err(unsupported_type(module, format)),
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let typed = powerio_core::TimeSeries::new(series.time_points().to_vec(), networks)?;
+    powerio_tx::format::__emit_egret_time_series(&typed, destination)
+        .map(|result| result.__with_diagnostics(diagnostics))
+}
+
 fn emit_dynamic(
     module: &PioModule<PioValue>,
     format: &str,
@@ -1182,9 +1264,7 @@ fn emit_dynamic(
         #[cfg(not(feature = "sincal"))]
         return Err(crate::sincal_feature_disabled());
     }
-    if let Some(version) = format.strip_prefix("bmopf-json@") {
-        return emit_versioned_bmopf(module, version, destination);
-    }
+    refuse_bmopf_version_suffix(format)?;
     if let Some(artifacts) = echo_retained_directory(module, format)? {
         return destination.__commit_artifacts(
             true,
@@ -1196,10 +1276,15 @@ fn emit_dynamic(
 
     // A parse-only calculation format can still reproduce an unchanged
     // retained source exactly. A derived module has no retained source, so a
-    // solved result never falls through to stale input bytes here.
+    // solved result never falls through to stale input bytes here. A
+    // sequential simulation keeps its DSS script as provenance only: echoing
+    // it would emit the profiles, controls, and `Solve` the network-only
+    // projection omits, and only for a one-buffer deck.
     if !matches!(
         &module.value(),
-        PioValue::BalancedNetwork(_) | PioValue::MulticonductorNetwork(_)
+        PioValue::BalancedNetwork(_)
+            | PioValue::MulticonductorNetwork(_)
+            | PioValue::McSequentialSimulation(_)
     ) && let Some(bytes) = echo_retained_source(module, format)
     {
         let artifact = powerio_core::MemoryArtifact::new(
@@ -1216,6 +1301,10 @@ fn emit_dynamic(
 
     if let PioValue::GeoLayer(layer) = &module.value() {
         return emit_geo_layer(layer, format, destination);
+    }
+
+    if let PioValue::WaterNetwork(network) = &module.value() {
+        return emit_water_network(module, network, format, destination);
     }
 
     if let Some(kind) = contingency_file_of_value(module.value()) {
@@ -1236,6 +1325,12 @@ fn emit_dynamic(
     }
 
     match &module.value() {
+        PioValue::TimeSeries(series)
+            if powerio_tx::format::parse_target_format(format)
+                == Some(powerio_tx::TargetFormat::EgretJson) =>
+        {
+            emit_egret_series(module, series, format, destination)
+        }
         PioValue::BalancedNetwork(_)
         | PioValue::MulticonductorNetwork(_)
         | PioValue::BalancedOperatingPoint(_)
@@ -1246,6 +1341,7 @@ fn emit_dynamic(
         | PioValue::AcOpfInstance(_)
         | PioValue::McAcPfInstance(_)
         | PioValue::McAcOpfInstance(_)
+        | PioValue::McSequentialSimulation(_)
         | PioValue::LinDist3FlowPfInstance(_)
         | PioValue::LinDist3FlowOpfInstance(_)
         | PioValue::AcScucInstance(_) => emit_network_or_calculation(module, format, destination),

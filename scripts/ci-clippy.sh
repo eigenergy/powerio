@@ -45,6 +45,7 @@ case "$target" in
       -p powerio \
       -p powerio-tx \
       -p powerio-core \
+      -p powerio-archive \
       -p powerio-matrix \
       -p powerio-prob \
       -p powerio-synth \
@@ -52,6 +53,7 @@ case "$target" in
       -p powerio-capi \
       -p powerio-dist \
       -p powerio-tnd \
+      -p powerio-water \
       -- -D warnings
     ;;
   matrix-gridfm)

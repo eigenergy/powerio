@@ -40,6 +40,22 @@ pub mod codes {
             "candidate multiconductor output has no native SINCAL acceptance evidence";
         EMIT_SINCAL_MULTICONDUCTOR_LOSS = "EMIT.DIST.SINCAL_LOSS", Warning,
             "candidate multiconductor output canonicalizes topology or omits ancillary data";
+        // The pandapower three-phase (runpp_3ph) reader in powerio-tnd.
+        READ_PANDAPOWER_TABLE_UNSUPPORTED = "READ.DIST.PANDAPOWER_TABLE_UNSUPPORTED", Warning,
+            "a pandapower element table has no three-phase mapping and remains only in source";
+        READ_PANDAPOWER_ELEMENT_UNSUPPORTED = "READ.DIST.PANDAPOWER_ELEMENT_UNSUPPORTED", Warning,
+            "a pandapower element row has no three-phase mapping and remains only in source";
+        READ_PANDAPOWER_APPROXIMATED = "READ.DIST.PANDAPOWER_APPROXIMATED", Warning,
+            "a mapped pandapower element differs from the runpp_3ph model";
+        READ_PANDAPOWER_NONPASSIVE_CORRECTION = "READ.DIST.PANDAPOWER_NONPASSIVE_CORRECTION", Warning,
+            "a transformer zero-sequence correction has a negative real part";
+        READ_PANDAPOWER_OUT_OF_SERVICE = "READ.DIST.PANDAPOWER_OUT_OF_SERVICE", Warning,
+            "an out-of-service pandapower element is kept with its status in extras";
+        READ_PANDAPOWER_RETAINED_SOURCE_ONLY = "READ.DIST.PANDAPOWER_RETAINED_SOURCE_ONLY", Remark,
+            "pandapower data runpp_3ph does not use remain in extras or the retained source";
+        EMIT_PANDAPOWER_UNSUPPORTED = "EMIT.DIST.PANDAPOWER_UNSUPPORTED", Error,
+            "pandapower JSON output exists only as the echo of an unchanged pandapower source",
+            category = Output;
         // PARSE: the source text could not be decoded as given.
         PARSE_DSS_SOURCE_MALFORMED = "PARSE.DSS.SOURCE_MALFORMED", Warning,
             "a dss command, object spec, or property assignment does not parse";
@@ -133,8 +149,16 @@ pub mod codes {
             "a value the model needs was absent or unusable and was defaulted";
         READ_DSS_VALUE_UNSUPPORTED = "READ.DSS.VALUE_UNSUPPORTED", Warning,
             "a property value outside the modeled set was read as the nearest one";
+        READ_DSS_CONTROL_NOT_EXECUTED = "READ.DSS.CONTROL_NOT_EXECUTED", Warning,
+            "a control is retained without running it; equipment keeps its written settings";
         READ_DSS_OBJECT_UNTYPED = "READ.DSS.OBJECT_UNTYPED", Warning,
             "an object shape the model does not type yet is kept untyped";
+        /// `New` named a general object (a linecode, a loadshape, wire data
+        /// and the like) that already exists. OpenDSS edits the existing
+        /// object without a message, and so does the reader. Severity
+        /// `Remark`: the script is valid and nothing was lost.
+        READ_DSS_OBJECT_REDEFINED = "READ.DSS.OBJECT_REDEFINED", Remark,
+            "a second `New` for an existing general object edited it, as OpenDSS does";
         READ_DSS_SOURCE_DISABLED = "READ.DSS.SOURCE_DISABLED", Remark,
             "a disabled source is retained without electrical contributions";
         EMIT_DSS_PROJECT_UNREPRESENTABLE = "EMIT.DSS.PROJECT_UNREPRESENTABLE", Error,
@@ -169,6 +193,10 @@ pub mod codes {
             "line geometry remains source data without calculated conductor impedances";
         BUILD_DIST_ELECTRICAL_INCOMPLETE = "BUILD.DIST.ELECTRICAL_INCOMPLETE", Error,
             "distribution equipment lacks the electrical data required for numerical use", category = Data;
+        BUILD_DIST_TRANSFORMER_INVALID = "BUILD.DIST.TRANSFORMER_INVALID", Error,
+            "a transformer's nameplate, tap, terminal map, neutral or magnetizing data is not usable", category = Data;
+        BUILD_DIST_TRANSFORMER_UNSUPPORTED = "BUILD.DIST.TRANSFORMER_UNSUPPORTED", Error,
+            "a transformer's shape or stated property has no supported winding equations", category = Data;
         TRANSFORM_DIST_LINDIST3FLOW_PREPARATION_FAILED =
             "TRANSFORM.DIST.LINDIST3FLOW_PREPARATION_FAILED", Error,
             "a distribution component cannot be prepared for LinDist3Flow", category = Data;
@@ -216,7 +244,7 @@ pub mod codes {
         READ_PMD_RECORD_DROPPED = "READ.PMD.RECORD_DROPPED", Warning,
             "a PMD object beyond the modeled set was dropped";
         READ_PMD_VALUE_INLINED = "READ.PMD.VALUE_INLINED", Remark,
-            "an inline PMD impedance was materialized as a named linecode";
+            "impedance from a PMD line record is stored in a named line code";
 
         // EMIT.PMD.
         EMIT_PMD_FIELD_DROPPED = "EMIT.PMD.FIELD_DROPPED", Warning,
@@ -256,11 +284,24 @@ pub mod codes {
             "a BMOPF field outside the schema survives in extras or untyped";
         READ_BMOPF_SOURCE_MALFORMED = "READ.BMOPF.SOURCE_MALFORMED", Warning,
             "a BMOPF value is not the shape its key declares";
-        /// The document states no `meta.$schema`, so the schema version it was
-        /// written against is unknown and the reader accepts both versions.
+        /// The document is an older BMOPF draft and was read as BMOPF, the one
+        /// schema PowerIO writes. Reported once per document: when it names
+        /// an older draft (including the `bmopf-report` drafts and the early
+        /// draft PowerIO 0.11 wrote), and when a document stating the current
+        /// schema uses an earlier spelling: `meta.$schema`, the bus bounds
+        /// `v_min`/`v_max`/`vn_max`, the regulators' `tap_ratio`, `cost` on a
+        /// source or inverter, `DSTATCOM`, `VA_FRACTION`, or a lowercase enum
+        /// value.
+        READ_BMOPF_SCHEMA_LEGACY = "READ.BMOPF.SCHEMA_LEGACY", Warning,
+            "an older BMOPF draft was read as BMOPF";
+        /// The document states neither `meta.schema_version` nor an earlier
+        /// `meta.$schema`, so the release it was written against is unknown;
+        /// it is read as BMOPF.
         READ_BMOPF_SCHEMA_ABSENT = "READ.BMOPF.SCHEMA_ABSENT", Warning,
             "a BMOPF document states no schema, so its version is unknown";
-        /// The document states a `meta.$schema` that names no known version.
+        /// The document states a `meta.schema_version` that names no BMOPF
+        /// release PowerIO knows, or a `meta.$schema` that names no known
+        /// schema.
         READ_BMOPF_SCHEMA_UNKNOWN = "READ.BMOPF.SCHEMA_UNKNOWN", Warning,
             "a BMOPF document states a schema naming no known version";
         READ_BMOPF_SEMANTIC_INVALID = "READ.BMOPF.SEMANTIC_INVALID", Error,
@@ -409,6 +450,8 @@ pub mod codes {
             "MG-RAVENS structure was reduced to what one model field can carry";
         READ_RAVENS_DIST_VALUE_CONFLICT = "READ.RAVENS_DIST.VALUE_CONFLICT", Warning,
             "two MG-RAVENS statements of one value disagree and the first was kept";
+        READ_RAVENS_DIST_NEUTRAL_FROM_OPENDSS = "READ.RAVENS_DIST.NEUTRAL_FROM_OPENDSS", Remark,
+            "the matching OpenDSS line identifies the neutral at a RAVENS conductor position";
         READ_RAVENS_DIST_RETAINED_SOURCE_ONLY = "READ.RAVENS_DIST.RETAINED_SOURCE_ONLY", Warning,
             "an MG-RAVENS object survives untyped: it round-trips to MG-RAVENS and is dropped elsewhere";
 
@@ -468,6 +511,24 @@ pub mod codes {
             category = Request;
         TRANSFORM_DIST_KRON_REDUCTION_FAILED = "TRANSFORM.DIST.KRON_REDUCTION_FAILED", Error,
             "a neutral Kron projection could not preserve the network semantics",
+            category = Data;
+        VALIDATE_DIST_LOAD_BRANCH_INVALID = "VALIDATE.DIST.LOAD_BRANCH_INVALID", Error,
+            "a load branch identity or connection channel mapping is invalid, duplicated, or unsupported",
+            category = Data;
+        VALIDATE_DIST_PROFILE_INVALID = "VALIDATE.DIST.PROFILE_INVALID", Error,
+            "a load or growth profile has empty, unsorted, mismatched, or nonfinite samples",
+            category = Data;
+        READ_DSS_SIMULATION_UNSUPPORTED = "READ.DSS.SIMULATION_UNSUPPORTED", Error,
+            "an OpenDSS sequential simulation script uses an unsupported mode, command sequence, control setting, or reference",
+            category = Data;
+        READ_DSS_SIMULATION_CONTROL_OVERRIDDEN = "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN", Warning,
+            "the simulation importer applied an explicit caller override forcing controls off";
+        READ_DSS_SIMULATION_COMMAND_IGNORED = "READ.DSS.SIMULATION_COMMAND_IGNORED", Warning,
+            "a read-only OpenDSS reporting, plotting, or inspection command was ignored during sequential simulation import";
+        TRANSFORM_DIST_FIXED_STATE_PROJECTED = "TRANSFORM.DIST.FIXED_STATE_PROJECTED", Remark,
+            "inactive regulator or capacitor controller definitions were separated into provenance for fixed-state execution";
+        BUILD_DIST_SIMULATION_CAPABILITY_BLOCKED = "BUILD.DIST.SIMULATION_CAPABILITY_BLOCKED", Error,
+            "the multiconductor network uses an electrical feature outside the qualified sequential simulation subset",
             category = Data;
     }
 }

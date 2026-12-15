@@ -6,7 +6,10 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use powerio_dist::{Configuration, DiagnosticSeverity, DistTargetFormat, DistWindingConn};
+use powerio_dist::{
+    Configuration, DiagnosticSeverity, DistBus, DistShunt, DistTargetFormat, DistWindingConn,
+    MulticonductorNetwork,
+};
 
 mod helpers;
 use helpers::{emit_value, parse_file, parse_str};
@@ -1180,6 +1183,24 @@ fn transformer_reactance_and_taps_come_from_their_own_records() {
     assert!(close(tb.xsc_pct[0], 15.550_418 / z_base * 100.0));
     assert!(close(ta.windings[0].tap, 1.025));
     assert!(close(tb.windings[0].tap, 1.0));
+
+    // A step of a whole rated voltage or more is not a percent step (the
+    // MG-RAVENS IEEE 13 example states 106.875): no tap is guessed from it.
+    let volts = text.replacen(
+        "<cim:RatioTapChanger.stepVoltageIncrement>0.625<",
+        "<cim:RatioTapChanger.stepVoltageIncrement>106.875<",
+        1,
+    );
+    let net = parse_str(&volts, "cim-dist").unwrap();
+    let ta = net.transformers().iter().find(|t| t.name == "ta").unwrap();
+    assert!(close(ta.windings[0].tap, 1.0));
+    assert!(
+        findings(&net.warnings, "READ.CIM_DIST.VALUE_DEFAULTED")
+            .iter()
+            .any(|f| f.contains("stepVoltageIncrement 106.875")),
+        "{:#?}",
+        net.warnings
+    );
 }
 
 #[test]
@@ -1665,6 +1686,58 @@ fn a_tank_without_catalog_data_is_dropped() {
     );
 }
 
+/// The MG-RAVENS IEEE 13 example misspells the end's tank association,
+/// states no end terminal, and links the tank's catalog directly: each is
+/// named where the record is dropped, and nothing is guessed.
+#[test]
+fn a_misspelt_tank_end_is_named_where_it_is_dropped() {
+    let text = center_tap(CT5_R, [0.09, 0.0, 0.0])
+        .replace(
+            r##"<cim:Asset.PowerSystemResources rdf:resource="#_ct"/>"##,
+            "",
+        )
+        .replace(
+            "<cim:TransformerTankEnd.TransformerTank ",
+            "<cim:TranformerTankEnd.TransformerTank ",
+        )
+        .replace(
+            r##"<cim:TransformerEnd.Terminal rdf:resource="#_ct_t1"/>"##,
+            "",
+        );
+    let text = text.replacen(
+        r#"<cim:TransformerTank rdf:ID="_ct">"#,
+        r##"<cim:TransformerTank rdf:ID="_ct"><cim:TransformerTank.TransformerTankInfo rdf:resource="#_info"/>"##,
+        1,
+    );
+    let net = parse_str(&feeder(&text), "cim-dist").unwrap();
+    assert_eq!(net.transformers().as_slice(), []);
+    let dropped = findings(&net.warnings, "READ.CIM_DIST.RECORD_DROPPED");
+    assert!(
+        dropped.iter().any(|f| f.contains("TransformerTank ct")
+            && f.contains("`TransformerTank.TransformerTankInfo`")),
+        "{dropped:#?}"
+    );
+    let end = |n: u8| {
+        dropped
+            .iter()
+            .find(|f| f.contains(&format!("ct_e{n}")))
+            .map(|f| (*f).clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        end(1).contains("`TranformerTankEnd.TransformerTank`"),
+        "{dropped:#?}"
+    );
+    assert!(
+        end(1).contains("no TransformerEnd.Terminal"),
+        "{dropped:#?}"
+    );
+    assert!(
+        !end(2).contains("no TransformerEnd.Terminal"),
+        "{dropped:#?}"
+    );
+}
+
 /// One `Asset` lists many tanks, in one document or extended from another:
 /// every listed tank resolves its catalog entry, and the repeated role is
 /// not a conflict.
@@ -1784,6 +1857,138 @@ fn dss_center_tap_writes_and_rereads() {
     }
 }
 
+/// A feeder whose bus, line, line code, load, and source names hold
+/// characters the OpenDSS tokenizer splits on.
+fn free_text_feeder() -> String {
+    format!(
+        r##"{RDF_OPEN}
+  <cim:BaseFrequency rdf:ID="_f"><cim:BaseFrequency.frequency>50</cim:BaseFrequency.frequency></cim:BaseFrequency>
+  <cim:ConnectivityNode rdf:ID="_n1"><cim:IdentifiedObject.name>Node 1</cim:IdentifiedObject.name></cim:ConnectivityNode>
+  <cim:ConnectivityNode rdf:ID="_n2"><cim:IdentifiedObject.name>Node.2</cim:IdentifiedObject.name></cim:ConnectivityNode>
+  <cim:EnergySource rdf:ID="_src">
+    <cim:IdentifiedObject.name>grid source</cim:IdentifiedObject.name>
+    <cim:EnergySource.voltageMagnitude>400</cim:EnergySource.voltageMagnitude>
+  </cim:EnergySource>
+  <cim:Terminal rdf:ID="_src_t1">
+    <cim:Terminal.ConductingEquipment rdf:resource="#_src"/>
+    <cim:Terminal.ConnectivityNode rdf:resource="#_n1"/>
+    <cim:Terminal.phases rdf:resource="http://iec.ch/TC57/CIM100#PhaseCode.ABC"/>
+    <cim:ACDCTerminal.sequenceNumber>1</cim:ACDCTerminal.sequenceNumber>
+  </cim:Terminal>
+  <cim:PerLengthSequenceImpedance rdf:ID="_pli">
+    <cim:IdentifiedObject.name>Cable type A, 4x70</cim:IdentifiedObject.name>
+    <cim:PerLengthSequenceImpedance.r>0.0004</cim:PerLengthSequenceImpedance.r>
+    <cim:PerLengthSequenceImpedance.x>0.00008</cim:PerLengthSequenceImpedance.x>
+  </cim:PerLengthSequenceImpedance>
+  <cim:ACLineSegment rdf:ID="_l1">
+    <cim:IdentifiedObject.name>Cable 1 (main)</cim:IdentifiedObject.name>
+    <cim:Conductor.length>50</cim:Conductor.length>
+    <cim:ACLineSegment.PerLengthImpedance rdf:resource="#_pli"/>
+  </cim:ACLineSegment>
+  <cim:Terminal rdf:ID="_l1_t1">
+    <cim:Terminal.ConductingEquipment rdf:resource="#_l1"/>
+    <cim:Terminal.ConnectivityNode rdf:resource="#_n1"/>
+    <cim:Terminal.phases rdf:resource="http://iec.ch/TC57/CIM100#PhaseCode.ABC"/>
+    <cim:ACDCTerminal.sequenceNumber>1</cim:ACDCTerminal.sequenceNumber>
+  </cim:Terminal>
+  <cim:Terminal rdf:ID="_l1_t2">
+    <cim:Terminal.ConductingEquipment rdf:resource="#_l1"/>
+    <cim:Terminal.ConnectivityNode rdf:resource="#_n2"/>
+    <cim:Terminal.phases rdf:resource="http://iec.ch/TC57/CIM100#PhaseCode.ABC"/>
+    <cim:ACDCTerminal.sequenceNumber>2</cim:ACDCTerminal.sequenceNumber>
+  </cim:Terminal>
+  <cim:EnergyConsumer rdf:ID="_ld">
+    <cim:IdentifiedObject.name>House 1 = flat!</cim:IdentifiedObject.name>
+    <cim:EnergyConsumer.p>3000</cim:EnergyConsumer.p>
+    <cim:EnergyConsumer.q>300</cim:EnergyConsumer.q>
+    <cim:EnergyConsumer.phaseConnection rdf:resource="http://iec.ch/TC57/CIM100#PhaseShuntConnectionKind.Y"/>
+  </cim:EnergyConsumer>
+  <cim:Terminal rdf:ID="_ld_t1">
+    <cim:Terminal.ConductingEquipment rdf:resource="#_ld"/>
+    <cim:Terminal.ConnectivityNode rdf:resource="#_n2"/>
+    <cim:Terminal.phases rdf:resource="http://iec.ch/TC57/CIM100#PhaseCode.ABCN"/>
+    <cim:ACDCTerminal.sequenceNumber>1</cim:ACDCTerminal.sequenceNumber>
+  </cim:Terminal>
+</rdf:RDF>
+"##
+    )
+}
+
+#[test]
+fn free_text_names_write_a_dss_deck_that_reads_back() {
+    // CIM names are free text. OpenDSS output replaces what its tokenizer
+    // cannot carry, consistently in every reference, and reports each
+    // replacement, so the deck reads back with every element connected.
+    let text = free_text_feeder();
+    let net = parse_str(&text, "cim-dist").unwrap();
+    assert_eq!(net.lines()[0].linecode, "Cable type A, 4x70");
+
+    let first = emit_value(&net, DistTargetFormat::Dss);
+    for (old, new) in [
+        ("Node 1", "Node_1"),
+        ("Node.2", "Node_2"),
+        ("Cable type A, 4x70", "Cable_type_A__4x70"),
+        ("Cable 1 (main)", "Cable_1__main_"),
+        ("House 1 = flat!", "House_1___flat_"),
+        ("grid source", "grid_source"),
+    ] {
+        assert!(
+            findings(&first.warnings, "EMIT.DSS.VALUE_SUBSTITUTED")
+                .iter()
+                .any(|w| w.contains(&format!("`{}`", old.to_ascii_lowercase()))
+                    && w.contains(&format!("written as `{new}`"))),
+            "{old}: {:#?}",
+            first.warnings
+        );
+    }
+    assert!(
+        !first
+            .warnings
+            .iter()
+            .any(|w| w.contains("will not reparse")),
+        "{:#?}",
+        first.warnings
+    );
+
+    let back = parse_str(&first.text, "dss").unwrap_or_else(|e| panic!("{e}\n{}", first.text));
+    // The OpenDSS reader adds its ideal source equivalents; the cable is the
+    // line under its replaced name.
+    let line = back
+        .lines()
+        .iter()
+        .find(|l| l.name == "Cable_1__main_")
+        .unwrap_or_else(|| panic!("{:#?}\n{}", back.lines(), first.text));
+    assert!(
+        first.text.contains("New Linecode.Cable_type_A__4x70 ")
+            && first.text.contains("linecode=Cable_type_A__4x70 "),
+        "{}",
+        first.text
+    );
+    assert_eq!(
+        (line.bus_from.as_str(), line.bus_to.as_str()),
+        ("Node_1", "Node_2")
+    );
+    let [load] = back.loads().as_slice() else {
+        panic!("{:#?}", back.loads())
+    };
+    assert_eq!(
+        (load.name.as_str(), load.bus.as_str()),
+        ("House_1___flat_", "Node_2")
+    );
+
+    // The written names are safe, so a second write renames nothing and
+    // repeats the deck.
+    let second = emit_value(&back, DistTargetFormat::Dss);
+    assert_eq!(
+        findings(&second.warnings, "EMIT.DSS.VALUE_SUBSTITUTED")
+            .iter()
+            .filter(|w| w.contains("written as"))
+            .count(),
+        0,
+        "{:#?}",
+        second.warnings
+    );
+}
 // ---------------------------------------------------------------------------
 // CIM16 LV feeders
 // ---------------------------------------------------------------------------
@@ -1970,7 +2175,7 @@ fn a_cim16_feeder_maps_text_enumerations_ratings_and_defaults() {
     let source = powerio_core::Source::from_memory("feeder.xml", text.as_bytes().to_vec()).unwrap();
     assert!(powerio_dist::source_looks_like_cim_dist(&source));
     let net = parse_str(&text, "cim-dist").unwrap();
-    assert_eq!(net.base_frequency(), 50.0, "{:#?}", net.warnings);
+    assert_eq!(net.base_frequency(), 60.0, "{:#?}", net.warnings);
 
     // The phase codes stated as text are read: no element defaults to ABC.
     assert!(
@@ -1989,7 +2194,7 @@ fn a_cim16_feeder_maps_text_enumerations_ratings_and_defaults() {
     }
 
     // The segment: its sequence impedance as a line code, and the ampacity
-    // of its wire catalog entry.
+    // of its conductor specification.
     let line = &net.lines()[0];
     assert_eq!(line.linecode, "LV_cable_4x70");
     assert_eq!(line.i_max, Some(vec![140.0; 3]));
@@ -2012,9 +2217,7 @@ fn a_cim16_feeder_maps_text_enumerations_ratings_and_defaults() {
     // The default is a finding; the groupings are context, and the customer
     // classes the model has no table for are reported.
     assert!(
-        net.warnings
-            .iter()
-            .any(|w| w.contains("50 Hz is assumed for the CIM16 namespace")),
+        net.warnings.iter().any(|w| w.contains("60 Hz is assumed")),
         "{:#?}",
         net.warnings
     );
@@ -2059,7 +2262,7 @@ fn a_cim16_feeder_converts_to_every_distribution_format() {
         assert_ne!(back.sources().as_slice(), [], "{}", target.name());
         assert_eq!(back.loads().len(), net.loads().len(), "{}", target.name());
         assert!(
-            close(back.base_frequency(), 50.0),
+            close(back.base_frequency(), 60.0),
             "{}: {} Hz",
             target.name(),
             back.base_frequency()
@@ -2075,6 +2278,34 @@ fn a_cim16_feeder_converts_to_every_distribution_format() {
         emit_value(&back, DistTargetFormat::CimDist).text,
         first.text
     );
+}
+
+#[test]
+fn namespace_does_not_select_distribution_frequency() {
+    for namespace in [
+        "http://iec.ch/TC57/2013/CIM-schema-cim16#",
+        "http://iec.ch/TC57/CIM100#",
+    ] {
+        let text = cim16_feeder().replace("http://iec.ch/TC57/2013/CIM-schema-cim16#", namespace);
+        let defaulted = parse_str(&text, "cim-dist").unwrap();
+        assert!(close(defaulted.base_frequency(), 60.0), "{namespace}");
+        let stated = text.replace(
+            "</rdf:RDF>",
+            concat!(
+                "<cim:BaseFrequency rdf:ID=\"_explicit_frequency\">",
+                "<cim:BaseFrequency.frequency>50</cim:BaseFrequency.frequency>",
+                "</cim:BaseFrequency></rdf:RDF>"
+            ),
+        );
+        let explicit = parse_str(&stated, "cim-dist").unwrap();
+        assert!(close(explicit.base_frequency(), 50.0), "{namespace}");
+        assert!(
+            !explicit
+                .warnings
+                .iter()
+                .any(|w| w.contains("Hz is assumed"))
+        );
+    }
 }
 
 #[test]
@@ -2483,7 +2714,7 @@ fn an_adms_feeder_maps_customers_generation_and_supply() {
     let source = powerio_core::Source::from_memory("adms.xml", text.as_bytes().to_vec()).unwrap();
     assert!(powerio_dist::source_looks_like_cim_dist(&source));
     let net = parse_str(&text, "cim-dist").unwrap();
-    assert_eq!(net.base_frequency(), 50.0, "{:#?}", net.warnings);
+    assert_eq!(net.base_frequency(), 60.0, "{:#?}", net.warnings);
 
     // The phase codes stated as text are read: no element defaults to ABC.
     assert!(
@@ -2569,7 +2800,7 @@ fn an_adms_feeder_maps_customers_generation_and_supply() {
 
     // Every assumption is a finding, and the groupings are context.
     for expected in [
-        "50 Hz is assumed for the CIM16 namespace",
+        "no BaseFrequency states a frequency; 60 Hz is assumed",
         "places the ideal source `source` there at their rated 400 V",
         "no sedms:UsagePoint.q; 0 is used",
     ] {
@@ -2593,11 +2824,13 @@ fn an_adms_feeder_maps_customers_generation_and_supply() {
 }
 
 #[test]
-fn an_adms_feeder_converts_to_every_distribution_format() {
-    // Once in the multiconductor model, the export writes as every
-    // distribution format through the shared writers: no target needs a
-    // bridge of its own.
-    let net = parse_str(&adms_feeder(), "cim-dist").unwrap();
+fn an_adms_feeder_converts_to_dss_pmd_bmopf_and_cim() {
+    // Only the explicit BaseFrequency selects a 50 Hz case.
+    let text = adms_feeder().replace(
+        "</rdf:RDF>",
+        r#"<cim:BaseFrequency rdf:ID="_f"><cim:BaseFrequency.frequency>50</cim:BaseFrequency.frequency></cim:BaseFrequency></rdf:RDF>"#,
+    );
+    let net = parse_str(&text, "cim-dist").unwrap();
     for (target, token) in [
         (DistTargetFormat::Dss, "dss"),
         (DistTargetFormat::PmdJson, "pmd-json"),
@@ -2707,4 +2940,108 @@ fn an_adms_layout_locates_buses_and_routes_segments() {
             net.warnings
         );
     }
+}
+
+#[test]
+fn cim_drops_a_zero_sequence_only_coupled_shunt() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "zero_seq_only",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![vec![-5.1667; 3]; 3],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::CimDist);
+    assert!(
+        findings(&out.warnings, "EMIT.CIM_DIST.RECORD_DROPPED")
+            .iter()
+            .any(|finding| finding.contains("zero_seq_only")
+                && finding.contains("zero-sequence-only")
+                && finding.contains("positive sequence")),
+        "{:#?}",
+        out.warnings
+    );
+    assert!(!out.text.contains("zero_seq_only"), "{}", out.text);
+    assert!(!out.text.contains("LinearShuntCompensatorPhase"));
+}
+
+#[test]
+fn cim_writes_coupled_shunts_with_their_positive_sequence_equivalent() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "coupled",
+        "bus",
+        terminals,
+        vec![
+            vec![4.0, 1.0, 1.0],
+            vec![1.0, 4.0, 1.0],
+            vec![1.0, 1.0, 4.0],
+        ],
+        vec![
+            vec![2.0, 0.5, 0.5],
+            vec![0.5, 2.0, 0.5],
+            vec![0.5, 0.5, 2.0],
+        ],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::CimDist);
+    assert!(
+        findings(&out.warnings, "EMIT.CIM_DIST.VALUE_COLLAPSED")
+            .iter()
+            .any(|finding| finding.contains("positive-sequence equivalents")),
+        "{:#?}",
+        out.warnings
+    );
+    let back = parse_str(&out.text, "cim-dist").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    let shunt = &back.shunts()[0];
+    for (i, g_row) in shunt.g.iter().enumerate() {
+        let b_row = &shunt.b[i];
+        assert!(close(g_row[i], 3.0));
+        assert!(close(b_row[i], 1.5));
+        for (j, (g, b)) in g_row.iter().zip(b_row).enumerate() {
+            if i != j {
+                assert_eq!(*g, 0.0);
+                assert_eq!(*b, 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn cim_drops_a_coupled_delta_shunt_without_a_balanced_delta_representation() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    let mut shunt = DistShunt::new(
+        "unrepresentable_delta",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![
+            vec![2.0, -0.5, -0.5],
+            vec![-0.5, 2.0, -0.5],
+            vec![-0.5, -0.5, 2.0],
+        ],
+    );
+    shunt.extras.insert("conn".into(), "delta".into());
+    net.shunts_mut().push(shunt);
+
+    let out = emit_value(&net, DistTargetFormat::CimDist);
+    assert!(
+        findings(&out.warnings, "EMIT.CIM_DIST.RECORD_DROPPED")
+            .iter()
+            .any(|finding| {
+                finding.contains("unrepresentable_delta") && finding.contains("coupled delta")
+            }),
+        "{:#?}",
+        out.warnings
+    );
+    assert!(!out.text.contains("unrepresentable_delta"), "{}", out.text);
 }

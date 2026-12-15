@@ -12,8 +12,11 @@
 //! Indices narrow to `i32` to match SciPy's default index width.
 //! `coo_triplets` checks the bound before conversion.
 
+mod collection;
+
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -25,7 +28,7 @@ use sprs::CsMat;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use powerio::{BalancedNetwork, BranchSusceptanceFormula, PwdDisplay};
+use powerio::{BalancedNetwork, BranchSusceptanceFormula};
 use powerio_matrix::matrix::{
     BuildOptions, Scheme, SensitivityOptions, SensitivitySolver, calc_adjacency_matrix,
     calc_admittance_matrix, calc_bdoubleprime_matrix, calc_bprime_matrix, calc_lacpf_matrix,
@@ -43,6 +46,8 @@ pub mod codes {
     powerio_core::diagnostic_codes! {
         BIND_PY_PANIC = "BIND.PY.PANIC", Error,
             "a panic was caught at the Python boundary and did not cross it", category = Data;
+        BIND_PY_SIMAUTO = "BIND.PY.SIMAUTO", Error,
+            "PowerWorld Simulator's SimAuto server is absent or refused a step of a .pwb write", category = Output;
     }
 }
 
@@ -165,7 +170,8 @@ fn parse_formula(s: &str) -> PyResult<BranchSusceptanceFormula> {
     BranchSusceptanceFormula::from_formula_name(s).ok_or_else(|| {
         PyValueError::new_err(format!(
             "unknown branch susceptance formula {s:?}; expected \
-             'series_susceptance', 'tap_adjusted_reactance', or 'reactance_only'"
+             'series_susceptance', 'tap_adjusted_reactance', 'reactance_only', \
+             'tap_adjusted_series_susceptance', or 'series_susceptance_no_phase_shift'"
         ))
     })
 }
@@ -218,6 +224,7 @@ fn emit_result_to_py<'py>(
         .iter()
         .map(PyDiagnostic::from)
         .collect();
+    let element_map = result.element_map().map(powerio_core::ElementMap::to_json);
     let artifacts = PyList::empty(py);
     match result.into_output() {
         powerio_core::EmittedOutput::Memory {
@@ -266,6 +273,7 @@ fn emit_result_to_py<'py>(
     output.set_item("layout", layout)?;
     output.set_item("fidelity", fidelity)?;
     output.set_item("diagnostics", diagnostics)?;
+    output.set_item("element_map", element_map)?;
     Ok(output)
 }
 
@@ -357,21 +365,25 @@ fn build_options(
 /// (pure Python) wraps this: the IO getters and topology methods delegate
 /// straight to it, and the matrix methods turn its COO tuples into scipy.
 ///
-/// The derived [`IndexCore`] is built once and cached alongside `inner`, so the
-/// matrix calculations and topology getters reuse it instead of rebuilding the
-/// bus-id map per call.
+/// The derived [`IndexCore`] is built on the first matrix or topology query and
+/// cached alongside the immutable network. Metadata and table queries do not
+/// allocate the bus-id map or per-bus analysis vectors.
 #[pyclass(name = "_BalancedNetwork", module = "powerio._powerio")]
 pub struct PyBalancedNetwork {
     /// The parsed module: the typed network plus retained source and the
     /// reader's findings. Same format writes echo the retained bytes exactly;
     /// a handle built from a bare network writes canonically.
     module: powerio_core::PioModule<BalancedNetwork>,
-    core: IndexCore,
+    core: OnceLock<IndexCore>,
 }
 
 impl PyBalancedNetwork {
     fn inner(&self) -> &BalancedNetwork {
         self.module.value()
+    }
+
+    fn core(&self) -> &IndexCore {
+        self.core.get_or_init(|| IndexCore::build(self.inner()))
     }
 
     fn diagnostics(&self) -> &[powerio_core::Diagnostic] {
@@ -391,6 +403,51 @@ impl PyBalancedNetwork {
 /// Private transport for the Python SincalReadOptions fields.
 type SincalBalancedSelection = (Option<i64>, Option<f64>, Option<String>);
 type SincalSelection = (Option<i64>, Option<f64>, Option<String>, bool);
+/// Private transport for the OpenDSS limits: include bytes, properties.
+type DssLimits = (Option<usize>, Option<usize>);
+
+fn apply_dss_limits(options: &mut powerio::ParseOptions, limits: Option<DssLimits>) {
+    let Some((include_bytes, properties)) = limits else {
+        return;
+    };
+    let mut limits = powerio_dist::DssReadLimits::default();
+    if let Some(bytes) = include_bytes {
+        limits = limits.max_include_bytes(bytes);
+    }
+    if let Some(count) = properties {
+        limits = limits.max_properties(count);
+    }
+    options.dss_limits = Some(limits);
+}
+
+fn dss_simulation_import_options(
+    override_controls_off: bool,
+    load_law_policy: &str,
+    limits: Option<DssLimits>,
+) -> PyResult<powerio::DssSimulationImportOptions> {
+    let policy = match load_law_policy {
+        "qualified_dss_subset" => powerio::LoadLawQualificationPolicy::QualifiedDssSubset,
+        "native_solver_laws" => powerio::LoadLawQualificationPolicy::NativeSolverLaws,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown load_law_policy `{other}`; expected `qualified_dss_subset` or `native_solver_laws`"
+            )));
+        }
+    };
+    let mut read_limits = powerio_dist::DssReadLimits::default();
+    if let Some((include_bytes, properties)) = limits {
+        if let Some(bytes) = include_bytes {
+            read_limits = read_limits.max_include_bytes(bytes);
+        }
+        if let Some(count) = properties {
+            read_limits = read_limits.max_properties(count);
+        }
+    }
+    Ok(powerio::DssSimulationImportOptions::default()
+        .with_controls_off_override(override_controls_off)
+        .with_load_law_policy(policy)
+        .with_read_limits(read_limits))
+}
 
 fn parse_options(
     format: Option<&str>,
@@ -469,11 +526,13 @@ fn ensure_line_classification(network: &BalancedNetwork) -> PyResult<()> {
     Ok(())
 }
 
-/// Wrap a parsed module as a `PyBalancedNetwork`, building the index core once
-/// and keeping the reader's findings on the handle.
+/// Wrap a parsed module as a `PyBalancedNetwork`, retaining the reader's findings
+/// and deferring the derived analysis index until a query needs it.
 fn case_from_module(module: powerio_core::PioModule<BalancedNetwork>) -> PyBalancedNetwork {
-    let core = IndexCore::build(module.value());
-    PyBalancedNetwork { core, module }
+    PyBalancedNetwork {
+        core: OnceLock::new(),
+        module,
+    }
 }
 
 /// Wrap a bare network with findings: derived handles carry no retained
@@ -489,24 +548,6 @@ fn case_from_parts(
         let _ = module.add_diagnostic(diagnostic);
     }
     case_from_module(module)
-}
-
-fn pwd_display_to_dict<'py>(py: Python<'py>, display: &PwdDisplay) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("canvas_width", display.canvas_width)?;
-    d.set_item("canvas_height", display.canvas_height)?;
-    d.set_item("stamp", display.stamp)?;
-    let mut rows = Vec::with_capacity(display.substations.len());
-    for substation in &display.substations {
-        let row = PyDict::new(py);
-        row.set_item("number", substation.number)?;
-        row.set_item("name", &substation.name)?;
-        row.set_item("x", substation.x)?;
-        row.set_item("y", substation.y)?;
-        rows.push(row);
-    }
-    d.set_item("substations", PyList::new(py, rows)?)?;
-    Ok(d)
 }
 
 fn active_power_control_to_py<'py>(
@@ -724,20 +765,20 @@ impl PyBalancedNetwork {
 
     #[getter]
     fn is_radial(&self) -> bool {
-        IndexedNetwork::with_core(self.inner(), &self.core).is_radial()
+        IndexedNetwork::with_core(self.inner(), self.core()).is_radial()
     }
 
     /// The number of connected components, in power system terminology.
     #[getter]
     fn n_islands(&self) -> usize {
-        IndexedNetwork::with_core(self.inner(), &self.core).calc_island_count()
+        IndexedNetwork::with_core(self.inner(), self.core()).calc_island_count()
     }
 
     /// Dense `[0, n)` index of the single reference bus. Raises if not exactly
     /// one reference bus is present; for the multi-reference case use
     /// :meth:`reference_bus_indices`.
     fn reference_bus_index(&self) -> PyResult<usize> {
-        IndexedNetwork::with_core(self.inner(), &self.core)
+        IndexedNetwork::with_core(self.inner(), self.core())
             .reference_bus_index()
             .map_err(core_pyerr)
     }
@@ -746,7 +787,7 @@ impl PyBalancedNetwork {
     /// empty (no reference) or hold several (a slack per island, or a normalized
     /// case that kept the file's multiple references).
     fn reference_bus_indices(&self) -> Vec<usize> {
-        IndexedNetwork::with_core(self.inner(), &self.core).reference_bus_indices()
+        IndexedNetwork::with_core(self.inner(), self.core()).reference_bus_indices()
     }
 
     // --- tables (the format-neutral BalancedNetwork, as dict rows) --------------
@@ -958,7 +999,7 @@ impl PyBalancedNetwork {
     }
 
     fn calc_connectivity_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let r = IndexedNetwork::with_core(self.inner(), &self.core).calc_connectivity_report();
+        let r = IndexedNetwork::with_core(self.inner(), self.core()).calc_connectivity_report();
         let d = PyDict::new(py);
         d.set_item("n_buses", r.n_buses)?;
         d.set_item("n_branches_in_service", r.n_branches_in_service)?;
@@ -1227,7 +1268,7 @@ impl PyBalancedNetwork {
             skip_zero_impedance,
             ..BuildOptions::default()
         };
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let m = calc_bprime_matrix(&view, &opts).map_err(to_pyerr)?;
         coo_triplets(py, &m)
     }
@@ -1352,7 +1393,7 @@ impl PyBalancedNetwork {
         zero_resistance: bool,
         skip_zero_impedance: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let mut skipped = Vec::new();
         let mut branch_ids = Vec::new();
         for (row, branch) in view.in_service_branches() {
@@ -1429,7 +1470,7 @@ impl PyBalancedNetwork {
             skip_zero_impedance,
             ..BuildOptions::default()
         };
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let m = calc_bdoubleprime_matrix(&view, &opts).map_err(to_pyerr)?;
         coo_triplets(py, &m)
     }
@@ -1449,13 +1490,13 @@ impl PyBalancedNetwork {
             include_shifts,
             skip_zero_impedance,
         );
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let m = calc_lacpf_matrix(&view, &opts).map_err(to_pyerr)?;
         coo_triplets(py, &m)
     }
 
     fn adjacency<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let m = calc_adjacency_matrix(&view).map_err(to_pyerr)?;
         coo_triplets(py, &m)
     }
@@ -1476,7 +1517,7 @@ impl PyBalancedNetwork {
             include_shifts,
             skip_zero_impedance,
         );
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let yb = calc_admittance_matrix(&view, &opts).map_err(to_pyerr)?;
         let g = coo_triplets(py, &yb.g)?;
         let b = coo_triplets(py, &yb.b)?;
@@ -1491,7 +1532,7 @@ impl PyBalancedNetwork {
         solver: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let opts = sensitivity_options(formula, solver)?;
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let m = calc_ptdf_lodf_with_options(&view, &opts).map_err(to_pyerr)?;
         coo_triplets(py, &m.ptdf)
     }
@@ -1504,7 +1545,7 @@ impl PyBalancedNetwork {
         solver: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let opts = sensitivity_options(formula, solver)?;
-        let view = IndexedNetwork::with_core(self.inner(), &self.core);
+        let view = IndexedNetwork::with_core(self.inner(), self.core());
         let m = calc_ptdf_lodf_with_options(&view, &opts).map_err(to_pyerr)?;
         coo_triplets(py, &m.lodf)
     }
@@ -1610,31 +1651,6 @@ impl PyBalancedNetwork {
     }
 }
 
-/// Parse a display file from a path, inferring the format from the extension
-/// unless `from_` is given. Returns `(kind, payload)`.
-#[pyfunction]
-#[pyo3(signature = (path, from_=None))]
-fn parse_display<'py>(
-    py: Python<'py>,
-    path: &str,
-    from_: Option<&str>,
-) -> PyResult<Bound<'py, PyAny>> {
-    if let Some(from_) = from_
-        && !matches!(
-            from_.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
-            "pwd" | "powerworldpwd" | "powerworlddisplay"
-        )
-    {
-        return Err(PowerIOError::new_err(format!(
-            "unsupported display format: {from_}"
-        )));
-    }
-    let display = powerio_tx::format::powerworld::__parse_pwd_file(std::path::Path::new(path))
-        .map_err(core_pyerr)?;
-    let payload = pwd_display_to_dict(py, &display)?;
-    Ok(("powerworld", payload).into_pyobject(py)?.into_any())
-}
-
 /// Low-level handle around a parsed multiconductor distribution network in
 /// wire coordinates (OpenDSS, PMD ENGINEERING JSON, BMOPF JSON). The
 /// user-facing `powerio.dist.MulticonductorNetwork` wraps it.
@@ -1670,8 +1686,8 @@ impl PyMulticonductorNetwork {
     }
 
     /// Format the case was parsed from (`dss`, `pmd-json`, `pmd-math-json`,
-    /// `bmopf-json`, `ravens-json`, `cim-dist`); `None` for a network built
-    /// in code.
+    /// `bmopf-json`, `ravens-json`, `cim-dist`, `pandapower-json`); `None` for
+    /// a network built in code.
     fn source_format(&self) -> Option<&'static str> {
         self.inner().source_format().map(|f| f.name())
     }
@@ -1864,19 +1880,85 @@ fn json_value_to_py<'py>(
     })
 }
 
-/// Return one serialized model field. The concrete helpers below keep the
-/// serde trait out of this crate's public dependency list.
-fn serialized_value_field_to_py<'py>(
+/// One table, serialized twice. JSON has no infinity: `spelled` writes a
+/// nonfinite float as the network's `"Infinity"`, `"-Infinity"`, or `"NaN"`,
+/// and `plain` writes it as `null`. A spelling that is `null` in `plain` was a
+/// float and reaches Python as one; text that reads the same stays text.
+struct TableJson {
+    spelled: serde_json::Value,
+    plain: serde_json::Value,
+}
+
+impl TableJson {
+    /// Python exposes physical table rows, not the tagged IR record: each
+    /// `{"type": tag, "value": row}` becomes its row.
+    fn untag_rows(&mut self, tag: &str) {
+        for value in [&mut self.spelled, &mut self.plain] {
+            for row in value.as_array_mut().into_iter().flatten() {
+                if row.get("type").and_then(serde_json::Value::as_str) == Some(tag) {
+                    *row = row.get_mut("value").expect("tagged row body").take();
+                }
+            }
+        }
+    }
+
+    fn into_py<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        table_json_to_py(py, &self.spelled, &self.plain)
+    }
+}
+
+/// Materialize only the requested table. Serializing the entire network both
+/// scales with unrelated tables and exposes durable IR wrappers that are not
+/// part of Python's physical row interface.
+fn table_json<T: serde::Serialize + ?Sized>(table: &T) -> PyResult<TableJson> {
+    Ok(TableJson {
+        spelled: table
+            .serialize(powerio_core::__implementation::nonfinite::NonFiniteSer(
+                serde_json::value::Serializer,
+            ))
+            .map_err(serialize_pyerr)?,
+        plain: serde_json::to_value(table).map_err(serialize_pyerr)?,
+    })
+}
+
+/// [`json_value_to_py`] over the two serializations in a [`TableJson`].
+fn table_json_to_py<'py>(
     py: Python<'py>,
-    value: serde_json::Value,
-    field: &str,
+    spelled: &serde_json::Value,
+    plain: &serde_json::Value,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let field_value = value.get(field).ok_or_else(|| {
-        PowerIOError::new_err(format!(
-            "the native model serialization has no {field:?} field"
-        ))
-    })?;
-    json_value_to_py(py, field_value)
+    use powerio_core::__implementation::nonfinite::{INFINITY, NAN, NEG_INFINITY};
+    use serde_json::Value as J;
+    match (spelled, plain) {
+        (J::String(text), J::Null) => {
+            let value = match text.as_str() {
+                INFINITY => f64::INFINITY,
+                NEG_INFINITY => f64::NEG_INFINITY,
+                NAN => f64::NAN,
+                _ => return json_value_to_py(py, spelled),
+            };
+            Ok(value.into_pyobject(py)?.into_any())
+        }
+        (J::Array(items), J::Array(plain)) if items.len() == plain.len() => {
+            let mut out = Vec::with_capacity(items.len());
+            for (item, plain) in items.iter().zip(plain) {
+                out.push(table_json_to_py(py, item, plain)?);
+            }
+            Ok(PyList::new(py, out)?.into_any())
+        }
+        (J::Object(map), J::Object(plain)) => {
+            let dict = PyDict::new(py);
+            for (key, value) in map {
+                let item = match plain.get(key) {
+                    Some(plain) => table_json_to_py(py, value, plain)?,
+                    None => json_value_to_py(py, value)?,
+                };
+                dict.set_item(key, item)?;
+            }
+            Ok(dict.into_any())
+        }
+        _ => json_value_to_py(py, spelled),
+    }
 }
 
 /// Return one balanced model field through that model's own serde surface.
@@ -1885,28 +1967,25 @@ fn balanced_field_to_py<'py>(
     model: &BalancedNetwork,
     field: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut value = serde_json::to_value(model).map_err(serialize_pyerr)?;
-    // Python exposes physical table rows, not the tagged IR representation.
+    let mut table = match field {
+        "static_var_compensators" => table_json(model.static_var_compensators()),
+        "storage" => table_json(model.storage()),
+        "hvdc" => table_json(model.hvdc()),
+        "transformers_3w" => table_json(model.transformers_3w()),
+        "areas" => table_json(model.areas()),
+        _ => {
+            return Err(PowerIOError::new_err(format!(
+                "unknown balanced table {field:?}"
+            )));
+        }
+    }?;
     // Partial three-winding transformers keep the same dictionary fields as
     // ordinary transformers even though their durable IR must fail closed in
     // older readers that do not implement per-winding status.
-    if field == "transformers_3w"
-        && let Some(rows) = value
-            .get_mut(field)
-            .and_then(serde_json::Value::as_array_mut)
-    {
-        for row in rows {
-            if row.get("type").and_then(serde_json::Value::as_str)
-                == Some("powerio.PartialTransformer3W")
-            {
-                *row = row
-                    .get_mut("value")
-                    .expect("partial transformer body")
-                    .take();
-            }
-        }
+    if field == "transformers_3w" {
+        table.untag_rows("powerio.PartialTransformer3W");
     }
-    serialized_value_field_to_py(py, value, field)
+    table.into_py(py)
 }
 
 /// Return one multiconductor model field through that model's own serde
@@ -1916,29 +1995,32 @@ fn dist_field_to_py<'py>(
     model: &powerio_dist::MulticonductorNetwork,
     field: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut value = serde_json::to_value(model).map_err(serialize_pyerr)?;
-    // Python exposes physical source rows, not the tagged IR record: a
-    // referenced source keeps every earth-referenced field and adds
-    // `reference_terminal`, so `row["name"]` reads the same for both.
-    if field == "sources"
-        && let Some(rows) = value
-            .get_mut(field)
-            .and_then(serde_json::Value::as_array_mut)
-    {
-        for row in rows {
-            if row.get("type").and_then(serde_json::Value::as_str)
-                == Some("powerio.ReferencedVoltageSource")
-            {
-                *row = row.get_mut("value").expect("referenced source body").take();
-            }
+    let mut table = match field {
+        "buses" => table_json(model.buses()),
+        "linecodes" => table_json(model.line_codes()),
+        "lines" => table_json(model.lines()),
+        "switches" => table_json(model.switches()),
+        "transformers" => table_json(model.transformers()),
+        "loads" => table_json(model.loads()),
+        "generators" => table_json(model.generators()),
+        "ibrs" => table_json(model.ibrs()),
+        "control_profiles" => table_json(model.control_profiles()),
+        "shunts" => table_json(model.shunts()),
+        "capacitors" => table_json(model.capacitors()),
+        "sources" => table_json(model.sources()),
+        "untyped" => table_json(model.untyped_objects()),
+        _ => {
+            return Err(PowerIOError::new_err(format!(
+                "unknown multiconductor table {field:?}"
+            )));
         }
+    }?;
+    // A referenced source keeps every earth-referenced field and adds
+    // `reference_terminal`, so `row["name"]` reads the same for both.
+    if field == "sources" {
+        table.untag_rows("powerio.ReferencedVoltageSource");
     }
-    // These tables omit their JSON key when empty. The Python table surface
-    // still returns an empty list so every declared table is always readable.
-    if value.get(field).is_none() && matches!(field, "ibrs" | "control_profiles" | "capacitors") {
-        return Ok(PyList::empty(py).into_any());
-    }
-    serialized_value_field_to_py(py, value, field)
+    table.into_py(py)
 }
 
 /// [`json_value_to_py`] for a JSON object, kept separate so a diagnostic's
@@ -1958,13 +2040,7 @@ fn json_map_to_py<'py>(
 /// `powerio_core::SourceSpan`. `source` is the source ID string, not the
 /// bytes themselves; a caller resolves it against the owning module's
 /// sources.
-#[pyclass(
-    name = "SourceSpan",
-    module = "powerio._powerio",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
+#[pyclass(name = "SourceSpan", module = "powerio._powerio", frozen, eq)]
 #[derive(Clone, PartialEq)]
 struct PySourceSpan {
     source: String,
@@ -2343,17 +2419,10 @@ fn versions_json() -> PyResult<String> {
 }
 
 fn powerio_dist_bmopf_schema() -> &'static str {
-    powerio_dist::BMOPF_SCHEMA_VERSION
+    powerio_dist::BMOPF_SCHEMA_ID
 }
 
-#[pyclass(
-    name = "ComponentId",
-    module = "powerio._powerio",
-    frozen,
-    eq,
-    hash,
-    skip_from_py_object
-)]
+#[pyclass(name = "ComponentId", module = "powerio._powerio", frozen, eq, hash)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PyComponentId {
     inner: powerio_core::ComponentId,
@@ -2396,8 +2465,7 @@ macro_rules! scuc_scalar_record {
         #[pyclass(
             name = $python_name,
             module = "powerio._powerio",
-            frozen,
-            skip_from_py_object
+            frozen
         )]
         #[derive(Clone)]
         struct $py_type {
@@ -2502,12 +2570,7 @@ scuc_scalar_record!(
     }
 );
 
-#[pyclass(
-    name = "ScucReactiveCapability",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucReactiveCapability", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucReactiveCapability {
     kind: &'static str,
@@ -2613,12 +2676,7 @@ impl From<&powerio_prob::ScucReactiveCapability> for PyScucReactiveCapability {
     }
 }
 
-#[pyclass(
-    name = "ScucDevicePeriod",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucDevicePeriod", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucDevicePeriod {
     inner: powerio_prob::ScucDevicePeriod,
@@ -2681,12 +2739,7 @@ impl From<&powerio_prob::ScucDevicePeriod> for PyScucDevicePeriod {
     }
 }
 
-#[pyclass(
-    name = "ScucDevice",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucDevice", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucDevice {
     inner: powerio_prob::ScucDevice,
@@ -2818,12 +2871,7 @@ impl From<&powerio_prob::ScucDevice> for PyScucDevice {
     }
 }
 
-#[pyclass(
-    name = "ScucShunt",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucShunt", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucShunt {
     inner: powerio_prob::ScucShunt,
@@ -2872,12 +2920,7 @@ impl From<&powerio_prob::ScucShunt> for PyScucShunt {
     }
 }
 
-#[pyclass(
-    name = "ScucBranchSwitchingCost",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucBranchSwitchingCost", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucBranchSwitchingCost {
     inner: powerio_prob::ScucBranchSwitchingCost,
@@ -2911,12 +2954,7 @@ impl From<&powerio_prob::ScucBranchSwitchingCost> for PyScucBranchSwitchingCost 
     }
 }
 
-#[pyclass(
-    name = "ScucTransformerControl",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucTransformerControl", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucTransformerControl {
     inner: powerio_prob::ScucTransformerControl,
@@ -2995,12 +3033,7 @@ fn nested_bool_tuple<'py>(py: Python<'py>, values: &[Vec<bool>]) -> PyResult<Bou
     PyTuple::new(py, rows)
 }
 
-#[pyclass(
-    name = "ScucActiveReserveZone",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucActiveReserveZone", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucActiveReserveZone {
     inner: powerio_prob::ScucActiveReserveZone,
@@ -3089,12 +3122,7 @@ impl From<&powerio_prob::ScucActiveReserveZone> for PyScucActiveReserveZone {
     }
 }
 
-#[pyclass(
-    name = "ScucReactiveReserveZone",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucReactiveReserveZone", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucReactiveReserveZone {
     inner: powerio_prob::ScucReactiveReserveZone,
@@ -3143,12 +3171,7 @@ impl From<&powerio_prob::ScucReactiveReserveZone> for PyScucReactiveReserveZone 
     }
 }
 
-#[pyclass(
-    name = "ScucContingency",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucContingency", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucContingency {
     inner: powerio_prob::ScucContingency,
@@ -3177,12 +3200,7 @@ impl From<&powerio_prob::ScucContingency> for PyScucContingency {
     }
 }
 
-#[pyclass(
-    name = "ScucInputs",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucInputs", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucInputs {
     inner: powerio_prob::ScucInputs,
@@ -3263,12 +3281,7 @@ impl PyScucInputs {
     }
 }
 
-#[pyclass(
-    name = "Residuals",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "Residuals", module = "powerio._powerio", frozen)]
 #[derive(Clone, Copy)]
 struct PyResiduals {
     inner: powerio_prob::Residuals,
@@ -3287,12 +3300,7 @@ impl PyResiduals {
     }
 }
 
-#[pyclass(
-    name = "ScucNetworkOutputs",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucNetworkOutputs", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucNetworkOutputs {
     inner: powerio_prob::ScucNetworkOutputs,
@@ -3326,12 +3334,7 @@ nested_output_methods!(
     dc_line_qdc_to => nested_f64_tuple,
 );
 
-#[pyclass(
-    name = "ScucDeviceOutputs",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ScucDeviceOutputs", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyScucDeviceOutputs {
     inner: powerio_prob::ScucDeviceOutputs,
@@ -3356,12 +3359,7 @@ nested_output_methods!(
     q_res_down => nested_f64_tuple,
 );
 
-#[pyclass(
-    name = "ActivePower",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ActivePower", module = "powerio._powerio", frozen)]
 #[derive(Clone, Copy)]
 struct PyActivePower {
     inner: powerio_prob::ActivePower,
@@ -3402,12 +3400,7 @@ impl PyActivePower {
     }
 }
 
-#[pyclass(
-    name = "ReactivePower",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ReactivePower", module = "powerio._powerio", frozen)]
 #[derive(Clone, Copy)]
 struct PyReactivePower {
     inner: powerio_prob::ReactivePower,
@@ -3448,12 +3441,7 @@ impl PyReactivePower {
     }
 }
 
-#[pyclass(
-    name = "ApparentPower",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "ApparentPower", module = "powerio._powerio", frozen)]
 #[derive(Clone, Copy)]
 struct PyApparentPower {
     inner: powerio_prob::ApparentPower,
@@ -3511,12 +3499,7 @@ fn operating_update_field(update: &powerio_prob::OperatingPointUpdate) -> &'stat
     }
 }
 
-#[pyclass(
-    name = "OperatingPointUpdate",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "OperatingPointUpdate", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyOperatingPointUpdate {
     inner: powerio_prob::OperatingPointUpdate,
@@ -3658,12 +3641,7 @@ impl PyOperatingPointUpdate {
     }
 }
 
-#[pyclass(
-    name = "NetworkUpdate",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "NetworkUpdate", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyNetworkUpdate {
     inner: powerio_prob::NetworkUpdate,
@@ -3700,12 +3678,7 @@ impl PyNetworkUpdate {
     }
 }
 
-#[pyclass(
-    name = "CalculationUpdate",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "CalculationUpdate", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyCalculationUpdate {
     inner: powerio_prob::CalculationUpdate,
@@ -3762,12 +3735,7 @@ fn updated_field_name(field: powerio_prob::UpdatedField) -> &'static str {
     }
 }
 
-#[pyclass(
-    name = "UpdateChange",
-    module = "powerio._powerio",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "UpdateChange", module = "powerio._powerio", frozen)]
 #[derive(Clone)]
 struct PyUpdateChange {
     component_id: powerio_core::ComponentId,
@@ -3972,6 +3940,7 @@ impl PyPioModule {
         match value {
             powerio::PioValue::McAcPfInstance(instance) => Ok(instance.network()),
             powerio::PioValue::McAcOpfInstance(instance) => Ok(instance.network()),
+            powerio::PioValue::McSequentialSimulation(sim) => Ok(sim.network()),
             powerio::PioValue::LinDist3FlowPfInstance(instance) => Ok(instance.network()),
             powerio::PioValue::LinDist3FlowOpfInstance(instance) => Ok(instance.network()),
             powerio::PioValue::McAcPfSolution(solution) => Ok(solution.network()),
@@ -3980,6 +3949,16 @@ impl PyPioModule {
             powerio::PioValue::LinDist3FlowOpfSolution(solution) => Ok(solution.network()),
             other => Err(PyTypeError::new_err(format!(
                 "{} does not contain a multiconductor calculation",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn mc_sequential_simulation(&self) -> PyResult<&powerio::McSequentialSimulation> {
+        match &self.module()?.value() {
+            powerio::PioValue::McSequentialSimulation(sim) => Ok(sim),
+            other => Err(PyTypeError::new_err(format!(
+                "{} is not powerio.McSequentialSimulation",
                 other.type_name()
             ))),
         }
@@ -4302,6 +4281,37 @@ impl PyPioModule {
         })
     }
 
+    /// The namespaces of the extensions this module carries, in key order.
+    #[getter]
+    fn _extension_keys(&self) -> PyResult<Vec<String>> {
+        Ok(self.module()?.extensions().keys().cloned().collect())
+    }
+
+    /// One extension as JSON text, or `None` when the module has none under
+    /// `namespace`. Reading a key never serializes the value or the rest of
+    /// the module.
+    fn _extension_json(&self, namespace: &str) -> PyResult<Option<String>> {
+        self.module()?
+            .extensions()
+            .get(namespace)
+            .map(|value| serde_json::to_string(value).map_err(serialize_pyerr))
+            .transpose()
+    }
+
+    /// A copy of this module with `text`, a JSON document, stored under
+    /// `namespace`, replacing an extension already there. The copy keeps the
+    /// value, diagnostics, sources, and history; the original is unchanged.
+    fn _with_extension_json(&self, namespace: &str, text: &str) -> PyResult<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(serialize_pyerr)?;
+        let mut module = self.module()?.clone();
+        module
+            .insert_extension(namespace, value)
+            .map_err(|error| core_error_pyerr(&error))?;
+        Ok(Self {
+            module: Some(module),
+        })
+    }
+
     /// Construct one typed time series from owner rooted PowerIO values.
     #[staticmethod]
     fn _from_time_series(
@@ -4409,18 +4419,20 @@ impl PyPioModule {
 
     /// Private path acquisition used by the public `parse` function.
     #[staticmethod]
-    #[pyo3(signature = (path, format=None, sincal=None, acquisition_root=None, sincal_balanced=None))]
+    #[pyo3(signature = (path, format=None, sincal=None, acquisition_root=None, sincal_balanced=None, dss_limits=None))]
     fn _parse_path(
         path: &str,
         format: Option<&str>,
         sincal: Option<SincalSelection>,
         acquisition_root: Option<&str>,
         sincal_balanced: Option<SincalBalancedSelection>,
+        dss_limits: Option<DssLimits>,
     ) -> PyResult<Self> {
         let source = powerio_core::Source::open(Path::new(path))
             .map_err(|error| core_open_pyerr(Path::new(path), &error))?;
         let mut options = parse_options(format, sincal, sincal_balanced)?;
         options.acquisition_root = acquisition_root.map(std::path::PathBuf::from);
+        apply_dss_limits(&mut options, dss_limits);
         powerio::parse_with_options(source, &options)
             .map(|module| Self {
                 module: Some(module),
@@ -4430,7 +4442,7 @@ impl PyPioModule {
 
     /// Private memory acquisition used for bytes-like and file-like sources.
     #[staticmethod]
-    #[pyo3(signature = (data, name, format=None, sincal=None, named_buffers=None, sincal_balanced=None))]
+    #[pyo3(signature = (data, name, format=None, sincal=None, named_buffers=None, sincal_balanced=None, dss_limits=None))]
     fn _parse_memory(
         data: &[u8],
         name: &str,
@@ -4438,6 +4450,7 @@ impl PyPioModule {
         sincal: Option<SincalSelection>,
         named_buffers: Option<Vec<(String, Vec<u8>)>>,
         sincal_balanced: Option<SincalBalancedSelection>,
+        dss_limits: Option<DssLimits>,
     ) -> PyResult<Self> {
         let mut source = powerio_core::Source::from_memory(name, data.to_vec())
             .map_err(|error| core_error_pyerr(&error))?;
@@ -4446,9 +4459,62 @@ impl PyPioModule {
                 .with_named_buffer(name, bytes)
                 .map_err(|error| core_error_pyerr(&error))?;
         }
-        powerio::parse_with_options(source, &parse_options(format, sincal, sincal_balanced)?)
+        let mut options = parse_options(format, sincal, sincal_balanced)?;
+        apply_dss_limits(&mut options, dss_limits);
+        powerio::parse_with_options(source, &options)
             .map(|module| Self {
                 module: Some(module),
+            })
+            .map_err(|error| core_error_pyerr(&error))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (path, override_controls_off=false, load_law_policy="qualified_dss_subset", acquisition_root=None, dss_limits=None))]
+    fn _import_dss_simulation_path(
+        path: &str,
+        override_controls_off: bool,
+        load_law_policy: &str,
+        acquisition_root: Option<&str>,
+        dss_limits: Option<DssLimits>,
+    ) -> PyResult<Self> {
+        let mut source = powerio_core::Source::open(Path::new(path))
+            .map_err(|error| core_open_pyerr(Path::new(path), &error))?;
+        if let Some(root) = acquisition_root {
+            source = source
+                .with_acquisition_root(std::path::PathBuf::from(root))
+                .map_err(|error| core_error_pyerr(&error))?;
+        }
+        let options =
+            dss_simulation_import_options(override_controls_off, load_law_policy, dss_limits)?;
+        powerio::import_dss_sequential_simulation_with_options(source, &options)
+            .map(|module| Self {
+                module: Some(module.map_value(powerio::PioValue::McSequentialSimulation)),
+            })
+            .map_err(|error| core_error_pyerr(&error))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (data, name, override_controls_off=false, load_law_policy="qualified_dss_subset", named_buffers=None, dss_limits=None))]
+    fn _import_dss_simulation_memory(
+        data: &[u8],
+        name: &str,
+        override_controls_off: bool,
+        load_law_policy: &str,
+        named_buffers: Option<Vec<(String, Vec<u8>)>>,
+        dss_limits: Option<DssLimits>,
+    ) -> PyResult<Self> {
+        let mut source = powerio_core::Source::from_memory(name, data.to_vec())
+            .map_err(|error| core_error_pyerr(&error))?;
+        for (buf_name, bytes) in named_buffers.unwrap_or_default() {
+            source = source
+                .with_named_buffer(buf_name, bytes)
+                .map_err(|error| core_error_pyerr(&error))?;
+        }
+        let options =
+            dss_simulation_import_options(override_controls_off, load_law_policy, dss_limits)?;
+        powerio::import_dss_sequential_simulation_with_options(source, &options)
+            .map(|module| Self {
+                module: Some(module.map_value(powerio::PioValue::McSequentialSimulation)),
             })
             .map_err(|error| core_error_pyerr(&error))
     }
@@ -4739,6 +4805,24 @@ impl PyPioModule {
         })
     }
 
+    fn _ac_ots_branch_order(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .ac_ots_instance()?
+            .branch_order()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn _ac_ots_initial_closed(&self) -> PyResult<Vec<bool>> {
+        Ok(self.ac_ots_instance()?.initial_closed())
+    }
+
+    fn _ac_ots_solution_ac_dispatch(&self) -> PyResult<Self> {
+        self.child(powerio::PioValue::AcOpfSolution(
+            self.ac_ots_solution()?.ac_solution().clone(),
+        ))
+    }
+
     /// The final branch statuses of an AC OTS solution, in branch table order.
     fn _ac_ots_solution_branch_closed(&self) -> PyResult<Vec<bool>> {
         Ok(self.ac_ots_solution()?.branch_closed().to_vec())
@@ -4988,6 +5072,167 @@ impl PyPioModule {
             result.append(entry)?;
         }
         Ok(result)
+    }
+
+    fn _mc_sequential_settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let sim = self.mc_sequential_simulation()?;
+        let s = sim.settings();
+        let result = PyDict::new(py);
+        result.set_item(
+            "mode",
+            match s.mode {
+                powerio::McSimulationMode::Daily => "daily",
+                powerio::McSimulationMode::Yearly => "yearly",
+                powerio::McSimulationMode::Dutycycle => "dutycycle",
+                powerio::McSimulationMode::Time => "time",
+                _ => "unknown",
+            },
+        )?;
+        result.set_item(
+            "shape_class",
+            match s.shape_class {
+                powerio::McShapeClass::Daily => "daily",
+                powerio::McShapeClass::Yearly => "yearly",
+                powerio::McShapeClass::Duty => "duty",
+                powerio::McShapeClass::None => "none",
+                _ => "unknown",
+            },
+        )?;
+        result.set_item("initial_time_seconds", s.initial_time.as_seconds_f64())?;
+        result.set_item("step_seconds", s.step.as_seconds_f64())?;
+        result.set_item("step_count", s.step_count)?;
+        result.set_item(
+            "clock_after_run_seconds",
+            sim.clock_after_run().as_seconds_f64(),
+        )?;
+        result.set_item("year", s.year)?;
+        result.set_item("load_multiplier", s.load_multiplier)?;
+        result.set_item("default_growth_percent", s.default_growth_percent)?;
+        result.set_item("controls_off", s.controls_off)?;
+        result.set_item(
+            "control_mode_override_recorded",
+            s.control_mode_override_recorded,
+        )?;
+        result.set_item(
+            "load_law_policy",
+            match s.load_law_policy {
+                powerio::LoadLawQualificationPolicy::QualifiedDssSubset => "qualified_dss_subset",
+                powerio::LoadLawQualificationPolicy::NativeSolverLaws => "native_solver_laws",
+                _ => "unknown",
+            },
+        )?;
+        result.set_item("compatibility_engine", &s.compatibility_engine)?;
+        result.set_item("load_profile_count", sim.load_profiles().len())?;
+        result.set_item("growth_profile_count", sim.growth_profiles().len())?;
+        Ok(result)
+    }
+
+    fn _mc_sequential_capability_report<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let report = self.mc_sequential_simulation()?.capability_report();
+        let result = PyDict::new(py);
+        result.set_item("qualified", report.is_qualified())?;
+        let findings = PyList::empty(py);
+        for f in &report.findings {
+            let item = PyDict::new(py);
+            item.set_item(
+                "severity",
+                match f.severity {
+                    powerio::dist::ReadinessSeverity::Blocker => "blocker",
+                    powerio::dist::ReadinessSeverity::Warning => "warning",
+                },
+            )?;
+            item.set_item("code", &f.code)?;
+            item.set_item("component", f.component.as_ref().map(ToString::to_string))?;
+            item.set_item("message", &f.message)?;
+            item.set_item("action", &f.action)?;
+            findings.append(item)?;
+        }
+        result.set_item("findings", findings)?;
+        let inactive = PyList::empty(py);
+        for rec in &report.inactive_controls {
+            let item = PyDict::new(py);
+            item.set_item("class", &rec.class)?;
+            item.set_item("name", &rec.name)?;
+            item.set_item("target_element", &rec.target_element)?;
+            inactive.append(item)?;
+        }
+        result.set_item("inactive_controls", inactive)?;
+        let sources = PyList::empty(py);
+        for src in &report.source_equivalents {
+            let item = PyDict::new(py);
+            item.set_item("name", &src.name)?;
+            item.set_item("physical_bus", &src.physical_bus)?;
+            item.set_item("emf_bus", &src.emf_bus)?;
+            item.set_item("impedance_line", &src.impedance_line)?;
+            item.set_item("ideal_sources", &src.ideal_sources)?;
+            sources.append(item)?;
+        }
+        result.set_item("source_equivalents", sources)?;
+        Ok(result)
+    }
+
+    fn _mc_sequential_load_branches<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let sim = self.mc_sequential_simulation()?;
+        let out = PyList::empty(py);
+        for b in sim.load_branches() {
+            let item = PyDict::new(py);
+            item.set_item("load", b.id.load())?;
+            item.set_item("branch_index", b.id.branch_index())?;
+            item.set_item("from_terminal", b.id.from_terminal())?;
+            item.set_item("to_terminal", b.id.to_terminal())?;
+            item.set_item("bus", &b.bus)?;
+            item.set_item("return_is_grounded", b.return_is_grounded)?;
+            out.append(item)?;
+        }
+        Ok(out)
+    }
+
+    fn _mc_sequential_step_schedule<'py>(
+        &self,
+        py: Python<'py>,
+        step_index: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let sim = self.mc_sequential_simulation()?;
+        let sched = sim
+            .step_schedule(step_index)
+            .map_err(|error| core_error_pyerr(&error))?;
+        let out = PyDict::new(py);
+        out.set_item("step_index", sched.step_index)?;
+        out.set_item("sample_time_seconds", sched.sample_time.as_seconds_f64())?;
+        out.set_item(
+            "interval_duration_seconds",
+            sched.interval_duration.as_seconds_f64(),
+        )?;
+        out.set_item("next_clock_seconds", sched.next_clock.as_seconds_f64())?;
+        Ok(out)
+    }
+
+    fn _mc_sequential_evaluate_loads_at<'py>(
+        &self,
+        py: Python<'py>,
+        seconds: f64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let sim = self.mc_sequential_simulation()?;
+        let instant = powerio::SimulationInstant::from_seconds_f64(seconds)
+            .map_err(|error| core_error_pyerr(&error))?;
+        let evaluated = sim
+            .evaluate_loads_at(instant)
+            .map_err(|error| core_error_pyerr(&error))?;
+        let out = PyList::empty(py);
+        for entry in evaluated {
+            let item = PyDict::new(py);
+            item.set_item("load", entry.branch.load())?;
+            item.set_item("branch_index", entry.branch.branch_index())?;
+            item.set_item("from_terminal", entry.branch.from_terminal())?;
+            item.set_item("to_terminal", entry.branch.to_terminal())?;
+            item.set_item("p_w", entry.p_w)?;
+            item.set_item("q_var", entry.q_var)?;
+            out.append(item)?;
+        }
+        Ok(out)
     }
 
     /// The exact typed instance solved by a calculation solution.
@@ -5499,11 +5744,12 @@ fn _powerio(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<pyo3::panic::PanicException>(),
     )?;
     m.add("PANIC_CODE", codes::BIND_PY_PANIC.code)?;
+    m.add("SIMAUTO_CODE", codes::BIND_PY_SIMAUTO.code)?;
     m.add_class::<PyBalancedNetwork>()?;
     m.add_class::<PyBusMerge>()?;
-    m.add_function(wrap_pyfunction!(parse_display, m)?)?;
     m.add_class::<PyMulticonductorNetwork>()?;
     m.add_class::<PyPioModule>()?;
+    m.add_class::<collection::PyCollection>()?;
     m.add_class::<PyComponentId>()?;
     m.add_class::<PyScucStartupCostAdjustment>()?;
     m.add_class::<PyScucStartupLimit>()?;
@@ -5552,9 +5798,124 @@ fn _powerio(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::module_with_records;
 
+    fn balanced_handle(bytes: &[u8], name: &str, format: &str) -> super::PyBalancedNetwork {
+        super::PyPioModule::_parse_memory(bytes, name, Some(format), None, None, None, None)
+            .unwrap()
+            .as_balanced_network()
+            .unwrap()
+    }
+
+    #[test]
+    fn balanced_metadata_defers_the_analysis_index() {
+        let network = balanced_handle(
+            include_bytes!("../../tests/data/case14.m"),
+            "case.m",
+            "matpower",
+        );
+        assert!(network.core.get().is_none());
+        assert_eq!(network.n_buses(), 14);
+        assert_eq!(network.n_branches(), 20);
+        assert_eq!(network.n_lines().unwrap(), 17);
+        assert_eq!(network.n_generators(), 5);
+        assert_eq!(network.n_loads(), 11);
+        assert_eq!(network.n_substations(), 0);
+        assert!(network.core.get().is_none());
+
+        // The source module has already been dropped; the owned handle keeps
+        // its tables alive and builds its analysis data only when requested.
+        assert_eq!(network.n_islands(), 1);
+        assert!(network.core.get().is_some());
+        assert!(std::ptr::eq(network.core(), network.core()));
+    }
+
+    #[test]
+    fn lazy_balanced_index_matches_fresh_matrix_and_topology_views() {
+        use super::{
+            BuildOptions, IndexedNetwork, Scheme, calc_admittance_matrix, calc_bprime_matrix,
+        };
+        for (bytes, name, format) in [
+            (
+                include_bytes!("../../tests/data/case14.m").as_slice(),
+                "case.m",
+                "matpower",
+            ),
+            (
+                include_bytes!("../../tests/data/psse/case3_3w_v33.raw").as_slice(),
+                "case.raw",
+                "psse",
+            ),
+        ] {
+            let network = balanced_handle(bytes, name, format);
+            assert!(network.core.get().is_none());
+            let fresh = IndexedNetwork::new(network.inner());
+            for scheme in [Scheme::Bx, Scheme::Xb] {
+                let options = BuildOptions {
+                    scheme,
+                    ..BuildOptions::default()
+                };
+                let lazy = IndexedNetwork::with_core(network.inner(), network.core());
+                assert_eq!(
+                    calc_bprime_matrix(&lazy, &options).unwrap(),
+                    calc_bprime_matrix(&fresh, &options).unwrap()
+                );
+                let actual = calc_admittance_matrix(&lazy, &options).unwrap();
+                let expected = calc_admittance_matrix(&fresh, &options).unwrap();
+                assert_eq!(actual.g, expected.g);
+                assert_eq!(actual.b, expected.b);
+                assert_eq!(network.n_islands(), fresh.calc_island_count());
+                assert_eq!(
+                    network.reference_bus_indices(),
+                    fresh.reference_bus_indices()
+                );
+            }
+            assert!(std::ptr::eq(network.core(), network.core()));
+        }
+    }
+
+    #[test]
+    fn replaced_and_derived_networks_do_not_reuse_an_old_index() {
+        let network = balanced_handle(
+            include_bytes!("../../tests/data/case14.m"),
+            "case.m",
+            "matpower",
+        );
+        assert_eq!(network.n_islands(), 1);
+        let mut changed = network.inner().clone();
+        for branch in changed.branches_mut() {
+            branch.in_service = false;
+        }
+        let changed = super::case_from_parts(changed, Vec::new());
+        assert!(changed.core.get().is_none());
+        assert_eq!(
+            changed.n_lines().unwrap(),
+            17,
+            "counts include out-of-service rows"
+        );
+        assert_eq!(changed.n_islands(), 14);
+        assert_eq!(network.n_islands(), 1);
+
+        let normalized = network.to_normalized().unwrap();
+        assert!(normalized.core.get().is_none());
+        assert!(normalized.n_lines().is_err());
+        assert!(
+            normalized.core.get().is_none(),
+            "a refused count does not build analysis data"
+        );
+        assert_eq!(normalized.n_islands(), 1);
+
+        let merge = network
+            .merge_buses(true, Some("exact"), None, "fold")
+            .unwrap();
+        assert!(merge.network().core.get().is_none());
+        assert_eq!(merge.network.n_islands(), 1);
+        let cloned = merge.network();
+        assert!(cloned.core.get().is_some());
+        assert_eq!(cloned.n_islands(), 1);
+    }
+
     #[test]
     fn sincal_multiconductor_reaches_the_existing_python_module_type() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(include_str!(
                 "../../tests/data/sincal/synthetic-multiconductor.sql"
@@ -5565,6 +5926,7 @@ mod tests {
             &native,
             "case.db",
             Some("sincal-multiconductor"),
+            None,
             None,
             None,
             None,
@@ -5588,6 +5950,7 @@ mod tests {
             NATIVE,
             "case.sinx",
             Some("sincal-balanced"),
+            None,
             None,
             None,
             None,

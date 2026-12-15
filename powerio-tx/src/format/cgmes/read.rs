@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 
 use powerio_core::ComponentId;
 
-use super::xml::{CimDocument, CimObject, ModelHeader, PropValue, parse_cimxml};
+use super::xml::{CimDocument, CimName, CimObject, ModelHeader, PropValue, parse_cimxml};
 use super::{CGMES_CLASS_PROPERTY, CgmesDiagnostics, CgmesVersion};
 use crate::diagnostics::codes;
 use crate::network::{
@@ -306,7 +306,7 @@ fn typed_literal(property: &str) -> Option<TypedLiteral> {
     number.then_some(TypedLiteral::FiniteNumber)
 }
 
-fn validate_typed_literals(class: &str, id: &str, props: &[(String, PropValue)]) -> Result<()> {
+fn validate_typed_literals(class: &str, id: &str, props: &[(CimName, PropValue)]) -> Result<()> {
     for (property, value) in props {
         let Some(kind) = typed_literal(property) else {
             continue;
@@ -535,10 +535,10 @@ fn skipped_part_summary(document_name: &str, doc: &CimDocument) -> String {
 /// One object merged across the profile files.
 struct Merged {
     id: String,
-    class: String,
+    class: CimName,
     defined: bool,
     modeling_authority_set: Option<String>,
-    props: Vec<(String, PropValue)>,
+    props: Vec<(CimName, PropValue)>,
 }
 
 /// The merged object store plus the id and class indexes the mapping reads.
@@ -619,7 +619,7 @@ impl Store {
             class,
             id,
             definition,
-            props,
+            mut props,
         } in doc.objects
         {
             if id.is_empty() {
@@ -664,8 +664,7 @@ impl Store {
                 merge_properties(&id, &mut self.objects[at].props, props)?;
             } else {
                 self.by_id.insert(id.clone(), self.objects.len());
-                let mut merged_props = Vec::new();
-                merge_properties(&id, &mut merged_props, props)?;
+                deduplicate_properties(&id, &mut props)?;
                 self.objects.push(Merged {
                     id,
                     class,
@@ -675,7 +674,7 @@ impl Store {
                     } else {
                         None
                     },
-                    props: merged_props,
+                    props,
                 });
             }
         }
@@ -715,7 +714,7 @@ impl Store {
                 if let Some(positions) = by_class.get_mut(object.class.as_str()) {
                     positions.push(at);
                 } else {
-                    by_class.insert(object.class.clone(), vec![at]);
+                    by_class.insert(object.class.to_string(), vec![at]);
                 }
             }
             by_class
@@ -864,30 +863,110 @@ impl Store {
     }
 }
 
+/// Retain the first occurrence of each scalar property and each distinct
+/// repeatable value in their original order, reusing the XML parser's
+/// allocation for a newly encountered object.
+fn deduplicate_properties(object: &str, props: &mut Vec<(CimName, PropValue)>) -> Result<()> {
+    let mut repeated = RepeatedStatements::default();
+    let mut retained = 0;
+    for incoming in 0..props.len() {
+        let (property, value) = &props[incoming];
+        if property_is_new(object, &props[..retained], &mut repeated, property, value)? {
+            repeated.record(property, value);
+            props.swap(retained, incoming);
+            retained += 1;
+        }
+    }
+    props.truncate(retained);
+    Ok(())
+}
+
 fn merge_properties(
     object: &str,
-    merged: &mut Vec<(String, PropValue)>,
-    incoming: Vec<(String, PropValue)>,
+    merged: &mut Vec<(CimName, PropValue)>,
+    incoming: Vec<(CimName, PropValue)>,
 ) -> Result<()> {
+    let mut repeated = RepeatedStatements::default();
     for (property, value) in incoming {
-        if let Some((_, existing)) = merged.iter().find(|(name, _)| name == &property) {
-            if existing != &value && repeatable_property(&property) {
-                merged.push((property, value));
-            } else if existing != &value {
-                return Err(Error::FormatRead {
-                    format: FMT,
-                    message: format!(
-                        "RDF object `{object}` assigns conflicting `{property}` values: {} and {}",
-                        describe_property_value(existing),
-                        describe_property_value(&value),
-                    ),
-                });
-            }
-        } else {
+        if property_is_new(object, merged, &mut repeated, &property, &value)? {
+            repeated.record(&property, &value);
             merged.push((property, value));
         }
     }
     Ok(())
+}
+
+/// The distinct statements of each repeatable property an object already
+/// holds. It is built on the object's first repeated statement, so a long
+/// membership list (an island's nodes) is checked in constant time per value
+/// while an ordinary object allocates nothing.
+#[derive(Default)]
+struct RepeatedStatements(Option<HashMap<CimName, HashSet<PropValue>>>);
+
+impl RepeatedStatements {
+    fn contains(
+        &mut self,
+        retained: &[(CimName, PropValue)],
+        property: &CimName,
+        value: &PropValue,
+    ) -> bool {
+        self.0
+            .get_or_insert_with(|| {
+                let mut statements: HashMap<CimName, HashSet<PropValue>> = HashMap::new();
+                for (name, value) in retained {
+                    if repeatable_property(name) {
+                        statements
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(value.clone());
+                    }
+                }
+                statements
+            })
+            .get(property)
+            .is_some_and(|values| values.contains(value))
+    }
+
+    /// Note a newly retained statement once the index exists; before then,
+    /// building the index reads it from the retained properties.
+    fn record(&mut self, property: &CimName, value: &PropValue) {
+        if let Some(statements) = &mut self.0
+            && repeatable_property(property)
+        {
+            statements
+                .entry(property.clone())
+                .or_default()
+                .insert(value.clone());
+        }
+    }
+}
+
+fn property_is_new(
+    object: &str,
+    merged: &[(CimName, PropValue)],
+    repeated: &mut RepeatedStatements,
+    property: &CimName,
+    value: &PropValue,
+) -> Result<bool> {
+    let Some((_, existing)) = merged.iter().find(|(name, _)| name == property) else {
+        return Ok(true);
+    };
+    if existing == value {
+        return Ok(false);
+    }
+    if repeatable_property(property) {
+        // A repeatable property is a set of RDF statements: an identical
+        // statement collapses wherever it appeared before.
+        return Ok(!repeated.contains(merged, property, value));
+    }
+    Err(Error::FormatRead {
+        format: FMT,
+        message: format!(
+            "RDF object `{object}` assigns conflicting `{property}` values: {} and {}",
+            describe_property_value(existing),
+            describe_property_value(value),
+        ),
+    })
 }
 
 fn repeatable_property(property: &str) -> bool {
@@ -1120,11 +1199,14 @@ impl Mapper<'_> {
         })
     }
 
+    /// Service status: SV `SvStatus.inService`, else SSH `Equipment.inService`,
+    /// else in service, and out of service whenever a terminal is
+    /// disconnected. `inService` is availability, not the switching state.
     fn in_service(&mut self, equipment: &str) -> Result<bool> {
         Ok({
             let sv = self.sv_status.get(equipment).copied();
             let ssh = self.store.boolean(equipment, "Equipment.inService")?;
-            match (sv, ssh) {
+            let available = match (sv, ssh) {
                 (Some(sv), Some(ssh)) => {
                     if sv != ssh {
                         self.warnings.push_as(
@@ -1138,8 +1220,9 @@ impl Mapper<'_> {
                 }
                 (Some(sv), None) => sv,
                 (None, Some(ssh)) => ssh,
-                (None, None) => self.wiring.energized(equipment),
-            }
+                (None, None) => true,
+            };
+            available && self.wiring.energized(equipment)
         })
     }
 }
@@ -1178,6 +1261,7 @@ pub(crate) fn read_cgmes_documents_into(
 
     for (name, text) in documents {
         let doc = parse_cimxml(&text)?;
+        drop(text);
         for ns in &doc.cim_namespaces {
             if let Some(version) = CgmesVersion::from_namespace(ns)
                 && !versions.contains(&version)
@@ -1233,6 +1317,13 @@ pub(crate) fn read_cgmes_documents_into(
         }
         store.merge(doc)?;
     }
+
+    // The store is complete: release growth capacity before the typed network
+    // and its detailed connectivity are constructed alongside it.
+    for object in &mut store.objects {
+        object.props.shrink_to_fit();
+    }
+    store.objects.shrink_to_fit();
 
     let version = match versions.as_slice() {
         [] => {
@@ -1687,7 +1778,7 @@ fn calculate_buses(
         .enumerate()
         .map(|(position, node)| (*node, position))
         .collect();
-    let mut union = crate::format::union_find::UnionFind::new(nodes.len());
+    let mut union = crate::union_find::UnionFind::new(nodes.len());
     let mut closed = 0usize;
     let mut open = 0usize;
     let mut out_of_service = 0usize;
@@ -2236,6 +2327,12 @@ fn component_type(class: &str) -> &'static str {
         "ACLineSegment" | "SeriesCompensator" | "PowerTransformer" => "branch",
         "Line" => "line",
         "Terminal" => "terminal",
+        "RatioTapChanger"
+        | "PhaseTapChangerLinear"
+        | "PhaseTapChangerNonLinear"
+        | "PhaseTapChangerSymmetrical"
+        | "PhaseTapChangerAsymmetrical"
+        | "PhaseTapChangerTabular" => "tap_changer",
         "DCConverterUnit" => "dc_converter_unit",
         "DCNode" => "dc_node",
         "DCTopologicalNode" => "dc_topological_node",
@@ -2934,13 +3031,13 @@ fn build_detailed_connectivity(
                     || SWITCH_CLASSES.contains(&object.class.as_str())
                     || object.class == "ExternalNetworkInjection"
                 {
-                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.clone());
+                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.to_string());
                 }
                 if object.class == "PowerTransformer" {
-                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.clone());
+                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.to_string());
                 }
                 if object.class == "SeriesCompensator" {
-                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.clone());
+                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.to_string());
                     for property in [
                         "SeriesCompensator.r0",
                         "SeriesCompensator.x0",
@@ -2961,7 +3058,7 @@ fn build_detailed_connectivity(
                     }
                 }
                 if object.class == "PowerTransformerEnd" {
-                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.clone());
+                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.to_string());
                     if let Some(transformer) =
                         store.refv(&object.id, "PowerTransformerEnd.PowerTransformer")
                     {
@@ -3003,7 +3100,7 @@ fn build_detailed_connectivity(
                 }
                 retain_regulating_control_properties(store, &object.id, &mut properties);
                 if object.class.ends_with("GeneratingUnit") {
-                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.clone());
+                    properties.insert(CGMES_CLASS_PROPERTY.into(), object.class.to_string());
                     for property in [
                         "IdentifiedObject.description",
                         "GeneratingUnit.initialP",
@@ -4043,6 +4140,49 @@ fn limit_kind<'a>(store: &'a Store, limit_type: &str, version: CgmesVersion) -> 
     }
 }
 
+#[derive(Debug)]
+enum OperationalLimitClassification<'a> {
+    Accepted {
+        value: f64,
+        kind: Option<&'a str>,
+        limit_type: &'a str,
+    },
+    Rejected(&'static str),
+}
+
+fn classify_operational_limit<'a>(
+    store: &'a Store,
+    id: &str,
+    class: &str,
+    version: CgmesVersion,
+) -> Result<OperationalLimitClassification<'a>> {
+    let Some(limit_type) = store.refv(id, "OperationalLimit.OperationalLimitType") else {
+        return Ok(OperationalLimitClassification::Rejected(
+            "has no OperationalLimitType",
+        ));
+    };
+    if store.enum_value(limit_type, "OperationalLimitType.direction") == Some("low") {
+        return Ok(OperationalLimitClassification::Rejected(
+            "is a low-direction limit",
+        ));
+    }
+    let Some(value) = operational_limit_value(store, id, class)? else {
+        return Ok(OperationalLimitClassification::Rejected(
+            "has no numeric value",
+        ));
+    };
+    if !value.is_finite() || value < 0.0 {
+        return Ok(OperationalLimitClassification::Rejected(
+            "has a nonfinite or negative value",
+        ));
+    }
+    Ok(OperationalLimitClassification::Accepted {
+        value,
+        kind: limit_kind(store, limit_type, version),
+        limit_type,
+    })
+}
+
 #[derive(Default)]
 struct VoltageLimitCandidates {
     low_kv: Option<f64>,
@@ -4229,6 +4369,33 @@ fn apply_voltage_limits(
     Ok(())
 }
 
+/// SSH states the active limit; EQ's normal value is its fallback. Both the
+/// calculation projection and retained loading limits must use the same state.
+/// See ENTSO-E's 2016 CGMES IOP report, section 6.3:
+/// <https://eepublicdownloads.entsoe.eu/clean-documents/CIM_documents/IOP/160715_CGMES_IOPreport2016.pdf>.
+fn operational_limit_value(store: &Store, id: &str, class: &str) -> Result<Option<f64>> {
+    store
+        .f(id, &format!("{class}.value"))?
+        .try_or_else(|| store.f(id, &format!("{class}.normalValue")))
+}
+
+fn warn_distinct_normal_limit(
+    store: &Store,
+    id: &str,
+    class: &str,
+    value: f64,
+    warnings: &mut CgmesDiagnostics,
+) -> Result<()> {
+    if let Some(normal) = store.f(id, &format!("{class}.normalValue"))?
+        && normal.total_cmp(&value).is_ne()
+    {
+        warnings.push_as(&codes::READ_CGMES_FIELD_UNMAPPED, format!(
+            "{class} `{id}` has {class}.normalValue={normal} and active {class}.value={value}; the typed loading limits retain the active value. The distinct normal limit survives only in retained source bytes; fresh CGMES emission writes the active value"
+        ));
+    }
+    Ok(())
+}
+
 fn loading_limits(
     store: &Store,
     set: &str,
@@ -4244,26 +4411,23 @@ fn loading_limits(
                 continue;
             }
             let object = &store.objects[store.by_id[limit]];
-            let Some(limit_type) = store.refv(&object.id, "OperationalLimit.OperationalLimitType")
-            else {
-                warnings.push(format!(
-                    "{class} `{}` has no OperationalLimitType and was not retained",
-                    object.id
-                ));
-                continue;
-            };
-            let value = store
-                .f(&object.id, &format!("{class}.normalValue"))?
-                .try_or_else(|| store.f(&object.id, &format!("{class}.value")))?;
-            let Some(value) = value.filter(|value| value.is_finite() && *value > 0.0) else {
-                warnings.push(format!(
-                "{class} `{}` has a missing, nonfinite, or nonpositive value and was not retained",
-                object.id
-            ));
-                continue;
-            };
+            let (value, kind, limit_type) =
+                match classify_operational_limit(store, &object.id, class, version)? {
+                    OperationalLimitClassification::Accepted {
+                        value,
+                        kind,
+                        limit_type,
+                    } => (value, kind, limit_type),
+                    OperationalLimitClassification::Rejected(reason) => {
+                        warnings.push_as(
+                            &codes::READ_CGMES_FIELD_UNMAPPED,
+                            format!("{class} `{}` {reason} and was not retained", object.id),
+                        );
+                        continue;
+                    }
+                };
+            warn_distinct_normal_limit(store, &object.id, class, value, warnings)?;
             found = true;
-            let kind = limit_kind(store, limit_type, version);
             let permanent = store
                 .boolean(limit_type, "OperationalLimitType.isInfiniteDuration")?
                 .unwrap_or_else(|| kind == Some("patl"));
@@ -4641,6 +4805,12 @@ fn read_tap_changers(mapper: &mut Mapper<'_>) -> Result<Vec<TapChanger>> {
                 .unwrap_or(f64::from(low))
                 .round() as i32;
             let solved_tap_position = sv_tap_step(store, &tap)?.map(|value| value.round() as i32);
+            let active_position = if store.f(&tap, "TapChanger.step")?.is_some() {
+                tap_position
+            } else {
+                solved_tap_position.unwrap_or(neutral_tap_position.unwrap_or(0))
+            };
+            warn_active_tap_deviations(&tap, active_position, &steps, mapper.warnings);
             result.push(TapChanger {
                 component: Some(component_id("tap_changer", &tap)?),
                 transformer: component_id("branch", transformer)?,
@@ -4681,6 +4851,28 @@ fn read_tap_changers(mapper: &mut Mapper<'_>) -> Result<Vec<TapChanger>> {
         }
     }
     Ok(result)
+}
+
+fn warn_active_tap_deviations(
+    tap: &str,
+    position: i32,
+    steps: &[TapChangerStep],
+    warnings: &mut CgmesDiagnostics,
+) {
+    let Some(step) = steps.iter().find(|step| step.position == position) else {
+        return;
+    };
+    let deviations = [
+        step.resistance_deviation_percent,
+        step.reactance_deviation_percent,
+        step.conductance_deviation_percent,
+        step.susceptance_deviation_percent,
+    ];
+    if deviations.iter().any(|value| *value != 0.0) {
+        warnings.push_as(&codes::READ_CGMES_VALUE_APPROXIMATED, format!(
+            "tap changer `{tap}` active step {position} has r/x/g/b percentage deviations {deviations:?}; the flat calculation projection omits these deviations; the full step remains in detailed connectivity"
+        ));
+    }
 }
 
 fn normalized_load_coefficients(
@@ -5055,14 +5247,18 @@ fn read_linear_shunts(mapper: &mut Mapper<'_>) -> Result<Vec<Shunt>> {
             .round() as usize;
         // Siemens × kV² = MW/MVAr injected at nominal voltage, the model's
         // 1 p.u. convention.
-        let g_per_section = store
-            .f(id, "LinearShuntCompensator.gPerSection")?
-            .unwrap_or(0.0)
-            * (kv * kv);
-        let b_per_section = store
-            .f(id, "LinearShuntCompensator.bPerSection")?
-            .unwrap_or(0.0)
-            * (kv * kv);
+        let g_per_section = powerio_core::electrical::calc_rated_power(
+            store
+                .f(id, "LinearShuntCompensator.gPerSection")?
+                .unwrap_or(0.0),
+            kv,
+        );
+        let b_per_section = powerio_core::electrical::calc_rated_power(
+            store
+                .f(id, "LinearShuntCompensator.bPerSection")?
+                .unwrap_or(0.0),
+            kv,
+        );
         let blocks = vec![ShuntBlock::with_admittance(
             maximum_sections.min(u32::MAX as usize) as u32,
             g_per_section,
@@ -5089,7 +5285,7 @@ fn read_nonlinear_shunts(mapper: &mut Mapper<'_>) -> Result<Vec<Shunt>> {
             continue;
         };
         let store = mapper.store;
-        let kv2 = mapper.kv(bus).powi(2);
+        let kv = mapper.kv(bus);
         let sections = selected_sections(mapper, id, 0.0)?;
         let mut points: Vec<_> = store
             .referrers(
@@ -5104,14 +5300,18 @@ fn read_nonlinear_shunts(mapper: &mut Mapper<'_>) -> Result<Vec<Shunt>> {
                             .round() as usize;
                     (number > 0).then_some((
                         number,
-                        store
-                            .f(point, "NonlinearShuntCompensatorPoint.g")?
-                            .unwrap_or(0.0)
-                            * kv2,
-                        store
-                            .f(point, "NonlinearShuntCompensatorPoint.b")?
-                            .unwrap_or(0.0)
-                            * kv2,
+                        powerio_core::electrical::calc_rated_power(
+                            store
+                                .f(point, "NonlinearShuntCompensatorPoint.g")?
+                                .unwrap_or(0.0),
+                            kv,
+                        ),
+                        powerio_core::electrical::calc_rated_power(
+                            store
+                                .f(point, "NonlinearShuntCompensatorPoint.b")?
+                                .unwrap_or(0.0),
+                            kv,
+                        ),
                     ))
                 })
             })?
@@ -5347,8 +5547,10 @@ fn read_branches(
             };
             let store = mapper.store;
             let kv = mapper.kv(from);
-            let z_base = kv * kv / SYSTEM_MVA;
-            let y_base = SYSTEM_MVA / (kv * kv);
+            let z_base =
+                powerio_core::electrical::calc_impedance_base(kv, SYSTEM_MVA).unwrap_or(f64::NAN);
+            let y_base =
+                powerio_core::electrical::calc_admittance_base(kv, SYSTEM_MVA).unwrap_or(f64::NAN);
             let mut branch = Branch::new(
                 from,
                 to,
@@ -5378,7 +5580,8 @@ fn read_branches(
                 continue;
             };
             let kv = mapper.kv(from);
-            let z_base = kv * kv / SYSTEM_MVA;
+            let z_base =
+                powerio_core::electrical::calc_impedance_base(kv, SYSTEM_MVA).unwrap_or(f64::NAN);
             let mut branch = Branch::new(
                 from,
                 to,
@@ -5474,37 +5677,23 @@ fn read_two_winding_transformer(
 
         let u1 = transformer_end_rated_kv(mapper, transformer_id, end1, from)?;
         let u2 = transformer_end_rated_kv(mapper, transformer_id, end2, to)?;
-        let pu = |end: &str, key: &str, u: f64| -> Result<f64> {
-            let u = if u > 0.0 { u } else { 1.0 };
-            Ok(store.f(end, key)?.unwrap_or(0.0) / (u * u / SYSTEM_MVA))
-        };
-        let r = pu(end1, "PowerTransformerEnd.r", u1)? + pu(end2, "PowerTransformerEnd.r", u2)?;
-        let x = pu(end1, "PowerTransformerEnd.x", u1)? + pu(end2, "PowerTransformerEnd.x", u2)?;
+        let (r, x, charging) =
+            two_winding_parameters(mapper, transformer_id, (end1, end2), (u1, u2))?;
         let mut branch = Branch::new(from, to, r, x);
-        let y_pu = |end: &str, property: &str, u: f64| -> Result<f64> {
-            let u = if u > 0.0 { u } else { 1.0 };
-            Ok(store.f(end, property)?.unwrap_or(0.0) * (u * u / SYSTEM_MVA))
-        };
-        let (g1, g2) = (
-            y_pu(end1, "PowerTransformerEnd.g", u1)?,
-            y_pu(end2, "PowerTransformerEnd.g", u2)?,
-        );
-        let (b1, b2) = (
-            y_pu(end1, "PowerTransformerEnd.b", u1)?,
-            y_pu(end2, "PowerTransformerEnd.b", u2)?,
-        );
-        if g1 != 0.0 || b1 != 0.0 || g2 != 0.0 || b2 != 0.0 {
-            branch.b = b1 + b2;
-            branch.charging = Some(BranchCharging::new(g1, b1, g2, b2));
+        if charging.g_fr != 0.0 || charging.b_fr != 0.0 {
+            branch.b = charging.b_fr;
+            branch.charging = Some(charging);
         }
 
         let (kv1, kv2) = (mapper.kv(from), mapper.kv(to));
         let mut tap = safe_div(u1, kv1) / safe_div(u2, kv2);
+        let mut secondary_ratio = safe_div(u2, kv2);
         for (end, invert) in [(end1, false), (end2, true)] {
             if let Some(ratio_tap) = ratio_tap_changer(store, end) {
                 let factor = ratio_tap_factor(mapper, ratio_tap)?;
                 if invert {
                     tap /= factor;
+                    secondary_ratio *= factor;
                 } else {
                     tap *= factor;
                 }
@@ -5514,6 +5703,7 @@ fn read_two_winding_transformer(
             }
         }
         branch.tap = tap;
+        fold_transformer_secondary_ratio(&mut branch, secondary_ratio, transformer_id)?;
         let end_connected = |end: &str| {
             store
                 .refv(end, "TransformerEnd.Terminal")
@@ -5524,12 +5714,85 @@ fn read_two_winding_transformer(
         let ends_connected = end_connected(end1) && end_connected(end2);
         branch.in_service = mapper.in_service(transformer_id)? && ends_connected;
         branch.uid = Some(transformer_id.to_string());
-        apply_limits(mapper, transformer_id, &mut branch, kv1, version)?;
-        for end in [end1, end2] {
-            apply_limits(mapper, end, &mut branch, kv1, version)?;
+        apply_limits_to_targets(
+            store,
+            &[transformer_id],
+            &mut branch,
+            kv1,
+            version,
+            mapper.warnings,
+        )?;
+        for (end, kv) in [(end1, kv1), (end2, kv2)] {
+            // A current limit constrains its own terminal. Transformer ends
+            // need not share a voltage or follow Terminal.sequenceNumber.
+            if let Some(terminal) = store.refv(end, "TransformerEnd.Terminal") {
+                apply_limits_to_targets(
+                    store,
+                    &[terminal, end],
+                    &mut branch,
+                    kv,
+                    version,
+                    mapper.warnings,
+                )?;
+            }
         }
         Some(branch)
     })
+}
+
+/// CGMES two-winding parameters describe one L-model on a common voltage base,
+/// with its shunt before the series impedance. The conforming base is end 1.
+/// ENTSO-E CGM Building Process Implementation Guide v2.0, section 14.19:
+/// <https://eepublicdownloads.entsoe.eu/clean-documents/CIM_documents/Grid_Model_CIM/CGM%20BUILDING%20PROCESS%20IMPLEMENTATION%20GUIDE_v2.0.pdf>.
+fn two_winding_parameters(
+    mapper: &mut Mapper<'_>,
+    transformer: &str,
+    (end1, end2): (&str, &str),
+    (u1, u2): (f64, f64),
+) -> Result<(f64, f64, BranchCharging)> {
+    let store = mapper.store;
+    let read = |end, field| -> Result<f64> { Ok(store.f(end, field)?.unwrap_or(0.0)) };
+    let (r1, r2) = (
+        read(end1, "PowerTransformerEnd.r")?,
+        read(end2, "PowerTransformerEnd.r")?,
+    );
+    let (x1, x2) = (
+        read(end1, "PowerTransformerEnd.x")?,
+        read(end2, "PowerTransformerEnd.x")?,
+    );
+    let (g1, g2) = (
+        read(end1, "PowerTransformerEnd.g")?,
+        read(end2, "PowerTransformerEnd.g")?,
+    );
+    let (b1, b2) = (
+        read(end1, "PowerTransformerEnd.b")?,
+        read(end2, "PowerTransformerEnd.b")?,
+    );
+    let end2_series_only = r1 == 0.0 && x1 == 0.0 && (r2 != 0.0 || x2 != 0.0);
+    let reference_kv = if end2_series_only { u2 } else { u1 };
+    if r2 != 0.0 || x2 != 0.0 || g2 != 0.0 || b2 != 0.0 {
+        let assumption = if end2_series_only {
+            "all series data is on end 2; assuming its rated voltage for the common parameter base"
+        } else {
+            "assuming end 1 rated voltage for the common parameter base"
+        };
+        mapper.warnings.push_as(&codes::READ_CGMES_VALUE_APPROXIMATED, format!(
+            "PowerTransformer `{transformer}` has nonzero end 2 r/x/g/b, outside the CGMES two-winding end 1 L-model convention; {assumption} ({reference_kv} kV) and combining g/b into its single shunt"
+        ));
+    }
+    let z_base =
+        powerio_core::electrical::calc_impedance_base(reference_kv, SYSTEM_MVA).unwrap_or(f64::NAN);
+    if !z_base.is_finite() || z_base <= 0.0 {
+        return Err(Error::FormatRead {
+            format: FMT,
+            message: format!("PowerTransformer `{transformer}` common voltage base overflows"),
+        });
+    }
+    Ok((
+        (r1 + r2) / z_base,
+        (x1 + x2) / z_base,
+        BranchCharging::new((g1 + g2) * z_base, (b1 + b2) * z_base, 0.0, 0.0),
+    ))
 }
 
 fn read_three_winding_transformer(
@@ -5555,7 +5818,8 @@ fn read_three_winding_transformer(
             let end = &end_ids[index];
             let bus = buses[index];
             let rated_kv = transformer_end_rated_kv(mapper, transformer_id, end, bus)?;
-            let z_base = rated_kv * rated_kv / SYSTEM_MVA;
+            let z_base = powerio_core::electrical::calc_impedance_base(rated_kv, SYSTEM_MVA)
+                .unwrap_or(f64::NAN);
             star_r[index] = mapper.store.f(end, "PowerTransformerEnd.r")?.unwrap_or(0.0) / z_base;
             star_x[index] = mapper.store.f(end, "PowerTransformerEnd.x")?.unwrap_or(0.0) / z_base;
             mag_g += mapper.store.f(end, "PowerTransformerEnd.g")?.unwrap_or(0.0) * z_base;
@@ -5569,12 +5833,14 @@ fn read_three_winding_transformer(
                 .try_map_or(0.0, |phase_tap| phase_shift_deg(mapper, &phase_tap, false))?;
 
             let mut limits = Branch::new(bus, bus, 0.0, 1.0);
+            let kv = mapper.kv(bus);
             apply_limits_to_targets(
                 mapper.store,
                 &[terminals[index].as_str(), end.as_str()],
                 &mut limits,
-                mapper.kv(bus),
+                kv,
                 version,
+                mapper.warnings,
             )?;
             windings[index] = Winding {
                 bus,
@@ -5680,28 +5946,89 @@ fn safe_div(a: f64, b: f64) -> f64 {
     if a > 0.0 && b > 0.0 { a / b } else { 1.0 }
 }
 
+/// Move the impedance and both shunts from between two winding ratios to
+/// the secondary side of the balanced branch's one ratio. This preserves
+/// all four terminal admittances when rated and bus voltages differ.
+/// See PowSyBl's two-winding transformer interpretation:
+/// <https://powsybl.readthedocs.io/projects/powsybl-core/en/stable/grid_exchange_formats/cgmes/import.html#powertransformer-with-two-powertransformerends>.
+fn fold_transformer_secondary_ratio(
+    branch: &mut Branch,
+    ratio: f64,
+    transformer: &str,
+) -> Result<()> {
+    let scale = ratio * ratio;
+    if ratio <= 0.0 || !scale.is_finite() || scale == 0.0 {
+        return Err(Error::FormatRead {
+            format: FMT,
+            message: format!(
+                "PowerTransformer `{transformer}` secondary voltage ratio {ratio} cannot be represented on the bus voltage base"
+            ),
+        });
+    }
+    branch.r *= scale;
+    branch.x *= scale;
+    branch.b /= scale;
+    if let Some(charging) = &mut branch.charging {
+        charging.g_fr /= scale;
+        charging.b_fr /= scale;
+        charging.g_to /= scale;
+        charging.b_to /= scale;
+    }
+    let charging = branch.calc_terminal_charging();
+    if [
+        branch.r,
+        branch.x,
+        branch.b,
+        branch.tap,
+        charging.g_fr,
+        charging.b_fr,
+        charging.g_to,
+        charging.b_to,
+    ]
+    .iter()
+    .any(|value| !value.is_finite())
+    {
+        return Err(Error::FormatRead {
+            format: FMT,
+            message: format!(
+                "PowerTransformer `{transformer}` impedance, charging, or ratio overflows on the bus voltage base"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// The in-effect ratio factor of a ratio tap changer: SSH step, else the SV
 /// tap step, else neutral.
 fn ratio_tap_factor(mapper: &Mapper<'_>, rtc: &str) -> Result<f64> {
-    Ok({
-        let store = mapper.store;
-        let neutral = store.f(rtc, "TapChanger.neutralStep")?.unwrap_or(0.0);
-        let step = store
-            .f(rtc, "TapChanger.step")?
-            .try_or_else(|| sv_tap_step(store, rtc))?
-            .unwrap_or(neutral);
-        if let Some(steps) = table_tap_steps(store, rtc, TapChangerKind::Ratio)?
-            && let Some(value) = steps
-                .iter()
-                .find(|value| value.position == step.round() as i32)
-        {
-            return Ok(value.rho);
-        }
+    let store = mapper.store;
+    let neutral = store.f(rtc, "TapChanger.neutralStep")?.unwrap_or(0.0);
+    let step = store
+        .f(rtc, "TapChanger.step")?
+        .try_or_else(|| sv_tap_step(store, rtc))?
+        .unwrap_or(neutral);
+    let steps = table_tap_steps(store, rtc, TapChangerKind::Ratio)?;
+    let rho = if let Some(value) = steps.as_ref().and_then(|steps| {
+        steps
+            .iter()
+            .find(|value| value.position == step.round() as i32)
+    }) {
+        value.rho
+    } else {
         let increment = store
             .f(rtc, "RatioTapChanger.stepVoltageIncrement")?
             .unwrap_or(0.0);
         1.0 + (step - neutral) * increment / 100.0
-    })
+    };
+    if !rho.is_finite() || rho <= 0.0 {
+        return Err(Error::FormatRead {
+            format: FMT,
+            message: format!(
+                "RatioTapChanger `{rtc}` active step {step} must have a finite positive voltage ratio; found {rho}"
+            ),
+        });
+    }
+    Ok(rho)
 }
 
 fn sv_tap_step(store: &Store, tap_changer: &str) -> Result<Option<f64>> {
@@ -5754,20 +6081,21 @@ fn phase_shift_deg(mapper: &mut Mapper<'_>, ptc: &str, invert: bool) -> Result<f
             .f(ptc, "TapChanger.step")?
             .try_or_else(|| sv_tap_step(store, ptc))?
             .unwrap_or(neutral);
-        let degrees = match class.as_str() {
-            "PhaseTapChangerLinear" => {
+        let (degrees, rho) = match class.as_str() {
+            "PhaseTapChangerLinear" => (
                 (step - neutral)
                     * store
                         .f(ptc, "PhaseTapChangerLinear.stepPhaseShiftIncrement")?
-                        .unwrap_or(0.0)
-            }
+                        .unwrap_or(0.0),
+                1.0,
+            ),
             "PhaseTapChangerTabular" => table_tap_steps(store, ptc, TapChangerKind::Phase)?
                 .and_then(|steps| {
                     steps
                         .into_iter()
                         .find(|value| value.position == step.round() as i32)
                 })
-                .map_or(0.0, |value| value.alpha_degrees),
+                .map_or((0.0, 1.0), |value| (value.alpha_degrees, value.rho)),
             "PhaseTapChangerSymmetrical" | "PhaseTapChangerAsymmetrical" => {
                 calculated_tap_steps(store, ptc, TapChangerKind::Phase)
                     .ok()
@@ -5776,16 +6104,21 @@ fn phase_shift_deg(mapper: &mut Mapper<'_>, ptc: &str, invert: bool) -> Result<f
                             .into_iter()
                             .find(|value| value.position == step.round() as i32)
                     })
-                    .map_or(0.0, |value| value.alpha_degrees)
+                    .map_or((0.0, 1.0), |value| (value.alpha_degrees, value.rho))
             }
             other => {
                 mapper.warnings.push(format!(
                 "{other} {}: phase tap changer type is not supported in the calculation projection; using zero shift",
                 store.name(ptc)
             ));
-                0.0
+                (0.0, 1.0)
             }
         };
+        if (rho - 1.0).abs() > f64::EPSILON {
+            mapper.warnings.push_as(&codes::READ_CGMES_VALUE_APPROXIMATED, format!(
+                "{class} `{ptc}` active step {step} has voltage ratio {rho}; the calculation projection uses only its phase angle; the full step remains in detailed connectivity"
+            ));
+        }
         if invert { -degrees } else { degrees }
     })
 }
@@ -5811,7 +6144,14 @@ fn apply_limits(
         .map(String::as_str)
         .collect();
     terminals.push(equipment);
-    apply_limits_to_targets(mapper.store, &terminals, branch, kv, version)?;
+    apply_limits_to_targets(
+        mapper.store,
+        &terminals,
+        branch,
+        kv,
+        version,
+        mapper.warnings,
+    )?;
     Ok(())
 }
 
@@ -5825,6 +6165,7 @@ fn apply_limits_to_targets(
     branch: &mut Branch,
     kv: f64,
     version: CgmesVersion,
+    warnings: &mut CgmesDiagnostics,
 ) -> Result<()> {
     // Limit sets point at their terminal or equipment, and limits point at
     // their set; both are reverse indexed.
@@ -5846,23 +6187,31 @@ fn apply_limits_to_targets(
             ) {
                 continue;
             }
-            let Some(limit_type) = store.refv(limit, "OperationalLimit.OperationalLimitType")
-            else {
-                continue;
-            };
-            let kind = match version {
-                CgmesVersion::V2_4_15 => {
-                    store.enum_value(limit_type, "entsoe:OperationalLimitType.limitType")
-                }
-                CgmesVersion::V3_0 => store.enum_value(limit_type, "eu:OperationalLimitType.kind"),
-            };
             let class = store.class_of(limit).unwrap_or_default();
-            let value = store
-                .f(limit, &format!("{class}.value"))?
-                .try_or_else(|| store.f(limit, &format!("{class}.normalValue")))?
-                .unwrap_or(0.0);
+            let (value, kind, limit_type) =
+                match classify_operational_limit(store, limit, class, version)? {
+                    OperationalLimitClassification::Accepted {
+                        value,
+                        kind,
+                        limit_type,
+                    } => (value, kind, limit_type),
+                    OperationalLimitClassification::Rejected(reason) => {
+                        warnings.push_as(
+                            &codes::READ_CGMES_FIELD_UNMAPPED,
+                            format!("{class} `{limit}` {reason} and was not retained"),
+                        );
+                        continue;
+                    }
+                };
+            // BalancedNetwork represents a finite zero thermal bound as 0.0;
+            // positive infinity, not zero, represents an unbounded rating.
             let mva = if class == "CurrentLimit" {
-                3f64.sqrt() * kv * value / 1000.0
+                powerio_core::electrical::calc_line_apparent_power(
+                    kv,
+                    value,
+                    powerio_core::electrical::SQRT_3,
+                    powerio_core::electrical::ApparentPowerOrder::FactorFirst,
+                ) / 1000.0
             } else {
                 value
             };
@@ -5883,10 +6232,8 @@ fn apply_limits_to_targets(
             };
             if let Some(slot) = slot {
                 // Several sets can constrain one branch; the binding limit
-                // is the smallest.
-                if *slot == 0.0 || mva < *slot {
-                    *slot = mva;
-                }
+                // is the smallest, and an unset slot is infinite.
+                *slot = slot.min(crate::thermal_limit::finite(mva)?);
             }
         }
     }
@@ -6108,6 +6455,226 @@ fn warn_regenerated_subordinate_identities(store: &Store, warnings: &mut CgmesDi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn operational_limit_store(kind_property: &str, value: &str, direction: Option<&str>) -> Store {
+        let mut type_props = vec![(
+            kind_property.into(),
+            PropValue::Ref("LimitKind.patl".into()),
+        )];
+        if let Some(direction) = direction {
+            type_props.push((
+                "OperationalLimitType.direction".into(),
+                PropValue::Ref(format!("OperationalLimitDirectionKind.{direction}")),
+            ));
+        }
+        let mut store = Store::default();
+        store
+            .merge(CimDocument {
+                cim_namespaces: BTreeSet::from(["http://iec.ch/TC57/CIM100#".into()]),
+                header: None,
+                objects: vec![
+                    CimObject {
+                        class: "OperationalLimitSet".into(),
+                        id: "set".into(),
+                        definition: true,
+                        props: vec![(
+                            "OperationalLimitSet.Equipment".into(),
+                            PropValue::Ref("line".into()),
+                        )],
+                    },
+                    CimObject {
+                        class: "OperationalLimitType".into(),
+                        id: "type".into(),
+                        definition: true,
+                        props: type_props,
+                    },
+                    CimObject {
+                        class: "CurrentLimit".into(),
+                        id: "limit".into(),
+                        definition: true,
+                        props: vec![
+                            (
+                                "OperationalLimit.OperationalLimitSet".into(),
+                                PropValue::Ref("set".into()),
+                            ),
+                            (
+                                "OperationalLimit.OperationalLimitType".into(),
+                                PropValue::Ref("type".into()),
+                            ),
+                            ("CurrentLimit.value".into(), PropValue::Text(value.into())),
+                        ],
+                    },
+                ],
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn operational_limit_classification_keeps_zero_and_rejects_unsupported_bounds() {
+        for (version, kind_property) in [
+            (
+                CgmesVersion::V2_4_15,
+                "entsoe:OperationalLimitType.limitType",
+            ),
+            (CgmesVersion::V3_0, "eu:OperationalLimitType.kind"),
+        ] {
+            for (value, direction, accepted) in [
+                ("0", None, true),
+                ("100", None, true),
+                ("-1", None, false),
+                ("100", Some("low"), false),
+            ] {
+                let store = operational_limit_store(kind_property, value, direction);
+                let classification =
+                    classify_operational_limit(&store, "limit", "CurrentLimit", version).unwrap();
+                match classification {
+                    OperationalLimitClassification::Accepted {
+                        value: actual,
+                        kind,
+                        ..
+                    } if accepted => {
+                        assert_eq!(actual, value.parse::<f64>().unwrap());
+                        assert_eq!(kind, Some("patl"));
+                    }
+                    OperationalLimitClassification::Rejected(_) if !accepted => {}
+                    other => panic!(
+                        "value={value}, direction={direction:?}, accepted={accepted}: {other:?}"
+                    ),
+                }
+
+                let mut branch = Branch {
+                    name: None,
+                    from: BusId(1),
+                    to: BusId(2),
+                    r: 0.0,
+                    x: 0.1,
+                    b: 0.0,
+                    charging: None,
+                    rate_a: f64::INFINITY,
+                    rate_b: f64::INFINITY,
+                    rate_c: f64::INFINITY,
+                    rating_sets: Vec::new(),
+                    current_ratings: None,
+                    tap: 0.0,
+                    shift: 0.0,
+                    in_service: true,
+                    angmin: -360.0,
+                    angmax: 360.0,
+                    control: None,
+                    solution: None,
+                    uid: None,
+                    route: None,
+                    extras: BTreeMap::new(),
+                };
+                let mut branch_warnings = CgmesDiagnostics::new(&codes::READ_CGMES_FIELD_UNMAPPED);
+                apply_limits_to_targets(
+                    &store,
+                    &["line"],
+                    &mut branch,
+                    10.0,
+                    version,
+                    &mut branch_warnings,
+                )
+                .unwrap();
+                if accepted {
+                    let expected = if value == "0" {
+                        0.0
+                    } else {
+                        powerio_core::electrical::calc_line_apparent_power(
+                            10.0,
+                            value.parse::<f64>().unwrap(),
+                            powerio_core::electrical::SQRT_3,
+                            powerio_core::electrical::ApparentPowerOrder::FactorFirst,
+                        ) / 1000.0
+                    };
+                    assert!((branch.rate_a - expected).abs() < 1e-12);
+                    assert!(branch_warnings.is_empty());
+                } else {
+                    assert_eq!(branch.rate_a, f64::INFINITY);
+                    assert_eq!(branch_warnings.len(), 1);
+                }
+
+                let mut warnings = CgmesDiagnostics::new(&codes::READ_CGMES_RECORD_UNMAPPED);
+                let limits =
+                    loading_limits(&store, "set", "CurrentLimit", version, &mut warnings).unwrap();
+                if value == "0" {
+                    let limits = limits.expect("zero is a retained finite limit");
+                    assert_eq!(limits.permanent_limit, Some(0.0));
+                    assert!(warnings.is_empty());
+                } else if !accepted {
+                    assert!(limits.is_none());
+                    assert_eq!(warnings.len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_operational_limit_is_the_tightest_branch_bound() {
+        for (version, kind_property) in [
+            (
+                CgmesVersion::V2_4_15,
+                "entsoe:OperationalLimitType.limitType",
+            ),
+            (CgmesVersion::V3_0, "eu:OperationalLimitType.kind"),
+        ] {
+            let mut store = operational_limit_store(kind_property, "0", None);
+            store
+                .merge(CimDocument {
+                    cim_namespaces: BTreeSet::from(["http://iec.ch/TC57/CIM100#".into()]),
+                    header: None,
+                    objects: vec![CimObject {
+                        class: "CurrentLimit".into(),
+                        id: "positive-limit".into(),
+                        definition: true,
+                        props: vec![
+                            (
+                                "OperationalLimit.OperationalLimitSet".into(),
+                                PropValue::Ref("set".into()),
+                            ),
+                            (
+                                "OperationalLimit.OperationalLimitType".into(),
+                                PropValue::Ref("type".into()),
+                            ),
+                            ("CurrentLimit.value".into(), PropValue::Text("100".into())),
+                        ],
+                    }],
+                })
+                .unwrap();
+
+            let mut branch = Branch {
+                name: None,
+                from: BusId(1),
+                to: BusId(2),
+                r: 0.0,
+                x: 0.1,
+                b: 0.0,
+                charging: None,
+                rate_a: f64::INFINITY,
+                rate_b: f64::INFINITY,
+                rate_c: f64::INFINITY,
+                rating_sets: Vec::new(),
+                current_ratings: None,
+                tap: 0.0,
+                shift: 0.0,
+                in_service: true,
+                angmin: -360.0,
+                angmax: 360.0,
+                control: None,
+                solution: None,
+                uid: None,
+                route: None,
+                extras: BTreeMap::new(),
+            };
+            let mut warnings = CgmesDiagnostics::new(&codes::READ_CGMES_FIELD_UNMAPPED);
+            apply_limits_to_targets(&store, &["line"], &mut branch, 10.0, version, &mut warnings)
+                .unwrap();
+
+            assert_eq!(branch.rate_a, 0.0, "{version:?}");
+            assert!(warnings.is_empty(), "{version:?}: {warnings:?}");
+        }
+    }
 
     #[test]
     fn transformer_terminal_keeps_sequence_when_winding_number_is_missing() {
@@ -6340,6 +6907,102 @@ mod tests {
         )
         .unwrap();
         assert_eq!(island.len(), 2);
+    }
+
+    #[test]
+    fn first_profile_duplicate_properties_preserve_order_and_distinct_repeatable_values() {
+        let mut document = document_with_property(true, PropValue::Text("10".into()));
+        let props = &mut document.objects[0].props;
+        for (name, value) in [
+            ("Extension.first", PropValue::Text("one".into())),
+            ("EnergyConsumer.p", PropValue::Text("10".into())),
+            ("Extension.second", PropValue::Text("two".into())),
+            ("Extension.first", PropValue::Text("one".into())),
+            (
+                "TopologicalIsland.TopologicalNodes",
+                PropValue::Ref("a".into()),
+            ),
+            (
+                "TopologicalIsland.TopologicalNodes",
+                PropValue::Ref("a".into()),
+            ),
+            (
+                "TopologicalIsland.TopologicalNodes",
+                PropValue::Ref("b".into()),
+            ),
+            (
+                "TopologicalIsland.TopologicalNodes",
+                PropValue::Ref("b".into()),
+            ),
+            (
+                "TopologicalIsland.TopologicalNodes",
+                PropValue::Ref("a".into()),
+            ),
+        ] {
+            props.push((name.into(), value));
+        }
+        let mut store = Store::default();
+        store.merge(document).unwrap();
+        let values = store.objects[0]
+            .props
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            vec![
+                ("EnergyConsumer.p", "10"),
+                ("Extension.first", "one"),
+                ("Extension.second", "two"),
+                ("TopologicalIsland.TopologicalNodes", "a"),
+                ("TopologicalIsland.TopologicalNodes", "b"),
+            ]
+        );
+        // A later profile restating a member adds nothing; a new member is
+        // appended. Identical RDF statements collapse whatever their position.
+        let mut later = document_with_property(false, PropValue::Text("10".into()));
+        for node in ["b", "c"] {
+            later.objects[0].props.push((
+                "TopologicalIsland.TopologicalNodes".into(),
+                PropValue::Ref(node.into()),
+            ));
+        }
+        store.merge(later).unwrap();
+        let nodes = store.objects[0]
+            .props
+            .iter()
+            .filter(|(name, _)| name.as_str() == "TopologicalIsland.TopologicalNodes")
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(nodes, ["a", "b", "c"]);
+        assert_eq!(store.objects[0].props.len(), 6);
+    }
+
+    #[test]
+    fn first_profile_conflicts_keep_first_value_and_kind_in_error() {
+        for conflicting in [
+            PropValue::Text("changed".into()),
+            PropValue::Ref("first".into()),
+        ] {
+            let mut document = document_with_property(true, PropValue::Text("10".into()));
+            document.objects[0].props.extend([
+                ("Extension.value".into(), PropValue::Text("first".into())),
+                ("EnergyConsumer.p".into(), PropValue::Text("10".into())),
+                (
+                    "Extension.other".into(),
+                    PropValue::Text("untouched".into()),
+                ),
+                ("Extension.value".into(), conflicting.clone()),
+            ]);
+            let error = Store::default().merge(document).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "CGMES read error: RDF object `load` assigns conflicting `Extension.value` values: text `first` and {}",
+                    describe_property_value(&conflicting),
+                )
+            );
+        }
     }
 
     #[test]

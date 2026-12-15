@@ -145,19 +145,10 @@ pub(super) fn sequence_impedance(code: &DistLineCode, length: f64) -> Option<[Co
     let result = if z[0][1] == z[0][2] {
         // DSS's Z1=Z2 branch uses exact (Z0-Z1)/3 mutual impedance.
         // The truncated rotation constants below apply only to Z1!=Z2.
-        let sequence = z[0][0] - z[0][1];
-        [z[0][0] + 2.0 * z[0][1], sequence, sequence]
+        let (sequence, zero) = crate::sequence::calc_sequence_from_phase(z[0][0], z[0][1]);
+        [zero, sequence, sequence]
     } else {
-        let alpha = Complex64::new(-0.5, 0.866_025);
-        let first_rotation = alpha - 1.0;
-        let second_rotation = alpha * alpha - 1.0;
-        let upper_delta = 3.0 * (z[0][1] - z[0][0]);
-        let lower_delta = 3.0 * (z[0][2] - z[0][0]);
-        let denominator = first_rotation * first_rotation - second_rotation * second_rotation;
-        let positive = (upper_delta * first_rotation - lower_delta * second_rotation) / denominator;
-        let negative = (lower_delta * first_rotation - upper_delta * second_rotation) / denominator;
-        let zero = 3.0 * z[0][0] - positive - negative;
-        [zero, positive, negative]
+        crate::sequence::calc_circulant_sequence_from_phase(z[0])
     };
     if result[1] == Complex64::default()
         || result
@@ -275,17 +266,24 @@ impl DssWriter {
                 } else {
                     format!("New Vsource.{name}")
                 };
+                // The private bus takes the port's node number, so the
+                // helper line names one node at both ends, as PMD's Kron
+                // reduction requires (#765).
+                let node = super::ideal_switches::node_numbers(&port, &source.bus)
+                    .pop()
+                    .filter(|n| n != "0")
+                    .unwrap_or_else(|| "1".into());
                 // R + (-R) is exact: internal-node KCL eliminates both
                 // resistances and leaves V(port)-V(reference)=E. Neither is
                 // an epsilon, and each conductor retains its own phasor.
                 self.line_out(&format!(
-                    "{head} phases=1 bus1={name}.1 bus2={reference} basekv={} pu={} angle={} frequency={} basefreq={} r1=1 x1=0 r0=1 x0=0",
+                    "{head} phases=1 bus1={name}.{node} bus2={reference} basekv={} pu={} angle={} frequency={} basefreq={} r1=1 x1=0 r0=1 x0=0",
                     num(if magnitude == 0.0 { 0.001 } else { magnitude / 1000.0 }),
                     i32::from(magnitude != 0.0), num(angle * crate::dss::source::NATIVE_DEGREES_PER_RADIAN - 360.0),
                     num(net.base_frequency()), num(net.base_frequency()),
                 ));
                 self.line_out(&format!(
-                    "New Line.{name} phases=1 bus1={name}.1 bus2={port} length=1 r1=-1 x1=0 r0=-1 x0=0 c1=0 c0=0 basefreq={} units=m",
+                    "New Line.{name} phases=1 bus1={name}.{node} bus2={port} length=1 r1=-1 x1=0 r0=-1 x0=0 c1=0 c0=0 basefreq={} units=m",
                     num(net.base_frequency()),
                 ));
                 count += 1;

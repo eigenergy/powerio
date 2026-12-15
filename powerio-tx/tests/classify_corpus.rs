@@ -35,6 +35,13 @@ const EXPECTED: &[(&str, &str, Option<&str>)] = &[
         "distribution",
         Some("bmopf-json"),
     ),
+    // A three-phase pandapower network: the header names only pandapowerNet.
+    // The facade reads its tables and parses it to a MulticonductorNetwork.
+    (
+        "dist/pandapower/tiny_3ph.json",
+        "transmission",
+        Some("pandapower-json"),
+    ),
     (
         "dist/pmd/fourwire_linecode.json",
         "distribution",
@@ -103,6 +110,12 @@ const EXPECTED: &[(&str, &str, Option<&str>)] = &[
     // profile does not.
     (
         "dist/ravens/case3_balanced.json",
+        "distribution",
+        Some("ravens-json"),
+    ),
+    // This fragment states the machine connection on the equipment itself.
+    (
+        "dist/ravens/GeneratorPhaseConnections.json",
         "distribution",
         Some("ravens-json"),
     ),

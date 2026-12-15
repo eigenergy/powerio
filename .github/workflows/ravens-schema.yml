@@ -39,10 +39,18 @@ jobs:
           python-version: '3.12'
       - name: Build the current CLI
         run: cargo build --locked -p powerio-cli
+      - name: Convert six native distribution inputs to all three formats
+        run: |
+          python evals/validation/ravens/check_interchange.py \
+            --powerio target/debug/powerio --upstream mg-ravens-oracle \
+            --report target/multiconductor-interchange.json
       - name: Install the native oracle
         run: |
           python -m venv .venv-ravens
-          .venv-ravens/bin/python -m pip install ./mg-ravens-oracle -r evals/validation/ravens/requirements.txt
+          # The requirements file pins the oracle's whole runtime environment,
+          # including security releases newer than its declared ranges.
+          .venv-ravens/bin/python -m pip install -r evals/validation/ravens/requirements.txt
+          .venv-ravens/bin/python -m pip install --no-deps ./mg-ravens-oracle
       - name: Generate the unmodified upstream schema
         run: .venv-ravens/bin/python evals/validation/ravens/generate_schema.py mg-ravens-oracle target/ravens-upstream-schema.json
       - name: Check both profiles through PowerIO IR
@@ -56,6 +64,7 @@ jobs:
         with:
           name: ravens-schema-evidence
           path: |
+            target/multiconductor-interchange.json
             target/ravens-schema-report.md
             target/ravens-upstream-schema.json
           if-no-files-found: ignore

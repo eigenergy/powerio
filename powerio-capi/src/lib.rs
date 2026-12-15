@@ -1,4 +1,4 @@
-//! PowerIO C ABI, version 7.
+//! PowerIO C ABI.
 //!
 //! The ABI exposes the same four representation operations as Rust:
 //! [`pio_parse`], [`pio_emit`], [`pio_module_serialize`], and
@@ -56,8 +56,20 @@ pub mod diagnostics;
 #[cfg(test)]
 mod parse_options_tests;
 
-/// C ABI version.
-pub const PIO_ABI_VERSION: u32 = 7;
+/// Major number of the PowerIO release this header was generated from.
+///
+/// A program compiled against this header works with a library from the same
+/// release series, as Cargo defines it (the same major and minor numbers
+/// before 1.0, the same major number from 1.0 on), at this release or a newer
+/// one. Compare the three numbers with `pio_version_numbers` before you use
+/// the library.
+pub const PIO_VERSION_MAJOR: u32 = 0;
+
+/// Minor number of the PowerIO release this header was generated from.
+pub const PIO_VERSION_MINOR: u32 = 12;
+
+/// Patch number of the PowerIO release this header was generated from.
+pub const PIO_VERSION_PATCH: u32 = 5;
 
 // ---- views -----------------------------------------------------------------
 
@@ -81,6 +93,15 @@ impl PioStringView {
             len: text.len(),
         }
     }
+}
+
+/// The three numbers of a PowerIO release, such as 0.12.0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PioVersionView {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
 }
 
 /// One borrowed source byte range from a diagnostic.
@@ -728,6 +749,10 @@ pub struct PioBalancedThreeWindingTransformerView {
     pub magnetizing_conductance_pu: f64,
     pub magnetizing_susceptance_pu: f64,
     pub in_service: bool,
+    /// Where the magnetizing admittance connects: `star_point` (between the
+    /// star point and ground) or `winding1_terminal` (between winding 1's bus
+    /// and ground, outside its ratio, as PSS/E states it).
+    pub magnetizing_connection: PioStringView,
 }
 
 /// One balanced control area.
@@ -1373,7 +1398,7 @@ pub struct PioMulticonductorGeoView {
 
 /// Exact table lengths in a multiconductor network.
 ///
-/// Source extension `extras` maps are not exposed through ABI 7. They are
+/// Source extension `extras` maps are not exposed through the C ABI. They are
 /// retained by PowerIO for same format emission but are not PowerIO domain data.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2508,6 +2533,14 @@ macro_rules! opaque_handle {
     };
 }
 
+opaque_handle!(
+    /// Shared bounded file inventory; parsed modules own their selected source bytes.
+    PioCollection,
+    powerio::Collection
+);
+mod collection;
+pub use collection::*;
+
 // ---- errors and diagnostics ------------------------------------------------
 
 struct ErrorInner {
@@ -2632,6 +2665,12 @@ unsafe fn input_bytes<'a>(
     len: usize,
     argument: &str,
 ) -> Result<&'a [u8], *mut PioError> {
+    if len > isize::MAX as usize {
+        return Err(boundary_error(
+            &codes::BIND_CAPI_INVALID_ARGUMENT,
+            format!("{argument} length exceeds the maximum Rust slice length"),
+        ));
+    }
     if data.is_null() {
         if len == 0 {
             return Ok(&[]);
@@ -2689,16 +2728,24 @@ unsafe fn optional_str<'a>(
     unsafe { input_str(data, len, argument) }.map(Some)
 }
 
-/// Return the ABI number compiled into this library.
-#[unsafe(no_mangle)]
-pub extern "C" fn pio_abi_version() -> u32 {
-    PIO_ABI_VERSION
-}
-
 /// Return the PowerIO crate version.
 #[unsafe(no_mangle)]
 pub extern "C" fn pio_version() -> PioStringView {
     PioStringView::new(powerio::VERSION)
+}
+
+/// Return the release of this library as numbers.
+///
+/// The library works with a program compiled against a header from the same
+/// release series at the library's release or an older one; see
+/// `PIO_VERSION_MAJOR`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pio_version_numbers() -> PioVersionView {
+    PioVersionView {
+        major: PIO_VERSION_MAJOR,
+        minor: PIO_VERSION_MINOR,
+        patch: PIO_VERSION_PATCH,
+    }
 }
 
 /// The failure's stable diagnostic code.
@@ -4877,43 +4924,7 @@ pub unsafe extern "C" fn pio_parse_with_options(
                     .format(format)
                     .map_err(|failure| error_from_core(&failure))?;
             }
-            if let Some(selections) = selections.as_ref() {
-                options.acquisition_root = optional_str(
-                    selections.acquisition_root.data,
-                    selections.acquisition_root.len,
-                    "acquisition_root",
-                )?
-                .map(PathBuf::from);
-                if let Some(sincal) = selections.sincal_multiconductor.as_ref() {
-                    let mut selection = powerio_tnd::formats::sincal::SincalReadOptions::default();
-                    selection.variant = sincal.has_variant.then_some(sincal.variant);
-                    selection.snapshot_hours =
-                        sincal.has_snapshot_hours.then_some(sincal.snapshot_hours);
-                    selection.acquired_tables = optional_str(
-                        sincal.acquired_tables.data,
-                        sincal.acquired_tables.len,
-                        "acquired_tables",
-                    )?
-                    .map(str::to_owned);
-                    selection.assume_inactive_source_controls =
-                        sincal.assume_inactive_source_controls;
-                    options.sincal_multiconductor = Some(selection);
-                }
-                if let Some(sincal) = selections.sincal_balanced.as_ref() {
-                    let mut selection =
-                        powerio_tnd::formats::sincal::SincalBalancedReadOptions::default();
-                    selection.variant = sincal.has_variant.then_some(sincal.variant);
-                    selection.snapshot_hours =
-                        sincal.has_snapshot_hours.then_some(sincal.snapshot_hours);
-                    selection.acquired_tables = optional_str(
-                        sincal.acquired_tables.data,
-                        sincal.acquired_tables.len,
-                        "acquired_tables",
-                    )?
-                    .map(str::to_owned);
-                    options.sincal_balanced = Some(selection);
-                }
-            }
+            apply_parse_selections(&mut options, selections)?;
             powerio::parse_with_options(source.clone(), &options)
                 .map(module_handle)
                 .map_err(|failure| error_from_core(&failure))
@@ -4921,11 +4932,56 @@ pub unsafe extern "C" fn pio_parse_with_options(
     }
 }
 
+unsafe fn apply_parse_selections(
+    options: &mut powerio::ParseOptions,
+    selections: *const PioParseOptions,
+) -> Result<(), *mut PioError> {
+    unsafe {
+        if let Some(selections) = selections.as_ref() {
+            options.acquisition_root = optional_str(
+                selections.acquisition_root.data,
+                selections.acquisition_root.len,
+                "acquisition_root",
+            )?
+            .map(PathBuf::from);
+            if let Some(sincal) = selections.sincal_multiconductor.as_ref() {
+                let mut selection = powerio_tnd::formats::sincal::SincalReadOptions::default();
+                selection.variant = sincal.has_variant.then_some(sincal.variant);
+                selection.snapshot_hours =
+                    sincal.has_snapshot_hours.then_some(sincal.snapshot_hours);
+                selection.acquired_tables = optional_str(
+                    sincal.acquired_tables.data,
+                    sincal.acquired_tables.len,
+                    "acquired_tables",
+                )?
+                .map(str::to_owned);
+                selection.assume_inactive_source_controls = sincal.assume_inactive_source_controls;
+                options.sincal_multiconductor = Some(selection);
+            }
+            if let Some(sincal) = selections.sincal_balanced.as_ref() {
+                let mut selection =
+                    powerio_tnd::formats::sincal::SincalBalancedReadOptions::default();
+                selection.variant = sincal.has_variant.then_some(sincal.variant);
+                selection.snapshot_hours =
+                    sincal.has_snapshot_hours.then_some(sincal.snapshot_hours);
+                selection.acquired_tables = optional_str(
+                    sincal.acquired_tables.data,
+                    sincal.acquired_tables.len,
+                    "acquired_tables",
+                )?
+                .map(str::to_owned);
+                options.sincal_balanced = Some(selection);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deserialize one PowerIO IR source.
 ///
-/// A document carries the independent PowerIO IR version reported by
-/// `pio_schema_report`. This library refuses any unsupported identity or
-/// version through `error`, naming what it found.
+/// A document carries the PowerIO IR schema name and version that
+/// `pio_schema_report` reports. This library refuses any unsupported identity
+/// or version through `error`, naming what it found.
 ///
 /// # Safety
 /// Pointers and handles must satisfy the crate-level safety requirements.
@@ -6924,12 +6980,7 @@ pub unsafe extern "C" fn pio_calculation_instance_multiconductor_network(
 }
 
 fn branch_susceptance_formula_name(formula: BranchSusceptanceFormula) -> &'static str {
-    match formula {
-        BranchSusceptanceFormula::ReactanceOnly => "reactance_only",
-        BranchSusceptanceFormula::TapAdjustedReactance => "tap_adjusted_reactance",
-        BranchSusceptanceFormula::SeriesSusceptance => "series_susceptance",
-        _ => "unknown",
-    }
+    formula.formula_name()
 }
 
 unsafe fn require_calculation_instance<'a>(
@@ -6987,7 +7038,7 @@ fn opf_analysis_branch_source(
         _ => Err(boundary_error(
             &codes::REQUEST_CAPI_TYPE_MISMATCH,
             format!(
-                "the {preparation} OPF preparation has an analysis branch source unsupported by ABI 7"
+                "the {preparation} OPF preparation has an analysis branch source unsupported by the C ABI"
             ),
         )),
     }
@@ -7057,13 +7108,13 @@ pub unsafe extern "C" fn pio_dc_opf_preparation_summary(
             let units = opf_preparation_units_name(preparation.units).ok_or_else(|| {
                 boundary_error(
                     &codes::REQUEST_CAPI_TYPE_MISMATCH,
-                    "the DC OPF preparation uses units unsupported by ABI 7",
+                    "the DC OPF preparation uses units unsupported by the C ABI",
                 )
             })?;
             let objective = prepared_objective_name(preparation.objective).ok_or_else(|| {
                 boundary_error(
                     &codes::REQUEST_CAPI_TYPE_MISMATCH,
-                    "the DC OPF preparation uses an objective unsupported by ABI 7",
+                    "the DC OPF preparation uses an objective unsupported by the C ABI",
                 )
             })?;
             *require_output(output, "output")? = PioDcOpfPreparationView {
@@ -7313,13 +7364,13 @@ pub unsafe extern "C" fn pio_ac_opf_preparation_summary(
             let units = opf_preparation_units_name(preparation.units).ok_or_else(|| {
                 boundary_error(
                     &codes::REQUEST_CAPI_TYPE_MISMATCH,
-                    "the AC OPF preparation uses units unsupported by ABI 7",
+                    "the AC OPF preparation uses units unsupported by the C ABI",
                 )
             })?;
             let objective = prepared_objective_name(preparation.objective).ok_or_else(|| {
                 boundary_error(
                     &codes::REQUEST_CAPI_TYPE_MISMATCH,
-                    "the AC OPF preparation uses an objective unsupported by ABI 7",
+                    "the AC OPF preparation uses an objective unsupported by the C ABI",
                 )
             })?;
             *require_output(output, "output")? = PioAcOpfPreparationView {
@@ -10309,6 +10360,16 @@ pub unsafe extern "C" fn pio_value_release(value: *mut PioValueHandle) {
 
 // ---- collections -----------------------------------------------------------
 
+/// A borrowed time label and optional duration in seconds. The label remains
+/// valid while the time-series handle is live and unmodified.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PioTimePointView {
+    pub label: PioStringView,
+    pub duration_seconds: f64,
+    pub has_duration: bool,
+}
+
 fn time_series(value: &ValueInner) -> Option<&PioTimeSeries> {
     match value.value()? {
         PioValue::TimeSeries(series) => Some(series),
@@ -10331,6 +10392,52 @@ pub unsafe extern "C" fn pio_time_series_len(series: *const PioTimeSeriesHandle)
     unsafe { PioTimeSeriesHandle::get(series) }
         .and_then(time_series)
         .map_or(0, PioTimeSeries::len)
+}
+
+/// Read time metadata at a zero-based position without serializing the value.
+/// Returns false and reports an error for an invalid handle, index or output.
+///
+/// # Safety
+/// Pointers and handles must satisfy the crate-level safety requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pio_time_series_time_point(
+    series: *const PioTimeSeriesHandle,
+    index: usize,
+    out: *mut PioTimePointView,
+    error: *mut *mut PioError,
+) -> bool {
+    unsafe {
+        entry(error, false, || {
+            if out.is_null() {
+                return Err(boundary_error(
+                    &codes::BIND_CAPI_NULL_ARGUMENT,
+                    "out must not be NULL",
+                ));
+            }
+            let values = PioTimeSeriesHandle::get(series)
+                .and_then(time_series)
+                .ok_or_else(|| {
+                    boundary_error(
+                        &codes::BIND_CAPI_NULL_HANDLE,
+                        "a live time-series handle is required",
+                    )
+                })?;
+            let point = values.time_points().get(index).ok_or_else(|| {
+                boundary_error(
+                    &codes::BIND_CAPI_INDEX_OUT_OF_RANGE,
+                    format!("time series index {index} is out of range"),
+                )
+            })?;
+            out.write(PioTimePointView {
+                label: PioStringView::new(point.label()),
+                duration_seconds: point
+                    .duration()
+                    .map_or(0.0, |duration| duration.as_secs_f64()),
+                has_duration: point.duration().is_some(),
+            });
+            Ok(true)
+        })
+    }
 }
 
 ///
@@ -14554,9 +14661,20 @@ pub unsafe extern "C" fn pio_balanced_network_three_winding_transformer_at(
                 magnetizing_conductance_pu: transformer.mag_g,
                 magnetizing_susceptance_pu: transformer.mag_b,
                 in_service: transformer.in_service,
+                magnetizing_connection: PioStringView::new(magnetizing_connection_name(
+                    transformer.magnetizing_connection,
+                )),
             };
             Ok(true)
         })
+    }
+}
+
+/// The stable name of a three winding transformer's magnetizing connection.
+fn magnetizing_connection_name(connection: powerio::MagnetizingConnection) -> &'static str {
+    match connection {
+        powerio::MagnetizingConnection::Winding1Terminal => "winding1_terminal",
+        _ => "star_point",
     }
 }
 
@@ -18068,6 +18186,7 @@ struct EmitResultInner {
     fidelity: &'static str,
     artifacts: Vec<ArtifactRecord>,
     diagnostics: Arc<DiagnosticsInner>,
+    element_map: Option<String>,
 }
 
 struct ArtifactInner {
@@ -18104,6 +18223,7 @@ fn emit_result_handle(result: EmitResult) -> Result<*mut PioEmitResult, *mut Pio
     let diagnostics = Arc::new(DiagnosticsInner {
         owner: DiagnosticsOwner::Owned(result.diagnostics().to_vec()),
     });
+    let element_map = result.element_map().map(powerio::ElementMap::to_json);
     let artifacts = match result.into_output() {
         EmittedOutput::Memory { artifacts } => artifacts
             .into_iter()
@@ -18134,6 +18254,7 @@ fn emit_result_handle(result: EmitResult) -> Result<*mut PioEmitResult, *mut Pio
         fidelity,
         artifacts,
         diagnostics,
+        element_map,
     }))
 }
 
@@ -18219,6 +18340,24 @@ pub unsafe extern "C" fn pio_emit_result_layout(result: *const PioEmitResult) ->
 pub unsafe extern "C" fn pio_emit_result_fidelity(result: *const PioEmitResult) -> PioStringView {
     unsafe { PioEmitResult::get(result) }.map_or(PioStringView::EMPTY, |result| {
         PioStringView::new(result.fidelity)
+    })
+}
+
+/// The element map as JSON: which written row each bus, branch, and
+/// generator became. An empty view when the emission recorded no map (a
+/// retained source echo, or a target whose writer records none).
+///
+/// # Safety
+/// Pointers and handles must satisfy the crate-level safety requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pio_emit_result_element_map(
+    result: *const PioEmitResult,
+) -> PioStringView {
+    unsafe { PioEmitResult::get(result) }.map_or(PioStringView::EMPTY, |result| {
+        result
+            .element_map
+            .as_deref()
+            .map_or(PioStringView::EMPTY, PioStringView::new)
     })
 }
 
@@ -18699,10 +18838,10 @@ fn collect_solution_values(solution: &PioValue, quantity: &str) -> Result<Vec<f6
                 }
                 "generator_active_power" => values.generator_active_power.clone(),
                 "generator_reactive_power" => values.generator_reactive_power.clone(),
-                "branch_from_active_power" => values.branch_from_active_power.clone(),
-                "branch_from_reactive_power" => values.branch_from_reactive_power.clone(),
-                "branch_to_active_power" => values.branch_to_active_power.clone(),
-                "branch_to_reactive_power" => values.branch_to_reactive_power.clone(),
+                "branch_from_active_flow" => values.branch_from_active_flow.clone(),
+                "branch_from_reactive_flow" => values.branch_from_reactive_flow.clone(),
+                "branch_to_active_flow" => values.branch_to_active_flow.clone(),
+                "branch_to_reactive_flow" => values.branch_to_reactive_flow.clone(),
                 _ => return Err(unknown()),
             }
         }
@@ -18773,6 +18912,10 @@ fn collect_solution_values(solution: &PioValue, quantity: &str) -> Result<Vec<f6
                 .collect(),
             "source_active_injection" => solution.source_active_injections().to_vec(),
             "generator_active_power" => solution.generator_active_powers().to_vec(),
+            "generator_coil_active_power" => solution
+                .generator_coil_active_powers()
+                .map(<[f64]>::to_vec)
+                .ok_or_else(unknown)?,
             _ => return Err(unknown()),
         },
         _ => {
@@ -18914,15 +19057,13 @@ pub unsafe extern "C" fn pio_ac_scuc_solution_get_values_at(
 }
 
 fn formula(name: Option<&str>) -> Result<BranchSusceptanceFormula, *mut PioError> {
-    match name.unwrap_or("series_susceptance") {
-        "series_susceptance" => Ok(BranchSusceptanceFormula::SeriesSusceptance),
-        "tap_adjusted_reactance" => Ok(BranchSusceptanceFormula::TapAdjustedReactance),
-        "reactance_only" => Ok(BranchSusceptanceFormula::ReactanceOnly),
-        other => Err(boundary_error(
+    let name = name.unwrap_or("series_susceptance");
+    BranchSusceptanceFormula::from_formula_name(name).ok_or_else(|| {
+        boundary_error(
             &codes::REQUEST_CAPI_UNKNOWN_FORMULA,
-            format!("unknown branch susceptance formula '{other}'"),
-        )),
-    }
+            format!("unknown branch susceptance formula '{name}'"),
+        )
+    })
 }
 
 unsafe fn dc_operators(
@@ -19808,6 +19949,12 @@ unsafe fn dc_vector(
     }
 }
 
+/// Signed branch by bus incidence matrix of a balanced network. `formula`
+/// names the branch susceptance formula, which decides the zero impedance
+/// guard: `series_susceptance` (the default when `formula` is NULL),
+/// `series_susceptance_no_phase_shift`, `tap_adjusted_reactance`,
+/// `tap_adjusted_series_susceptance`, or `reactance_only`. Any other token
+/// fails with `REQUEST.CAPI.UNKNOWN_FORMULA`.
 ///
 /// # Safety
 /// Pointers and handles must satisfy the crate-level safety requirements.
@@ -20098,7 +20245,7 @@ opaque_handle!(
     StringInner
 );
 
-/// Return version information for this ABI and the PowerIO IR serializer/deserializer.
+/// Return version information for this library and the PowerIO IR serializer/deserializer.
 ///
 /// # Safety
 /// Pointers and handles must satisfy the crate-level safety requirements.
@@ -20108,13 +20255,12 @@ pub unsafe extern "C" fn pio_schema_report(error: *mut *mut PioError) -> *mut Pi
         entry(error, std::ptr::null_mut(), || {
             serde_json::to_string(&serde_json::json!({
                 "powerio_version": powerio::VERSION,
-                "abi": PIO_ABI_VERSION,
                 "powerio_ir": {
                     "schema": powerio::IR_SCHEMA_NAME,
                     "version": powerio::IR_VERSION
                 },
-                "bmopf_schema": powerio_dist::BMOPF_SCHEMA_VERSION,
-                // ABI 7 exports one fixed symbol set. Matrices, the
+                "bmopf_schema": powerio_dist::BMOPF_SCHEMA_ID,
+                // The C ABI exports one fixed symbol set. Matrices, the
                 // multiconductor model, and calculation types are always
                 // present; only GridFM Parquet support is a build option.
                 "features": {
@@ -20124,7 +20270,7 @@ pub unsafe extern "C" fn pio_schema_report(error: *mut *mut PioError) -> *mut Pi
                     "prob": true
                 },
                 "foreign_schemas": {
-                    "bmopf": powerio_dist::BMOPF_SCHEMA_VERSION
+                    "bmopf": powerio_dist::BMOPF_SCHEMA_ID
                 },
                 "error_categories": powerio_core::ErrorCategory::TOKENS,
                 "diagnostic_namespaces": powerio_core::DiagnosticStage::NAMESPACES,
@@ -20818,7 +20964,29 @@ pub unsafe extern "C" fn pio_ac_ots_solution_materialize(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dc_formula_names_include_the_additive_variants() {
+        for name in [
+            "series_susceptance",
+            "tap_adjusted_reactance",
+            "reactance_only",
+            "tap_adjusted_series_susceptance",
+            "series_susceptance_no_phase_shift",
+        ] {
+            let parsed = super::formula(Some(name)).expect("stable formula");
+            assert_eq!(super::branch_susceptance_formula_name(parsed), name);
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn input_slice_rejects_lengths_that_cannot_form_rust_slices() {
+        unsafe {
+            let error = input_bytes(std::ptr::null(), isize::MAX as usize + 1, "data").unwrap_err();
+            assert_eq!(error_code_text(error), "BIND.CAPI.INVALID_ARGUMENT");
+        }
+    }
 
     #[test]
     fn powermodels_construction_preserves_stated_frequency() {
@@ -21208,21 +21376,45 @@ mod tests {
     }
 
     #[test]
-    fn reports_abi_seven() {
-        assert_eq!(pio_abi_version(), 7);
-        assert_eq!(PIO_ABI_VERSION, 7);
+    fn header_version_is_the_crate_version() {
+        let numbers = [
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+        ]
+        .map(|number| number.parse::<u32>().unwrap());
+        assert_eq!(
+            [PIO_VERSION_MAJOR, PIO_VERSION_MINOR, PIO_VERSION_PATCH],
+            numbers,
+            "update PIO_VERSION_* with the workspace version and regenerate powerio.h"
+        );
+        let version = pio_version_numbers();
+        assert_eq!([version.major, version.minor, version.patch], numbers);
+        // A prerelease (1.0.0-rc.1) states its core release in the numbers
+        // and the whole version in the string.
+        let text = unsafe { view_text(pio_version()) };
+        assert_eq!(text, powerio::VERSION);
+        assert_eq!(
+            text.split_once('-').map_or(text.as_str(), |(core, _)| core),
+            format!("{}.{}.{}", version.major, version.minor, version.patch)
+        );
+    }
+
+    #[test]
+    fn reports_schema_versions() {
         unsafe {
             let mut error = std::ptr::null_mut();
             let report = pio_schema_report(&mut error);
             assert!(!report.is_null(), "{}", error_text(error));
             let parsed: serde_json::Value =
                 serde_json::from_str(&view_text(pio_string_view(report))).unwrap();
-            assert_eq!(parsed["abi"], 7);
+            assert!(parsed.get("abi").is_none());
+            assert_eq!(parsed["powerio_version"], powerio::VERSION);
             assert_eq!(parsed["powerio_ir"]["schema"], powerio::IR_SCHEMA_NAME);
             assert_eq!(parsed["powerio_ir"]["version"], powerio::IR_VERSION);
             assert_eq!(
                 parsed["bmopf_schema"],
-                serde_json::json!(powerio_dist::BMOPF_SCHEMA_VERSION)
+                serde_json::json!(powerio_dist::BMOPF_SCHEMA_ID)
             );
             assert_eq!(parsed["foreign_schemas"]["bmopf"], parsed["bmopf_schema"]);
             assert_eq!(
@@ -22469,6 +22661,44 @@ mod tests {
     }
 
     #[test]
+    fn mc_ac_opf_coil_dispatch_is_a_quantity_only_when_recorded() {
+        // A DELTA generator on the three phases has three coils.
+        let mut network = multiconductor_network();
+        network
+            .generators_mut()
+            .push(powerio_dist::DistGenerator::new(
+                "g",
+                "source",
+                vec!["1".into(), "2".into(), "3".into()],
+                powerio_dist::Configuration::Delta,
+                Vec::new(),
+                Vec::new(),
+            ));
+        let solution = powerio_prob::McAcOpfSolution::new(
+            Arc::new(powerio_prob::McAcOpfInstance::from_network(network).unwrap()),
+            powerio_prob::Termination::Converged,
+            vec![240.0; 3],
+            vec![0.0; 3],
+            vec![0.0; 3],
+            vec![0.0; 3],
+            0.0,
+        )
+        .unwrap();
+        let quantity = "generator_coil_active_power";
+        let absent = PioValue::McAcOpfSolution(solution.clone());
+        assert!(collect_solution_values(&absent, quantity).is_err());
+        let recorded = PioValue::McAcOpfSolution(
+            solution
+                .with_generator_coil_active_powers(vec![1.0, 2.0, 3.0])
+                .unwrap(),
+        );
+        assert_eq!(
+            collect_solution_values(&recorded, quantity).unwrap(),
+            vec![1.0, 2.0, 3.0]
+        );
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn every_solution_exposes_its_owner_rooted_instance() {
         unsafe {
@@ -22549,10 +22779,10 @@ mod tests {
             socwr_values.branch_voltage_product_imaginary = vec![0.0; branches];
             socwr_values.generator_active_power = vec![0.0; generators];
             socwr_values.generator_reactive_power = vec![0.0; generators];
-            socwr_values.branch_from_active_power = vec![0.0; branches];
-            socwr_values.branch_from_reactive_power = vec![0.0; branches];
-            socwr_values.branch_to_active_power = vec![0.0; branches];
-            socwr_values.branch_to_reactive_power = vec![0.0; branches];
+            socwr_values.branch_from_active_flow = vec![0.0; branches];
+            socwr_values.branch_from_reactive_flow = vec![0.0; branches];
+            socwr_values.branch_to_active_flow = vec![0.0; branches];
+            socwr_values.branch_to_reactive_flow = vec![0.0; branches];
             socwr_values.three_winding_transformer_terminal_powers =
                 vec![Default::default(); three_winding];
             let socwr = powerio_prob::solution::SocwrOpfSolution::new(
@@ -25220,7 +25450,7 @@ mod tests {
 
     #[test]
     fn sincal_multiconductor_uses_existing_owner_rooted_handles_and_echo() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(include_str!(
                 "../../tests/data/sincal/synthetic-multiconductor.sql"
@@ -25843,6 +26073,96 @@ mod tests {
             }
 
             pio_calculation_solution_release(solution);
+            pio_module_release(module);
+        }
+    }
+
+    #[test]
+    fn temporal_metadata_outlives_its_parent_and_checks_bounds() {
+        unsafe {
+            let text = br#"{"system":{"baseMVA":100,"time_keys":["morning","evening"],"time_period_length_minutes":15},"elements":{"bus":{"7":{"matpower_bustype":"ref"}},"load":{"1":{"bus":"7","p_load":{"data_type":"time_series","values":[10,20]}}}}}"#;
+            let parsed =
+                powerio::parse(Source::from_memory("case.egret.json", text.to_vec()).unwrap())
+                    .unwrap();
+            let module = module_handle(parsed);
+            let value = pio_module_value(module);
+            let mut error = std::ptr::null_mut();
+            let series = pio_value_time_series(value, &mut error);
+            assert!(!series.is_null(), "{}", error_text(error));
+            pio_value_release(value);
+            pio_module_release(module);
+            let mut view = std::mem::MaybeUninit::<PioTimePointView>::uninit();
+            assert!(pio_time_series_time_point(
+                series,
+                1,
+                view.as_mut_ptr(),
+                &mut error
+            ));
+            let view = view.assume_init();
+            assert_eq!(view_text(view.label), "evening");
+            assert!(view.has_duration);
+            assert_eq!(view.duration_seconds, 900.0);
+            let mut out = std::mem::MaybeUninit::<PioTimePointView>::uninit();
+            assert!(!pio_time_series_time_point(
+                series,
+                2,
+                out.as_mut_ptr(),
+                &mut error
+            ));
+            assert!(!error.is_null());
+            pio_error_release(error);
+            assert!(!pio_time_series_time_point(
+                series,
+                0,
+                std::ptr::null_mut(),
+                &mut error
+            ));
+            assert!(!error.is_null());
+            pio_error_release(error);
+            pio_time_series_release(series);
+        }
+    }
+
+    #[test]
+    fn emit_result_element_map_is_json_or_empty() {
+        unsafe {
+            let module = parse_case9();
+            let emit = |format: &str| {
+                let mut error = std::ptr::null_mut();
+                let destination = pio_destination_memory(c"out".as_ptr(), 3, &mut error);
+                assert!(!destination.is_null(), "{}", error_text(error));
+                let result = pio_emit(
+                    module,
+                    format.as_ptr().cast(),
+                    format.len(),
+                    destination,
+                    &mut error,
+                );
+                pio_destination_release(destination);
+                assert!(!result.is_null(), "{format}: {}", error_text(error));
+                result
+            };
+
+            // A fresh writer run records the map.
+            let result = emit("surge-json");
+            let map: serde_json::Value =
+                serde_json::from_str(&view_text(pio_emit_result_element_map(result))).unwrap();
+            assert_eq!(map["format"], "surge-json");
+            assert_eq!(map["bus"].as_object().unwrap().len(), 9);
+            assert_eq!(map["branch"]["1-4"]["table"], "branches");
+            assert_eq!(map["branch"]["1-4"]["flip"], false);
+            pio_emit_result_release(result);
+
+            // The retained MATPOWER echo runs no writer.
+            let result = emit("matpower");
+            assert_eq!(
+                view_text(pio_emit_result_fidelity(result)),
+                "exact_same_format"
+            );
+            assert_eq!(pio_emit_result_element_map(result).len, 0);
+            pio_emit_result_release(result);
+
+            assert_eq!(pio_emit_result_element_map(std::ptr::null()).len, 0);
             pio_module_release(module);
         }
     }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use super::lex::{Scanner, Value, VarMap};
 use super::prop::{self, DssClass};
 
-mod static_loads;
+pub(super) mod static_loads;
 use crate::diagnostics::codes as C;
 use crate::error::{Error, Result};
 
@@ -243,6 +243,13 @@ pub struct RawDss {
     pub(super) dependencies: Vec<powerio_core::SourceId>,
     load_powers: BTreeMap<usize, super::load_power::LoadPower>,
     load_shapes: BTreeMap<usize, super::loadshape::Shape>,
+    growth_shapes: BTreeMap<usize, super::growthshape::GrowthShapeRaw>,
+    load_sim: BTreeMap<usize, static_loads::RawLoadSimBinding>,
+    pub(super) sim_events: Vec<super::sim::RawSimEvent>,
+    solve_seen: bool,
+    /// Where a second `New Circuit` appeared without an intervening
+    /// `Clear`; the sequential importer refuses such scripts.
+    pub(super) repeated_circuit: Option<String>,
     /// AutoTrans MakeLike copies derived winding state not reconstructed yet.
     pub(super) autotrans_copies: std::collections::BTreeSet<String>,
     /// Capacitor MakeLike copies connection and step state not reconstructed yet.
@@ -266,7 +273,7 @@ pub struct RawDss {
     index: BTreeMap<(String, String), usize>,
     active: Option<usize>,
     /// Properties, source resets, line copy/edit/calculation history and wildcard work,
-    /// charged against `MAX_TOTAL_PROPS`.
+    /// charged against [`DssReadLimits::max_properties`].
     total_props: usize,
     // Source MakeLike copies resolved state, including flags/defaults that
     // an appended property history alone cannot restore. Reset markers refer
@@ -287,7 +294,7 @@ pub struct RawDss {
     total_preserved: usize,
     /// One of the whole parse ceilings was crossed: the terminal refusal is
     /// recorded and no further script text executes.
-    halted: bool,
+    pub(super) halted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -483,7 +490,8 @@ const MAX_TOTAL_DIAGNOSTICS: usize = 1 << 18;
 /// `buscoords` together, on the same rule as the diagnostic ceiling.
 const MAX_TOTAL_PRESERVED: usize = 1 << 20;
 
-/// Script text a single parse may pull in through includes. The include count
+/// Script text a single parse may pull in through includes, unless the caller
+/// raises it with [`DssReadLimits::max_include_bytes`]. The include count
 /// alone still admits amplification: one large file that redirects to itself is
 /// re-executed once per load, so a few megabytes of input buy thousands of
 /// times that in scanning. Together the two budgets keep an include tree
@@ -514,8 +522,77 @@ const MAX_OBJECT_PROPS: usize = 1 << 16;
 /// fill one object to its cap and then `like=` splice it into many new
 /// objects; the whole-parse budget bounds what all of them together may
 /// retain, refusing further splices and assignments through the clamp
-/// diagnostic. The largest legitimate feeders stay far under it.
+/// diagnostic. A single feeder stays far under it; a regional case with
+/// several hundred thousand lines and loads does not, so the caller can raise
+/// it with [`DssReadLimits::max_properties`].
 const MAX_TOTAL_PROPS: usize = 1 << 22;
+
+/// The two limits on one OpenDSS read that a large case can reach and a
+/// caller may raise.
+///
+/// Both bound the work and memory a script can demand, whatever its size on
+/// disk: an include that redirects to itself is executed again on every load,
+/// and one `like=` copies a whole property list. The defaults suit input the
+/// caller does not trust. A case with several hundred thousand lines and
+/// loads, such as a SMART-DS region, needs more than the defaults allow; a
+/// caller that trusts the case and has the memory for it raises them:
+///
+/// ```
+/// use powerio_dist::dss::DssReadLimits;
+///
+/// let limits = DssReadLimits::default()
+///     .max_include_bytes(1 << 30)
+///     .max_properties(1 << 26);
+/// assert!(limits.max_include_bytes > DssReadLimits::default().max_include_bytes);
+/// ```
+///
+/// The other limits are fixed: 4,096 included files, 64 levels of include
+/// nesting, and 65,536 retained records on any one object. A file source
+/// also keeps its own limit on the bytes it acquires
+/// ([`powerio_core::Source::acquisition_byte_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DssReadLimits {
+    /// Bytes the read may pull in through `Redirect`, `Compile`, `Buscoords`
+    /// and loadshape files together. A file executed twice is charged twice.
+    /// The root file is not charged. Once the total reaches the limit the
+    /// include that crossed it completes and every later one is refused with
+    /// `READ.DSS.INCLUDE_BUDGET`. Default: 64 MiB.
+    pub max_include_bytes: usize,
+    /// Property assignments and edit records retained across every object,
+    /// together with the per-object work of commands that visit many objects
+    /// (`BatchEdit`, a `Solve` or `CalcVoltageBases` recorded against each
+    /// line). At the limit the read drops further assignments with
+    /// `READ.DSS.VALUE_CLAMPED` or stops with `READ.DSS.INCLUDE_BUDGET`.
+    /// Memory grows with the count: a region that retained 4.5 million read
+    /// with a peak of about 2.3 GB. Default: 4,194,304.
+    pub max_properties: usize,
+}
+
+impl Default for DssReadLimits {
+    fn default() -> Self {
+        Self {
+            max_include_bytes: MAX_TOTAL_INCLUDE_BYTES,
+            max_properties: MAX_TOTAL_PROPS,
+        }
+    }
+}
+
+impl DssReadLimits {
+    /// Set the bytes the read may pull in through includes.
+    #[must_use]
+    pub fn max_include_bytes(mut self, bytes: usize) -> Self {
+        self.max_include_bytes = bytes;
+        self
+    }
+
+    /// Set the property assignments and edit records the read may retain.
+    #[must_use]
+    pub fn max_properties(mut self, count: usize) -> Self {
+        self.max_properties = count;
+        self
+    }
+}
 
 /// Which directory the include containment confines to, for diagnostic
 /// wording: the refusal names the boundary actually in force.
@@ -549,9 +626,12 @@ struct Executor<'l, L: Loader> {
     /// Names the confinement boundary in refusal messages: the case directory
     /// by default, the caller's include root when one was widened onto `root`.
     boundary: IncludeBoundary,
+    /// The include byte and retained property limits in force.
+    limits: DssReadLimits,
     /// Includes followed and script bytes they pulled in, against
-    /// [`MAX_TOTAL_INCLUDES`] and [`MAX_TOTAL_INCLUDE_BYTES`]. `budget_spent`
-    /// keeps the refusal to one message however many includes follow it.
+    /// [`MAX_TOTAL_INCLUDES`] and [`DssReadLimits::max_include_bytes`].
+    /// `budget_spent` keeps the refusal to one message however many includes
+    /// follow it.
     includes: usize,
     include_bytes: usize,
     budget_spent: bool,
@@ -562,7 +642,34 @@ struct Executor<'l, L: Loader> {
     var_count: usize,
     var_bytes: usize,
     var_budget_spent: bool,
+    /// `New` statements that named an existing general object, by class: how
+    /// many, and where the first one was. Reported once per class when the
+    /// script ends. Kept here rather than on `RawDss` so a `Clear` does not
+    /// erase what the script did.
+    redefined: BTreeMap<String, (usize, String)>,
 }
+
+/// The OpenDSS classes that are general objects rather than circuit elements.
+/// `New` on an existing one edits it without a message (ExecHelper
+/// `AddObject`, the `DSS_OBJECT` branch); on an existing circuit element the
+/// engine warns (message 266).
+const GENERAL_OBJECT_CLASSES: [&str; 15] = [
+    "linecode",
+    "loadshape",
+    "tshape",
+    "priceshape",
+    "xycurve",
+    "growthshape",
+    "tcc_curve",
+    "spectrum",
+    "wiredata",
+    "cndata",
+    "tsdata",
+    "linespacing",
+    "linegeometry",
+    "xfmrcode",
+    "dynamicexp",
+];
 
 /// Collapses `.` and `..` lexically, without touching the filesystem. A
 /// leading `..` is preserved so a path that climbs above its base fails the
@@ -657,7 +764,7 @@ impl<L: Loader> Executor<'_, L> {
             Some("more" | "m" | "~") => self.do_more(scan, ctx),
             Some("select") => self.do_select(scan, ctx),
             Some(canonical @ ("open" | "close")) => self.do_terminal_state(canonical, scan, ctx),
-            Some("set") => self.do_set(scan),
+            Some("set") => self.do_set(scan, ctx),
             Some("redirect") => self.do_redirect(scan, false, ctx),
             Some("compile") => self.do_redirect(scan, true, ctx),
             Some("buscoords") => self.do_buscoords(scan, ctx),
@@ -671,16 +778,40 @@ impl<L: Loader> Executor<'_, L> {
                     let args = scan.remainder().to_string();
                     if canonical == "solve" {
                         let mut position = 0;
+                        let mut inline_options = Vec::new();
                         while let Some(p) = scan.next_param() {
                             if p.value.text.is_empty() {
                                 break;
                             }
-                            self.raw.option_assignment(
-                                &mut position,
-                                &p.name.unwrap_or_default().to_ascii_lowercase(),
+                            let key_lc = p.name.unwrap_or_default().to_ascii_lowercase();
+                            self.raw.option_assignment(&mut position, &key_lc, &p.value);
+                            // The scanner owns the variable table while a
+                            // script runs, so `@var` expressions resolve
+                            // against it rather than the empty `raw.vars`.
+                            inline_options.push(super::sim::InlineSolveOption::capture(
+                                position,
                                 &p.value,
-                            );
+                                scan.vars().unwrap_or(&self.raw.vars),
+                            ));
                         }
+                        self.raw.solve_seen = true;
+                        self.raw.sim_events.push(super::sim::RawSimEvent::Solve {
+                            inline_options,
+                            location: ctx("Solve".into()),
+                        });
+                    } else if matches!(canonical, "calcvoltagebases" | "buildy") {
+                        self.raw
+                            .sim_events
+                            .push(super::sim::RawSimEvent::CalcVoltageBases {
+                                location: ctx(canonical.to_owned()),
+                            });
+                    } else {
+                        self.raw
+                            .sim_events
+                            .push(super::sim::RawSimEvent::UnsupportedCommand {
+                                verb: canonical.to_owned(),
+                                location: ctx(canonical.to_owned()),
+                            });
                     }
                     if matches!(
                         canonical,
@@ -705,6 +836,12 @@ impl<L: Loader> Executor<'_, L> {
                     ctx(format!("unknown command `{verb}`; line preserved verbatim")),
                 );
                 if self.raw.charge_preserved() {
+                    self.raw
+                        .sim_events
+                        .push(super::sim::RawSimEvent::UnsupportedCommand {
+                            verb: verb.clone(),
+                            location: ctx(verb.clone()),
+                        });
                     self.raw.commands.push(RawCommand {
                         verb,
                         args: scan.remainder().to_string(),
@@ -866,6 +1003,24 @@ impl<L: Loader> Executor<'_, L> {
             // remaining properties edit that source. Its defaults (bus1 =
             // sourcebus etc.) stay implicit here so the reader can tell
             // written values from materialized defaults.
+            if self.raw.circuit_name.is_some() {
+                // Only `Clear` resets the simulation history: a second
+                // circuit keeps the first one's objects in this reader, so
+                // its Solve and option events stay on record for the
+                // sequential importer to refuse.
+                let location = ctx(format!("New Circuit.{name}"));
+                if self.raw.solve_seen {
+                    self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                        command: format!("New Circuit.{name}"),
+                        location: location.clone(),
+                    });
+                }
+                self.raw.repeated_circuit.get_or_insert(location);
+            } else {
+                // Options set before any circuit exists have no active
+                // circuit to apply to.
+                self.raw.sim_events.clear();
+            }
             self.raw.circuit_name = Some(name);
             self.raw.frequency.new_circuit();
             self.raw.solution_mode = super::solution_mode::SolutionMode::default();
@@ -876,17 +1031,41 @@ impl<L: Loader> Executor<'_, L> {
         let key = (class.to_ascii_lowercase(), name.to_ascii_lowercase());
         let idx = match self.raw.index.get(&key) {
             Some(&existing) => {
-                self.raw.warn(
-                    &C::PARSE_DSS_SOURCE_MALFORMED,
-                    ctx(format!(
-                        "duplicate `New {class}.{name}`; editing the existing object"
-                    )),
-                );
+                if GENERAL_OBJECT_CLASSES.contains(&key.0.as_str()) {
+                    // OpenDSS edits an existing general object without a
+                    // message. Tally it; one finding per class is recorded
+                    // when the script ends.
+                    self.redefined
+                        .entry(key.0.clone())
+                        .or_insert_with(|| (0, ctx(format!("`New {class}.{name}`"))))
+                        .0 += 1;
+                } else {
+                    self.raw.warn(
+                        &C::PARSE_DSS_SOURCE_MALFORMED,
+                        ctx(format!(
+                            "duplicate `New {class}.{name}`; editing the existing object"
+                        )),
+                    );
+                }
                 existing
             }
             None => self.make_object(&class, name),
         };
         self.consume_and_apply(idx, scan, ctx);
+    }
+
+    /// One finding per class for the `New` statements that named an existing
+    /// general object, in class name order.
+    fn report_redefinitions(&mut self) {
+        for (class, (count, first)) in std::mem::take(&mut self.redefined) {
+            self.raw.warn(
+                &C::READ_DSS_OBJECT_REDEFINED,
+                format!(
+                    "{count} `New {class}` statement(s) name an object that already exists; \
+                     each edits the existing object, as OpenDSS does (first: {first})"
+                ),
+            );
+        }
     }
 
     fn do_edit(&mut self, scan: &mut Scanner, ctx: &dyn Fn(String) -> String) {
@@ -908,7 +1087,7 @@ impl<L: Loader> Executor<'_, L> {
         // Charge the selection scan, including objects in other classes, so
         // repeated empty matches cannot evade the whole-script work bound.
         let cost = self.raw.objects.len();
-        if self.raw.total_props.saturating_add(cost) > MAX_TOTAL_PROPS {
+        if self.raw.total_props.saturating_add(cost) > self.limits.max_properties {
             self.raw.halt(ctx(
                 "BatchEdit selection exceeds the whole-script work budget".into(),
             ));
@@ -964,7 +1143,7 @@ impl<L: Loader> Executor<'_, L> {
             if self.raw.halted {
                 return;
             }
-            if self.raw.total_props >= MAX_TOTAL_PROPS {
+            if self.raw.total_props >= self.limits.max_properties {
                 self.raw.halt(ctx(
                     "BatchEdit iterator exceeds the whole-script work budget".into(),
                 ));
@@ -988,7 +1167,7 @@ impl<L: Loader> Executor<'_, L> {
                     .total_props
                     .saturating_add(props.len())
                     .saturating_add(1)
-                    > MAX_TOTAL_PROPS
+                    > self.limits.max_properties
                     || self
                         .retained_property_count(idx)
                         .saturating_add(props.len())
@@ -1105,7 +1284,7 @@ impl<L: Loader> Executor<'_, L> {
             );
             return;
         }
-        if self.raw.total_props >= MAX_TOTAL_PROPS
+        if self.raw.total_props >= self.limits.max_properties
             || self.retained_property_count(idx) >= MAX_OBJECT_PROPS
         {
             self.raw.halt(ctx(
@@ -1136,6 +1315,12 @@ impl<L: Loader> Executor<'_, L> {
                     closed: verb == "close",
                 });
         }
+        if self.raw.solve_seen {
+            self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                command: format!("{verb} {class}.{name}"),
+                location: ctx(verb.to_owned()),
+            });
+        }
         self.raw.active = Some(idx);
     }
 
@@ -1153,7 +1338,7 @@ impl<L: Loader> Executor<'_, L> {
         }
     }
 
-    fn do_set(&mut self, scan: &mut Scanner) {
+    fn do_set(&mut self, scan: &mut Scanner, ctx: &dyn Fn(String) -> String) {
         let mut position = 0;
         while let Some(p) = scan.next_param() {
             if p.value.text.is_empty() && p.name.is_none() {
@@ -1162,8 +1347,49 @@ impl<L: Loader> Executor<'_, L> {
             let name = p.name.unwrap_or_default().to_ascii_lowercase();
             if self.raw.charge_preserved() {
                 self.raw.option_assignment(&mut position, &name, &p.value);
+                // `@var` expressions resolve against the scanner's table.
+                let vars = scan.vars().unwrap_or(&self.raw.vars);
+                let f64_val = p.value.to_f64(Some(vars)).ok();
+                let vec_val = p.value.to_vector(Some(vars)).ok();
+                self.raw
+                    .sim_events
+                    .push(super::sim::RawSimEvent::SetOption {
+                        position,
+                        name: name.clone(),
+                        text: p.value.text.clone(),
+                        f64_val,
+                        vec_val,
+                        location: ctx("Set".into()),
+                    });
                 self.raw.options.push((name, p.value));
             }
+        }
+    }
+
+    /// `Enable`/`Disable` of one load, or every load with `Load.*`.
+    fn do_load_enabled(&mut self, name: &str, enabled: bool) {
+        if name == "*" {
+            // Charge each visited object, as the Line and Vsource
+            // wildcards do, so repeated wildcards stay within the
+            // whole parse budget.
+            let count = self.raw.objects.len();
+            if self.raw.total_props.saturating_add(count) > self.limits.max_properties {
+                self.raw
+                    .halt("load state assignments exceeded the whole parse budget".into());
+                return;
+            }
+            self.raw.total_props += count;
+            for (idx, obj) in self.raw.objects.iter().enumerate() {
+                if obj.class == "load" {
+                    self.raw.load_sim.entry(idx).or_default().enabled = enabled;
+                }
+            }
+        } else if let Some(&idx) = self
+            .raw
+            .index
+            .get(&("load".into(), name.to_ascii_lowercase()))
+        {
+            self.raw.load_sim.entry(idx).or_default().enabled = enabled;
         }
     }
 
@@ -1193,6 +1419,26 @@ impl<L: Loader> Executor<'_, L> {
         let Some((class, name)) = parameter.value.text.split_once('.') else {
             return; // Native Enable/Disable requires an explicit class.
         };
+        if self.raw.solve_seen {
+            self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                command: format!("{canonical} {class}.{name}"),
+                location: ctx(canonical.to_owned()),
+            });
+        }
+        let materialized = ["line", "load", "vsource"]
+            .iter()
+            .any(|known| class.eq_ignore_ascii_case(known));
+        if !materialized {
+            // The static reader keeps only Line, Load, and Vsource enable
+            // state. Any other target would leave the sequential importer's
+            // circuit different from the script's, so it is refused there.
+            self.raw
+                .sim_events
+                .push(super::sim::RawSimEvent::UnsupportedCommand {
+                    verb: format!("{canonical} {class}.{name}"),
+                    location: ctx(canonical.to_owned()),
+                });
+        }
         if class.eq_ignore_ascii_case("fault") {
             self.raw.warn(
                 &C::READ_DSS_FAULT_UNRESOLVED,
@@ -1206,6 +1452,10 @@ impl<L: Loader> Executor<'_, L> {
             self.do_line_enabled(name, canonical == "enable", ctx);
             return;
         }
+        if class.eq_ignore_ascii_case("load") {
+            self.do_load_enabled(name, canonical == "enable");
+            return;
+        }
         if !class.eq_ignore_ascii_case("vsource") {
             return; // Other equipment enable/disable histories remain unqualified.
         }
@@ -1215,7 +1465,7 @@ impl<L: Loader> Executor<'_, L> {
             // RecalcElementData. Charge each visited state to bound repeated
             // wildcard work even though no property history is appended.
             let count = self.raw.source_replay.len();
-            if self.raw.total_props.saturating_add(count) > MAX_TOTAL_PROPS {
+            if self.raw.total_props.saturating_add(count) > self.limits.max_properties {
                 self.raw
                     .halt("source state assignments exceeded the whole parse budget".into());
                 return;
@@ -1273,7 +1523,7 @@ impl<L: Loader> Executor<'_, L> {
             .raw
             .total_props
             .saturating_add(targets.len().saturating_mul(2))
-            > MAX_TOTAL_PROPS
+            > self.limits.max_properties
             || targets
                 .iter()
                 .any(|&idx| self.retained_property_count(idx).saturating_add(2) > MAX_OBJECT_PROPS)
@@ -1342,7 +1592,7 @@ impl<L: Loader> Executor<'_, L> {
         file_arg: &str,
         ctx: &dyn Fn(String) -> String,
     ) -> Option<PathBuf> {
-        self.raw.absolute_dependency |= Path::new(&file_arg.replace('\\', "/")).is_absolute();
+        self.raw.absolute_dependency |= crate::portable_path::is_portable_absolute(file_arg);
         let resolved = self.resolve(file_arg);
         if resolved.is_none() {
             let message = ctx(format!(
@@ -1394,24 +1644,31 @@ impl<L: Loader> Executor<'_, L> {
     fn charge_include(&mut self, verb: &str, path: &Path, ctx: &dyn Fn(String) -> String) -> bool {
         let over_budget = self.budget_spent
             || self.includes >= MAX_TOTAL_INCLUDES
-            || self.include_bytes >= MAX_TOTAL_INCLUDE_BYTES;
+            || self.include_bytes >= self.limits.max_include_bytes;
         if !over_budget {
             self.includes += 1;
             return true;
         }
         if !self.budget_spent {
             self.budget_spent = true;
+            // The default and any whole number of MiB read as before; a
+            // caller's other value is stated exactly.
+            let bytes = self.limits.max_include_bytes;
+            let bytes = if bytes.is_multiple_of(1 << 20) {
+                format!("{} MiB", bytes >> 20)
+            } else {
+                format!("{bytes} bytes")
+            };
             let message = ctx(format!(
                 "{verb} {}: refused; the case exceeded the include budget of {MAX_TOTAL_INCLUDES} \
-                 files and {} MiB, so the rest of the includes were not followed",
+                 files and {bytes}, so the rest of the includes were not followed",
                 path.display(),
-                MAX_TOTAL_INCLUDE_BYTES >> 20,
             ));
             self.refuse(
                 message,
                 &crate::diagnostics::codes::READ_DSS_INCLUDE_BUDGET,
                 "check the case for an include cycle; a file that redirects to itself expands \
-                 without bound",
+                 without bound. If the case is this large, raise the OpenDSS include byte limit",
             );
         }
         false
@@ -1640,6 +1897,7 @@ impl<L: Loader> Executor<'_, L> {
                 | "linecode"
                 | "wiredata"
                 | "cndata"
+                | "tsdata"
                 | "linegeometry"
                 | "linespacing"
                 | "xfmrcode"
@@ -1651,7 +1909,7 @@ impl<L: Loader> Executor<'_, L> {
             );
             if matches!(
                 self.raw.objects[idx].class.as_str(),
-                "line" | "wiredata" | "cndata" | "linegeometry" | "linespacing"
+                "line" | "wiredata" | "cndata" | "tsdata" | "linegeometry" | "linespacing"
             ) {
                 self.raw
                     .geometry_timeline
@@ -1717,10 +1975,19 @@ impl<L: Loader> Executor<'_, L> {
             .copied()
             .filter(|&idx| self.raw.objects[idx].class == "line")
             .collect();
-        if self.raw.total_props.saturating_add(indices.len()) > MAX_TOTAL_PROPS
-            || indices
-                .iter()
-                .any(|&idx| self.retained_property_count(idx) >= MAX_OBJECT_PROPS)
+        if self.raw.total_props.saturating_add(indices.len()) > self.limits.max_properties {
+            let limit = self.limits.max_properties;
+            self.raw.halt(ctx(format!(
+                "line calculation history exceeds the supported work budget: recording this \
+                 calculation on {} lines would pass the limit of {limit} retained properties \
+                 and edit records",
+                indices.len()
+            )));
+            return;
+        }
+        if indices
+            .iter()
+            .any(|&idx| self.retained_property_count(idx) >= MAX_OBJECT_PROPS)
         {
             self.raw.halt(ctx(
                 "line calculation history exceeds the supported work budget".into(),
@@ -1889,13 +2156,14 @@ impl<L: Loader> Executor<'_, L> {
                     .total_props
                     .saturating_add(src_len)
                     .saturating_add(replay_charge)
-                    > MAX_TOTAL_PROPS
+                    > self.limits.max_properties
                 {
+                    let limit = self.limits.max_properties;
                     self.raw.warn(
                         &C::READ_DSS_VALUE_CLAMPED,
                         ctx(format!(
                             "like={}: the script's retained property count would exceed \
-                         the supported maximum of {MAX_TOTAL_PROPS}; splice refused",
+                         the supported maximum of {limit}; splice refused",
                             value.text
                         )),
                     );
@@ -1928,7 +2196,7 @@ impl<L: Loader> Executor<'_, L> {
                 self.raw.objects[idx].edits.extend(bounds);
                 if matches!(
                     class.as_str(),
-                    "line" | "wiredata" | "cndata" | "linegeometry" | "linespacing"
+                    "line" | "wiredata" | "cndata" | "tsdata" | "linegeometry" | "linespacing"
                 ) {
                     self.raw
                         .geometry_timeline
@@ -1956,9 +2224,9 @@ impl<L: Loader> Executor<'_, L> {
             "linegeometry" | "line"
         ) && matches!(
             p.name.as_deref(),
-            Some("wire" | "wires" | "cncable" | "cncables")
+            Some("wire" | "wires" | "cncable" | "cncables" | "tscable" | "tscables")
         ) {
-            let names = if matches!(p.name.as_deref(), Some("wire" | "cncable")) {
+            let names = if matches!(p.name.as_deref(), Some("wire" | "cncable" | "tscable")) {
                 vec![p.value.text.clone()]
             } else {
                 p.value.to_string_list(Some(&self.raw.vars))
@@ -1968,7 +2236,7 @@ impl<L: Loader> Executor<'_, L> {
                     .retained_property_count(idx)
                     .saturating_add(names.len())
                     > MAX_OBJECT_PROPS
-                || self.raw.total_props.saturating_add(names.len()) > MAX_TOTAL_PROPS
+                || self.raw.total_props.saturating_add(names.len()) > self.limits.max_properties
             {
                 self.raw.halt(ctx(
                     "geometry conductor bindings exceed the supported count/work budget".into(),
@@ -1976,8 +2244,11 @@ impl<L: Loader> Executor<'_, L> {
                 return false;
             }
             self.raw.total_props += names.len();
-            let class = if p.name.as_deref().unwrap().starts_with("cn") {
+            let name = p.name.as_deref().unwrap();
+            let class = if name.starts_with("cn") {
                 "cndata"
+            } else if name.starts_with("ts") {
+                "tsdata"
             } else {
                 "wiredata"
             };
@@ -2045,9 +2316,16 @@ impl<L: Loader> Executor<'_, L> {
         ctx: &dyn Fn(String) -> String,
     ) {
         self.raw.active = Some(idx);
+        if self.raw.solve_seen {
+            let obj = &self.raw.objects[idx];
+            self.raw.sim_events.push(super::sim::RawSimEvent::Mutation {
+                command: format!("edit {}.{}", obj.class, obj.name),
+                location: ctx(format!("{}.{}", obj.class, obj.name)),
+            });
+        }
         if self.raw.line_history.contains_key(&idx) {
             if self.retained_property_count(idx) > MAX_OBJECT_PROPS
-                || self.raw.total_props >= MAX_TOTAL_PROPS
+                || self.raw.total_props >= self.limits.max_properties
             {
                 self.raw.warn(&C::READ_DSS_VALUE_CLAMPED, ctx("line history edit count exceeds the supported property/work budget; edit refused".into()));
                 return;
@@ -2087,12 +2365,13 @@ impl<L: Loader> Executor<'_, L> {
                 );
                 continue;
             }
-            if self.raw.total_props >= MAX_TOTAL_PROPS {
+            if self.raw.total_props >= self.limits.max_properties {
+                let limit = self.limits.max_properties;
                 self.raw.warn(
                     &C::READ_DSS_VALUE_CLAMPED,
                     ctx(format!(
                         "{}: the script's retained property count exceeds the supported maximum \
-                     of {MAX_TOTAL_PROPS}; further assignments dropped",
+                     of {limit}; further assignments dropped",
                         self.raw.objects[idx].class
                     )),
                 );
@@ -2139,7 +2418,7 @@ impl<L: Loader> Executor<'_, L> {
             self.raw.objects[idx].props.push(p);
             if matches!(
                 self.raw.objects[idx].class.as_str(),
-                "line" | "wiredata" | "cndata" | "linegeometry" | "linespacing"
+                "line" | "wiredata" | "cndata" | "tsdata" | "linegeometry" | "linespacing"
             ) {
                 self.raw
                     .geometry_timeline
@@ -2250,7 +2529,14 @@ fn collect_props_for(
 /// loader.
 #[doc(hidden)]
 pub fn __parse_raw_with(text: &str, path: &str, loader: &mut impl Loader) -> RawDss {
-    run_executor(text, path, None, IncludeBoundary::CaseDirectory, loader)
+    run_executor(
+        text,
+        path,
+        None,
+        IncludeBoundary::CaseDirectory,
+        DssReadLimits::default(),
+        loader,
+    )
 }
 
 /// Projects a source acquisition failure onto the loader's `io::Error`,
@@ -2283,6 +2569,8 @@ struct SourceLoader<'a> {
     source: &'a powerio_core::Source,
     lexical_root: PathBuf,
     dependencies: std::collections::BTreeSet<powerio_core::SourceId>,
+    // Only the DSS adapter folds case. The shared source tree remains exact.
+    folded_names: Option<BTreeMap<String, Option<String>>>,
 }
 
 fn source_include_loader(source: &powerio_core::Source, lexical_root: PathBuf) -> SourceLoader<'_> {
@@ -2290,6 +2578,53 @@ fn source_include_loader(source: &powerio_core::Source, lexical_root: PathBuf) -
         source,
         lexical_root,
         dependencies: std::collections::BTreeSet::new(),
+        folded_names: None,
+    }
+}
+
+impl SourceLoader<'_> {
+    fn buffer(&mut self, name: &str) -> std::io::Result<powerio_core::SourceBuffer> {
+        let original = match self.source.root_buffer(name) {
+            Ok(buffer) => return Ok(buffer),
+            Err(error) => error,
+        };
+        // Never retry a containment, byte-budget, or filesystem refusal. Only
+        // supplied memory/tree inventories admit this Windows-deck fallback.
+        if !original
+            .diagnostics()
+            .iter()
+            .any(|d| d.code() == "REQUEST.SOURCE.UNKNOWN_BUFFER")
+        {
+            return Err(include_acquisition_error(&original));
+        }
+        if self.folded_names.is_none() {
+            let mut names = BTreeMap::new();
+            for path in self
+                .source
+                .entry_names()
+                .map_err(|e| include_acquisition_error(&e))?
+            {
+                names
+                    .entry(path.as_str().to_ascii_lowercase())
+                    .and_modify(|existing| *existing = None)
+                    .or_insert_with(|| Some(path.as_str().to_owned()));
+            }
+            self.folded_names = Some(names);
+        }
+        match self
+            .folded_names
+            .as_ref()
+            .and_then(|names| names.get(&name.to_ascii_lowercase()))
+        {
+            Some(Some(canonical)) => self
+                .source
+                .root_buffer(canonical)
+                .map_err(|e| include_acquisition_error(&e)),
+            Some(None) => Err(std::io::Error::other(format!(
+                "DSS include `{name}` matches multiple supplied paths differing only in case"
+            ))),
+            None => Err(include_acquisition_error(&original)),
+        }
     }
 }
 
@@ -2317,10 +2652,7 @@ impl Loader for SourceLoader<'_> {
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        let buffer = self
-            .source
-            .root_buffer(&name)
-            .map_err(|error| include_acquisition_error(&error))?;
+        let buffer = self.buffer(&name)?;
         self.dependencies.insert(buffer.id().clone());
         Ok(buffer.bytes().to_vec())
     }
@@ -2337,8 +2669,11 @@ impl Loader for SourceLoader<'_> {
 /// acquisition walk refuses symbolic links at read time, so a component
 /// replaced during the parse cannot redirect a read outside the root. The
 /// include budget in files and bytes and the nesting limit are enforced by
-/// the executor unchanged.
-pub(crate) fn parse_raw_from_source(source: &powerio_core::Source) -> Result<RawDss> {
+/// the executor unchanged; `limits` sets the two a caller may raise.
+pub(crate) fn parse_raw_from_source(
+    source: &powerio_core::Source,
+    limits: DssReadLimits,
+) -> Result<RawDss> {
     let primary = source.primary_buffer().map_err(|error| Error::FormatRead {
         format: "dss",
         message: error.to_string(),
@@ -2358,13 +2693,14 @@ pub(crate) fn parse_raw_from_source(source: &powerio_core::Source) -> Result<Raw
             None => file.push(source.name()),
         }
         let mut loader = source_include_loader(source, root.to_path_buf());
-        let raw = parse_raw_confined_under(text, &file.display().to_string(), root, &mut loader);
+        let raw =
+            parse_raw_confined_under(text, &file.display().to_string(), root, limits, &mut loader);
         (raw, loader)
     } else if primary.directory_segments().next().is_some() {
         // A memory-tree primary is relative to the supplied tree root.
         let root = Path::new("");
         let mut loader = source_include_loader(source, root.to_path_buf());
-        let raw = parse_raw_confined_under(text, source.name(), root, &mut loader);
+        let raw = parse_raw_confined_under(text, source.name(), root, limits, &mut loader);
         (raw, loader)
     } else {
         // The default root of a file source is its containing directory, and
@@ -2378,7 +2714,7 @@ pub(crate) fn parse_raw_from_source(source: &powerio_core::Source) -> Result<Raw
                 .unwrap_or_else(|| Path::new("")),
         );
         let mut loader = source_include_loader(source, lexical_root);
-        let raw = parse_raw_with_confined(text, source.name(), &mut loader);
+        let raw = parse_raw_with_confined(text, source.name(), limits, &mut loader);
         (raw, loader)
     };
     raw.dependencies = loader.dependencies.into_iter().collect();
@@ -2420,7 +2756,12 @@ impl std::error::Error for Containment {}
 /// out of that directory with `..` is refused with a warning and read nothing.
 /// Used by the file entry point so an untrusted case file on disk cannot read
 /// arbitrary paths.
-pub(crate) fn parse_raw_with_confined(text: &str, path: &str, loader: &mut impl Loader) -> RawDss {
+pub(crate) fn parse_raw_with_confined(
+    text: &str,
+    path: &str,
+    limits: DssReadLimits,
+    loader: &mut impl Loader,
+) -> RawDss {
     let root = lexical_normalize(
         &Path::new(path)
             .parent()
@@ -2432,6 +2773,7 @@ pub(crate) fn parse_raw_with_confined(text: &str, path: &str, loader: &mut impl 
         path,
         Some(root),
         IncludeBoundary::CaseDirectory,
+        limits,
         loader,
     )
 }
@@ -2443,10 +2785,18 @@ pub(crate) fn parse_raw_confined_under(
     text: &str,
     path: &str,
     include_root: &Path,
+    limits: DssReadLimits,
     loader: &mut impl Loader,
 ) -> RawDss {
     let root = lexical_normalize(include_root);
-    run_executor(text, path, Some(root), IncludeBoundary::IncludeRoot, loader)
+    run_executor(
+        text,
+        path,
+        Some(root),
+        IncludeBoundary::IncludeRoot,
+        limits,
+        loader,
+    )
 }
 
 fn run_executor(
@@ -2454,6 +2804,7 @@ fn run_executor(
     path: &str,
     root: Option<PathBuf>,
     boundary: IncludeBoundary,
+    limits: DssReadLimits,
     loader: &mut impl Loader,
 ) -> RawDss {
     let mut exec = Executor {
@@ -2467,14 +2818,17 @@ fn run_executor(
         ],
         root,
         boundary,
+        limits,
         includes: 0,
         include_bytes: 0,
         budget_spent: false,
         var_count: 0,
         var_bytes: 0,
         var_budget_spent: false,
+        redefined: BTreeMap::new(),
     };
     exec.run_script(text, path);
+    exec.report_redefinitions();
     exec.raw
 }
 
@@ -2491,7 +2845,7 @@ pub fn __parse_raw_file(path: impl AsRef<Path>) -> Result<RawDss> {
         path: path.display().to_string(),
         source: std::io::Error::other(error.to_string()),
     })?;
-    parse_raw_from_source(&source)
+    parse_raw_from_source(&source, DssReadLimits::default())
 }
 
 #[cfg(test)]
@@ -2537,6 +2891,8 @@ mod tests {
             boundary: IncludeBoundary::CaseDirectory,
             includes: 0,
             include_bytes: 0,
+            limits: DssReadLimits::default(),
+            redefined: BTreeMap::new(),
             budget_spent: false,
             var_count: 0,
             var_bytes: 0,
@@ -2682,6 +3038,8 @@ mod tests {
             boundary: IncludeBoundary::CaseDirectory,
             includes: 0,
             include_bytes: 0,
+            limits: DssReadLimits::default(),
+            redefined: BTreeMap::new(),
             budget_spent: false,
             var_count: 0,
             var_bytes: 0,
@@ -3069,12 +3427,13 @@ mod tests {
     fn clear_does_not_disarm_the_include_containment() {
         let requested: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let mut loader = |p: &Path| {
-            requested.borrow_mut().push(p.display().to_string());
+            requested.borrow_mut().push(slashed(p));
             Err::<String, _>(std::io::Error::new(std::io::ErrorKind::NotFound, "x"))
         };
         let raw = parse_raw_with_confined(
             "Redirect ../../secret.dss\nClear\nRedirect ../../secret.dss\nRedirect /etc/passwd",
             "/case/dir/master.dss",
+            DssReadLimits::default(),
             &mut loader,
         );
         assert!(
@@ -3424,6 +3783,180 @@ mod tests {
         );
     }
 
+    /// The executor under `limits`, with `files` served by name.
+    fn parse_with_limits(script: &str, files: &[(&str, &str)], limits: DssReadLimits) -> RawDss {
+        let mut loader = |path: &Path| {
+            files
+                .iter()
+                .find(|(name, _)| Path::new(name) == path)
+                .map(|(_, text)| (*text).to_string())
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        };
+        run_executor(
+            script,
+            "test.dss",
+            None,
+            IncludeBoundary::CaseDirectory,
+            limits,
+            &mut loader,
+        )
+    }
+
+    fn codes(raw: &RawDss) -> Vec<&str> {
+        raw.diagnostics
+            .iter()
+            .map(crate::diagnostics::Diagnostic::code)
+            .collect()
+    }
+
+    #[test]
+    fn the_include_byte_limit_is_the_callers() {
+        // Three includes of 40 bytes each. The limit is checked before each
+        // load, so 60 bytes admit the first two and refuse the third.
+        let line = "New Load.a kw=1\n".repeat(2);
+        let body = format!("{line}{}", " ".repeat(40 - line.len()));
+        assert_eq!(body.len(), 40);
+        let files = [("a.dss", &*body), ("b.dss", &*body), ("c.dss", &*body)];
+        let script = "Redirect a.dss\nRedirect b.dss\nRedirect c.dss";
+
+        let raw = parse_with_limits(script, &files, DssReadLimits::default());
+        assert_eq!(budget_refusals(&raw), 0);
+
+        let limits = DssReadLimits::default().max_include_bytes(60);
+        let raw = parse_with_limits(script, &files, limits);
+        assert_eq!(budget_refusals(&raw), 1);
+        let refusal = &raw.warnings[raw.warnings.len() - 1];
+        assert!(
+            refusal.contains("test.dss:3: redirect c.dss: refused")
+                && refusal.contains("4096 files and 60 bytes"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_raised_include_byte_limit_reads_past_the_default() {
+        // One include a little over the default limit, then a second. The
+        // default follows the first and refuses the second.
+        let big = format!("! {}\n", "x".repeat(MAX_TOTAL_INCLUDE_BYTES));
+        let files = [("big.dss", &*big), ("codes.dss", "New Linecode.lc r1=1")];
+        let script = "Redirect big.dss\nRedirect codes.dss";
+
+        let raw = parse_with_limits(script, &files, DssReadLimits::default());
+        assert_eq!(budget_refusals(&raw), 1);
+        assert!(raw.warnings[0].contains("4096 files and 64 MiB"));
+        assert!(raw.find("linecode", "lc").is_none());
+
+        let limits = DssReadLimits::default().max_include_bytes(2 * MAX_TOTAL_INCLUDE_BYTES);
+        let raw = parse_with_limits(script, &files, limits);
+        assert_eq!(raw.warnings, [] as [String; 0]);
+        assert!(raw.find("linecode", "lc").is_some());
+    }
+
+    #[test]
+    fn the_property_limit_is_the_callers() {
+        // Four loads of three properties each: twelve retained properties.
+        let script = "New Load.a bus1=b kv=1 kw=1\nNew Load.b bus1=b kv=1 kw=1\n\
+                      New Load.c bus1=b kv=1 kw=1\nNew Load.d bus1=b kv=1 kw=1";
+        let raw = parse_with_limits(script, &[], DssReadLimits::default());
+        assert_eq!(raw.total_props, 12);
+        assert_eq!(raw.warnings, [] as [String; 0]);
+
+        let raw = parse_with_limits(script, &[], DssReadLimits::default().max_properties(10));
+        assert_eq!(raw.total_props, 10);
+        assert_eq!(
+            codes(&raw),
+            ["READ.DSS.VALUE_CLAMPED", "READ.DSS.VALUE_CLAMPED"]
+        );
+        assert!(raw.warnings[0].contains("supported maximum of 10"));
+        assert_eq!(raw.find("load", "d").unwrap().props.len(), 1);
+    }
+
+    #[test]
+    fn a_calculation_over_many_lines_stops_at_the_property_limit() {
+        // Each line holds two properties and the checkpoint that closes its
+        // `New`; `Solve` then records one event on every line.
+        let script = "New Line.a bus1=x bus2=y\nNew Line.b bus1=y bus2=z\nSolve";
+        let raw = parse_with_limits(script, &[], DssReadLimits::default().max_properties(8));
+        assert_eq!(raw.total_props, 8);
+        assert!(!raw.halted);
+
+        let raw = parse_with_limits(script, &[], DssReadLimits::default().max_properties(7));
+        assert!(raw.halted);
+        assert_eq!(codes(&raw), ["READ.DSS.INCLUDE_BUDGET"]);
+        assert!(
+            raw.warnings[0].contains(
+                "test.dss:3: line calculation history exceeds the supported work budget: \
+                 recording this calculation on 2 lines would pass the limit of 7 retained \
+                 properties and edit records"
+            ),
+            "{}",
+            raw.warnings[0]
+        );
+    }
+
+    #[test]
+    fn a_second_new_for_a_general_object_edits_it_and_is_reported_once_per_class() {
+        // OpenDSS AddObject: `New` on an existing general object makes it
+        // active and edits it without a message. A circuit element draws
+        // warning 266.
+        let raw = parse(
+            "New Linecode.lc r1=1 x1=2\n\
+             New Linecode.lc r1=3\n\
+             New Linecode.LC r1=4\n\
+             New WireData.w rac=1\n\
+             New WireData.w rac=2\n\
+             New Line.l1 length=1\n\
+             New Line.l1 length=2",
+        );
+        let lc = raw.find("linecode", "lc").unwrap();
+        assert_eq!(lc.get("r1").unwrap().text, "4");
+        assert_eq!(lc.get("x1").unwrap().text, "2");
+        assert_eq!(raw.of_class("linecode").count(), 1);
+        assert_eq!(
+            raw.find("wiredata", "w").unwrap().get("rac").unwrap().text,
+            "2"
+        );
+        assert_eq!(
+            raw.warnings,
+            [
+                "PARSE.DSS.SOURCE_MALFORMED: test.dss:7: duplicate `New Line.l1`; editing the \
+                 existing object",
+                "READ.DSS.OBJECT_REDEFINED: 2 `New linecode` statement(s) name an object that \
+                 already exists; each edits the existing object, as OpenDSS does (first: \
+                 test.dss:2: `New Linecode.lc`)",
+                "READ.DSS.OBJECT_REDEFINED: 1 `New wiredata` statement(s) name an object that \
+                 already exists; each edits the existing object, as OpenDSS does (first: \
+                 test.dss:5: `New WireData.w`)",
+            ]
+        );
+        let severities: Vec<_> = raw
+            .diagnostics
+            .iter()
+            .map(crate::diagnostics::Diagnostic::severity)
+            .collect();
+        assert_eq!(
+            severities,
+            [
+                crate::diagnostics::DiagnosticSeverity::Warning,
+                crate::diagnostics::DiagnosticSeverity::Remark,
+                crate::diagnostics::DiagnosticSeverity::Remark,
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_keeps_the_redefinitions_already_counted() {
+        // `Clear` resets the circuit, not the record of how the script was
+        // read; the linecode declared after it is new again.
+        let raw = parse("New Linecode.lc r1=1\nNew Linecode.lc r1=2\nClear\nNew Linecode.lc r1=3");
+        assert_eq!(codes(&raw), ["READ.DSS.OBJECT_REDEFINED"]);
+        assert!(raw.warnings[0].contains("1 `New linecode` statement(s)"));
+        assert_eq!(
+            raw.find("linecode", "lc").unwrap().get("r1").unwrap().text,
+            "3"
+        );
+    }
+
     #[test]
     fn duplicate_new_warns_and_edits() {
         let raw = parse("New Line.l1 length=1\nNew Line.l1 length=2");
@@ -3448,12 +3981,13 @@ mod tests {
         // assert a refused include never reaches the filesystem.
         let requested: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let mut loader = |p: &Path| {
-            requested.borrow_mut().push(p.display().to_string());
+            requested.borrow_mut().push(slashed(p));
             Err::<String, _>(std::io::Error::new(std::io::ErrorKind::NotFound, "x"))
         };
         let raw = parse_raw_with_confined(
             "Redirect ../../secret.dss\nRedirect /etc/passwd\nBuscoords ../up.csv",
             "/case/dir/master.dss",
+            DssReadLimits::default(),
             &mut loader,
         );
         assert!(
@@ -3483,6 +4017,12 @@ mod tests {
         );
     }
 
+    /// A loader path with `/` separators, as the tests state them on every
+    /// platform.
+    fn slashed(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
     #[test]
     fn confined_parsing_with_an_empty_root_refuses_absolute_and_climbing_includes() {
         use std::cell::RefCell;
@@ -3492,12 +4032,13 @@ mod tests {
         // plain relative includes stay inside the working directory.
         let requested: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let mut loader = |p: &Path| {
-            requested.borrow_mut().push(p.display().to_string());
+            requested.borrow_mut().push(slashed(p));
             Err::<String, _>(std::io::Error::new(std::io::ErrorKind::NotFound, "x"))
         };
         let raw = parse_raw_with_confined(
             "Redirect /etc/passwd\nRedirect ../secret.dss\nRedirect sub/ok.dss",
             "master.dss",
+            DssReadLimits::default(),
             &mut loader,
         );
         assert_eq!(
@@ -3521,12 +4062,13 @@ mod tests {
         // under that same directory are inside the case and must load.
         let requested: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let mut loader = |p: &Path| {
-            requested.borrow_mut().push(p.display().to_string());
+            requested.borrow_mut().push(slashed(p));
             Ok(String::new())
         };
         let raw = parse_raw_with_confined(
             "Redirect codes.dss\nRedirect ../../outside.dss",
             "../case/master.dss",
+            DssReadLimits::default(),
             &mut loader,
         );
         assert_eq!(*requested.borrow(), vec!["../case/codes.dss".to_string()]);
@@ -3597,13 +4139,14 @@ mod tests {
         use std::cell::RefCell;
         let requested: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let mut loader = |p: &Path| {
-            requested.borrow_mut().push(p.display().to_string());
+            requested.borrow_mut().push(slashed(p));
             Ok(String::new())
         };
         // A subdirectory include and an absolute path inside the root both load.
         parse_raw_with_confined(
             "Redirect sub/codes.dss\nRedirect /case/dir/abs.dss",
             "/case/dir/master.dss",
+            DssReadLimits::default(),
             &mut loader,
         );
         assert_eq!(
@@ -3620,7 +4163,7 @@ mod tests {
         use std::cell::RefCell;
         let requested: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let mut loader = |p: &Path| {
-            requested.borrow_mut().push(p.display().to_string());
+            requested.borrow_mut().push(slashed(p));
             Ok(String::new())
         };
         // The shared sibling directory is inside the include root; a climb
@@ -3629,6 +4172,7 @@ mod tests {
             "Redirect ../shared/codes.dss\nRedirect ../../outside.dss",
             "/root/feeder/master.dss",
             Path::new("/root"),
+            DssReadLimits::default(),
             &mut loader,
         );
         assert_eq!(

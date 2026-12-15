@@ -17,8 +17,8 @@ and whose ``diagnostics`` record what the parser found::
 
 A PyPSA CSV directory parses to a network or a time series, depending on its
 declared snapshots and supported series files. A time series keeps its
-snapshot axis even when the values are identical. NetCDF and HDF5 are tracked
-in https://github.com/eigenergy/powerio/issues/107.
+snapshot axis even when the values are identical. Optional ``powerio[pypsa-files]``
+transports carry this electrical profile through PyPSA NetCDF and HDF5 files.
 
 A source that defines a calculation parses to that calculation's typed value.
 Use ``isinstance(module.value, ...)`` to branch on the result type.
@@ -38,7 +38,7 @@ import operator as _operator
 import os as _os
 from collections import namedtuple
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Union
 
 from . import _powerio
@@ -83,7 +83,8 @@ from ._powerio import (
     UpdateReport,
     __version__,
 )
-from ._sincal import SincalBalancedReadOptions
+from ._sincal import SincalBalancedReadOptions, _native_selections
+from .collection import Collection, CollectionResult
 
 __all__ = [
     "AcOpfInstance",
@@ -100,6 +101,8 @@ __all__ = [
     "BalancedNetwork",
     "BusMerge",
     "CalculationUpdate",
+    "Collection",
+    "CollectionResult",
     "ComponentId",
     "ContingencySet",
     "DcOpfInstance",
@@ -107,7 +110,6 @@ __all__ = [
     "DcPfInstance",
     "DcPfSolution",
     "Diagnostic",
-    "DisplayData",
     "EmitResult",
     "FormatInfo",
     "GeoLayer",
@@ -119,6 +121,7 @@ __all__ = [
     "McAcOpfSolution",
     "McAcPfInstance",
     "McAcPfSolution",
+    "McSequentialSimulation",
     "MonitoredSet",
     "MulticonductorNetwork",
     "NetworkUpdate",
@@ -128,8 +131,6 @@ __all__ = [
     "PowerIODataError",
     "PowerIOError",
     "PowerIOParseError",
-    "PwdDisplay",
-    "PwdSubstation",
     "ReactivePower",
     "Residuals",
     "Scenario",
@@ -173,9 +174,10 @@ __all__ = [
     "emit",
     "features",
     "from_ppc",
+    "import_dss_sequential_simulation",
     "parse",
-    "parse_display",
     "parse_geo",
+    "powerworld",
     "resolve_format",
     "serialize",
     "versions",
@@ -203,12 +205,21 @@ class Artifact:
 
 @dataclass(frozen=True)
 class EmitResult:
-    """Artifact inventory and diagnostics from an emission or serialization."""
+    """Artifact inventory and diagnostics from an emission or serialization.
+
+    ``id_map`` says which written row each bus, branch, and generator became:
+    a ``dict`` with ``"format"``, ``"powerio"``, and ``"bus"``, ``"branch"``,
+    and ``"gen"`` sections, each mapping an element ``uid`` (in module order)
+    to ``{"table", "index", "key"?, "flip"?}`` or ``None``. It is ``None``
+    when the emission returned the retained source bytes (no writer ran) and
+    for targets whose writer records no map.
+    """
 
     artifacts: tuple[Artifact, ...]
     layout: str
     fidelity: str
     diagnostics: tuple[Diagnostic, ...]
+    id_map: Optional[dict[str, Any]] = field(default=None, hash=False)
 
     @property
     def text(self) -> Optional[str]:
@@ -228,22 +239,6 @@ file. ``can_emit`` reports whether a fresh universal emitter exists for the
 format. It is not a promise for every concrete module value or a feature probe. A
 false value neither promises nor forbids a same format retained source echo.
 """
-
-DisplayData = namedtuple("DisplayData", ["kind", "data"])
-DisplayData.__doc__ = """Output of :func:`parse_display`.
-
-``kind`` names the display format. For PowerWorld PWD data,
-``kind == "powerworld"`` and
-``data`` is a :class:`PwdDisplay`.
-"""
-
-PwdDisplay = namedtuple(
-    "PwdDisplay", ["canvas_width", "canvas_height", "stamp", "substations"]
-)
-PwdDisplay.__doc__ = """Decoded PowerWorld ``.pwd`` display metadata."""
-
-PwdSubstation = namedtuple("PwdSubstation", ["number", "name", "x", "y"])
-PwdSubstation.__doc__ = """One decoded PowerWorld display substation."""
 
 def _require(module: str, extra: str):
     """Import ``module`` or raise a clear ImportError naming the extra to install."""
@@ -276,27 +271,6 @@ def _dc_angles(n_buses: int, voltage_angles):
             f"voltage_angles must be a one dimensional array of length {n_buses}"
         )
     return np, angles
-
-
-def _wrap_display(raw) -> DisplayData:
-    kind, payload = raw
-    if kind == "powerworld":
-        substations = [
-            PwdSubstation(
-                row["number"],
-                row["name"],
-                row["x"],
-                row["y"],
-            )
-            for row in payload["substations"]
-        ]
-        payload = PwdDisplay(
-            payload["canvas_width"],
-            payload["canvas_height"],
-            payload["stamp"],
-            substations,
-        )
-    return DisplayData(kind, payload)
 
 
 _BALANCED_DELEGATED_NAMES = frozenset(
@@ -808,7 +782,9 @@ class BalancedNetwork:
 
     def calc_ptdf(self, formula: str = "series_susceptance", solver: str = "auto"):
         """DC PTDF (m×n). ``formula`` is ``"series_susceptance"``,
-        ``"tap_adjusted_reactance"``, or ``"reactance_only"``.
+        ``"tap_adjusted_reactance"``, ``"reactance_only"``,
+        ``"tap_adjusted_series_susceptance"``, or
+        ``"series_susceptance_no_phase_shift"``.
 
         ``solver`` is ``"auto"``, ``"dense"``, or ``"sparse"``. ``"auto"``
         uses the dense factorization on small cases and the sparse Cholesky
@@ -942,6 +918,10 @@ class BalancedNetwork:
         ``gencost`` is present only when every generator carries cost data,
         because MATPOWER requires cost rows for all generators or none.
         :func:`from_ppc` reads the tables back.
+
+        Infinite branch ratings become PYPOWER's zero (no bound). A real
+        zero rating raises ``ValueError`` because those tables cannot state
+        a zero flow bound.
         """
         np = _require("numpy", "matrix")
         buses = self._inner.buses
@@ -999,6 +979,12 @@ class BalancedNetwork:
         ).reshape(len(gens), width)
 
         branches = self._inner.branches
+
+        def ppc_rating(rating):
+            if rating == 0.0:
+                raise ValueError("PYPOWER's zero means no bound; it cannot represent a zero branch rating")
+            return 0.0 if rating == float("inf") else rating
+
         branch = np.array(
             [
                 (
@@ -1007,9 +993,9 @@ class BalancedNetwork:
                     br["r"],
                     br["x"],
                     br["b"],
-                    br["rate_a"],
-                    br["rate_b"],
-                    br["rate_c"],
+                    ppc_rating(br["rate_a"]),
+                    ppc_rating(br["rate_b"]),
+                    ppc_rating(br["rate_c"]),
                     br["tap"],
                     br["shift"],
                     float(br["in_service"]),
@@ -1065,12 +1051,6 @@ class BalancedNetwork:
                     b=br["b"],
                 )
         return g
-
-
-@_guard
-def parse_display(path: Any, format: Optional[str] = None) -> DisplayData:
-    """Parse a display artifact such as a PowerWorld ``.pwd`` file."""
-    return _wrap_display(_powerio.parse_display(str(path), format))
 
 
 @_guard
@@ -1210,7 +1190,12 @@ MulticonductorNetwork = dist.MulticonductorNetwork
 
 @_guard
 def versions() -> Any:
-    """Return the PowerIO release, sole IR identity, and BMOPF schema."""
+    """Return the PowerIO release, the PowerIO IR identity, and BMOPF schema.
+
+    ``powerio_ir`` is ``{"schema": "pio-ir", "version": <release>}``: the
+    release whose schema the documents this build writes follow.
+    ``bmopf_schema`` is the ``$id`` of the one BMOPF schema PowerIO writes.
+    """
     return _json.loads(_powerio.versions_json())
 
 
@@ -1489,6 +1474,16 @@ class AcOtsInstance(_BalancedCalculation):
         """
         return self.module._inner._ac_ots_branches()
 
+    @property
+    def branch_order(self) -> list[str]:
+        """Stable branch IDs in the order used by every topology vector."""
+        return self.module._inner._ac_ots_branch_order()
+
+    @property
+    def initial_closed(self) -> list[bool]:
+        """Initial switch positions in branch order, including out-of-service rows."""
+        return self.module._inner._ac_ots_initial_closed()
+
     def validate_topology(self, closed: Sequence[bool]) -> float:
         """Check a final topology and return its switching cost.
 
@@ -1543,6 +1538,40 @@ class LinDist3FlowOpfInstance(_MulticonductorCalculation):
 
 class McAcOpfInstance(_MulticonductorCalculation):
     """A multiconductor AC optimal power flow calculation instance."""
+
+
+@_guard_class
+class McSequentialSimulation(_MulticonductorCalculation):
+    """A controls-off multiconductor sequential simulation specification."""
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """Run-wide clock, scaling, and compatibility settings."""
+        return self.module._inner._mc_sequential_settings()
+
+    @property
+    def capability_report(self) -> dict[str, Any]:
+        """Electrical qualification findings, inactive controls, and source equivalents."""
+        return self.module._inner._mc_sequential_capability_report()
+
+    @property
+    def load_branches(self) -> list[dict[str, Any]]:
+        """Pre-resolved canonical load branches in stable order."""
+        return self.module._inner._mc_sequential_load_branches()
+
+    def step_schedule(self, step_index: int) -> dict[str, Any]:
+        """Sample instant, step duration, and post-step clock for zero-based ``step_index``."""
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise TypeError("step_index must be an integer")
+        if step_index < 0:
+            raise ValueError("step_index must be nonnegative")
+        return self.module._inner._mc_sequential_step_schedule(step_index)
+
+    def evaluate_loads_at(self, seconds: float) -> list[dict[str, Any]]:
+        """Evaluate effective per-branch active and reactive powers (W, var) at ``seconds``."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            raise TypeError("seconds must be a real number")
+        return self.module._inner._mc_sequential_evaluate_loads_at(float(seconds))
 
 
 @_guard_class
@@ -1604,6 +1633,11 @@ class AcOtsSolution(_BalancedCalculation, _CalculationSolution):
             _branch_statuses(closed), solution.module._inner
         )
         return PioModule(inner).value
+
+    @property
+    def ac_solution(self) -> AcOpfSolution:
+        """The AC OPF solution on the final topology, with its fixed instance."""
+        return PioModule(self.module._inner._ac_ots_solution_ac_dispatch()).value
 
     @property
     def branch_closed(self) -> list[bool]:
@@ -1821,6 +1855,7 @@ _VALUE_CLASSES: dict[str, type[_TypedValue]] = {
     "powerio.AcOtsInstance": AcOtsInstance,
     "powerio.McAcPfInstance": McAcPfInstance,
     "powerio.McAcOpfInstance": McAcOpfInstance,
+    "powerio.McSequentialSimulation": McSequentialSimulation,
     "powerio.LinDist3FlowPfInstance": LinDist3FlowPfInstance,
     "powerio.LinDist3FlowOpfInstance": LinDist3FlowOpfInstance,
     "powerio.AcScucInstance": AcScucInstance,
@@ -1904,6 +1939,29 @@ class PioModule:
     def diagnostics(self) -> list[Diagnostic]:
         """The diagnostics stored on this module, in encounter order."""
         return list(self._inner.diagnostics)
+
+    @property
+    def extension_keys(self) -> list[str]:
+        """The namespaces of the extensions this module carries, sorted."""
+        return list(self._inner._extension_keys)
+
+    def extension(self, namespace: str) -> Any:
+        """The JSON value stored under ``namespace``, or ``None``.
+
+        Only that value is decoded; the module is not serialized.
+        """
+        text = self._inner._extension_json(namespace)
+        return None if text is None else _json.loads(text)
+
+    def with_extension(self, namespace: str, value: Any) -> "PioModule":
+        """A copy of this module carrying ``value`` under ``namespace``.
+
+        ``value`` must be JSON serializable. The copy keeps the typed value,
+        diagnostics, sources, and history without serializing them; an
+        extension already stored under ``namespace`` is replaced. The original
+        module is unchanged.
+        """
+        return PioModule(self._inner._with_extension_json(namespace, _json.dumps(value)))
 
     def to_balanced_report(self, base_mva: float = 100.0) -> Any:
         """Report whether a multiconductor network can become balanced."""
@@ -2190,6 +2248,8 @@ def parse(
     sincal_balanced: Optional[SincalBalancedReadOptions] = None,
     acquisition_root: Optional[Any] = None,
     named_buffers: Optional[Mapping[str, bytes]] = None,
+    dss_max_include_bytes: Optional[int] = None,
+    dss_max_properties: Optional[int] = None,
 ) -> PioModule:
     """Parse a path, file object, or bytes-like source.
 
@@ -2199,22 +2259,35 @@ def parse(
     File companions stay beneath the file's parent,
     or an explicitly selected ``acquisition_root``. Memory sources use only
     ``named_buffers`` and never acquire companions from the filesystem.
+
+    ``dss_max_include_bytes`` and ``dss_max_properties`` raise two limits of
+    an OpenDSS read for a case too large for the defaults: the bytes it may
+    pull in through includes (64 MiB) and the property assignments and edit
+    records it may retain (4,194,304). They have no effect on other formats.
     """
-    balanced_selection = None
-    if sincal_balanced is not None:
-        if not isinstance(sincal_balanced, SincalBalancedReadOptions):
-            raise TypeError("sincal_balanced must be SincalBalancedReadOptions")
-        balanced_selection = (sincal_balanced.variant, sincal_balanced.snapshot_hours, sincal_balanced.acquired_tables)
-    selection = None
-    if sincal_multiconductor is not None:
-        if not isinstance(sincal_multiconductor, dist.SincalReadOptions):
-            raise TypeError("sincal_multiconductor must be dist.SincalReadOptions")
-        selection = (
-            sincal_multiconductor.variant,
-            sincal_multiconductor.snapshot_hours,
-            sincal_multiconductor.acquired_tables,
-            sincal_multiconductor.assume_inactive_source_controls,
-        )
+    dss_limits = None
+    for limit_name, limit in (("dss_max_include_bytes", dss_max_include_bytes), ("dss_max_properties", dss_max_properties)):
+        if limit is None:
+            continue
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError(f"{limit_name} must be an integer")
+        if limit < 0:
+            raise ValueError(f"{limit_name} must not be negative")
+        dss_limits = (dss_max_include_bytes, dss_max_properties)
+    from . import _sienna_files
+    if format is not None and format in _sienna_files.FORMATS:
+        if sincal_balanced is not None or sincal_multiconductor is not None:
+            raise ValueError("SINCAL options do not apply to Sienna bundles")
+        return _sienna_files.parse(source, format, name=name, acquisition_root=acquisition_root, named_buffers=named_buffers)
+    from . import _pypsa_files
+    binary_format = _pypsa_files.detect(source, format)
+    if binary_format is not None:
+        if named_buffers is not None or acquisition_root is not None or sincal_balanced is not None or sincal_multiconductor is not None:
+            raise ValueError("PyPSA binary containers are standalone sources")
+        if name is not None and _path_from_source(source) is not None:
+            raise ValueError("name is only valid for memory and file object sources")
+        return _pypsa_files.parse(source, binary_format, name=name)
+    balanced_selection, selection = _native_selections(sincal_balanced, sincal_multiconductor)
     path = _path_from_source(source)
     if path is not None:
         if name is not None:
@@ -2224,7 +2297,7 @@ def parse(
         root = _path_from_source(acquisition_root) if acquisition_root is not None else None
         if acquisition_root is not None and root is None:
             raise TypeError("acquisition_root must be a path")
-        return PioModule(_powerio._PioModule._parse_path(path, format, selection, root, balanced_selection))
+        return PioModule(_powerio._PioModule._parse_path(path, format, selection, root, balanced_selection, dss_limits))
     if acquisition_root is not None:
         raise ValueError("acquisition_root applies only to path sources")
     buffers = None
@@ -2237,7 +2310,80 @@ def parse(
                 raise TypeError("named_buffers must map relative names to bytes-like data")
             buffers.append((buffer_name, bytes(buffer_data)))
     data, source_name = _memory_from_source(source, name)
-    return PioModule(_powerio._PioModule._parse_memory(data, source_name, format, selection, buffers, balanced_selection))
+    return PioModule(_powerio._PioModule._parse_memory(data, source_name, format, selection, buffers, balanced_selection, dss_limits))
+
+
+@_guard
+def import_dss_sequential_simulation(
+    source: Any,
+    *,
+    name: Optional[str] = None,
+    acquisition_root: Optional[Any] = None,
+    named_buffers: Optional[Mapping[str, bytes]] = None,
+    override_controls_off: bool = False,
+    load_law_policy: str = "qualified_dss_subset",
+    dss_max_include_bytes: Optional[int] = None,
+    dss_max_properties: Optional[int] = None,
+) -> PioModule:
+    """Import a restricted controls-off OpenDSS sequential simulation script."""
+    if not isinstance(override_controls_off, bool):
+        raise TypeError("override_controls_off must be a bool")
+    if not isinstance(load_law_policy, str):
+        raise TypeError("load_law_policy must be a string")
+    dss_limits = None
+    for limit_name, limit in (
+        ("dss_max_include_bytes", dss_max_include_bytes),
+        ("dss_max_properties", dss_max_properties),
+    ):
+        if limit is None:
+            continue
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError(f"{limit_name} must be an integer")
+        if limit < 0:
+            raise ValueError(f"{limit_name} must not be negative")
+        dss_limits = (dss_max_include_bytes, dss_max_properties)
+    path = _path_from_source(source)
+    if path is not None:
+        if name is not None:
+            raise ValueError("name is only valid for memory and file object sources")
+        if named_buffers is not None:
+            raise ValueError("named_buffers applies only to memory and file object sources")
+        root = _path_from_source(acquisition_root) if acquisition_root is not None else None
+        if acquisition_root is not None and root is None:
+            raise TypeError("acquisition_root must be a path")
+        return PioModule(
+            _powerio._PioModule._import_dss_simulation_path(
+                path,
+                override_controls_off,
+                load_law_policy,
+                root,
+                dss_limits,
+            )
+        )
+    if acquisition_root is not None:
+        raise ValueError("acquisition_root applies only to path sources")
+    buffers = None
+    if named_buffers is not None:
+        if not isinstance(named_buffers, Mapping):
+            raise TypeError("named_buffers must map relative names to bytes-like data")
+        buffers = []
+        for buffer_name, buffer_data in named_buffers.items():
+            if not isinstance(buffer_name, str) or not isinstance(
+                buffer_data, (bytes, bytearray, memoryview)
+            ):
+                raise TypeError("named_buffers must map relative names to bytes-like data")
+            buffers.append((buffer_name, bytes(buffer_data)))
+    data, source_name = _memory_from_source(source, name)
+    return PioModule(
+        _powerio._PioModule._import_dss_simulation_memory(
+            data,
+            source_name,
+            override_controls_off,
+            load_law_policy,
+            buffers,
+            dss_limits,
+        )
+    )
 
 
 def _result_from_native(result: dict[str, Any]) -> EmitResult:
@@ -2246,6 +2392,7 @@ def _result_from_native(result: dict[str, Any]) -> EmitResult:
         layout=result["layout"],
         fidelity=result["fidelity"],
         diagnostics=tuple(result["diagnostics"]),
+        id_map=None if result.get("element_map") is None else _json.loads(result["element_map"]),
     )
 
 
@@ -2293,6 +2440,14 @@ def _emit_to_destination(
 @_guard
 def emit(module: PioModule, format: str, destination: Optional[Any] = None) -> EmitResult:
     """Emit a module as one grid exchange format."""
+    from . import _sienna_files
+    if format is not None and format in _sienna_files.FORMATS:
+        return _sienna_files.emit(module, format, destination)
+    from . import _pypsa_files
+    if format in _pypsa_files.FORMATS:
+        if not isinstance(module, PioModule):
+            raise TypeError("module must be a PioModule")
+        return _pypsa_files.emit(module, format, destination)
     return _emit_to_destination(
         module,
         destination,
@@ -2379,3 +2534,6 @@ def diagnostic_record(diagnostic: Diagnostic) -> dict[str, Any]:
 def diagnostic_records(diagnostics: Iterable[Diagnostic]) -> list[dict[str, Any]]:
     """Every diagnostic as a JSON-ready dictionary, in the order given."""
     return [diagnostic_record(item) for item in diagnostics]
+
+
+from . import powerworld  # noqa: E402  (needs emit, defined above)

@@ -147,7 +147,7 @@ presence flags distinguish an omitted snapshot from explicit midnight. The
 existing `pio_parse` remains unchanged. For memory inputs,
 `pio_source_from_memory_with_buffers` copies the primary and named companions
 before returning; caller buffers may then be released. These additions require
-the matching development library and Julia companion. Existing ABI 7 layouts
+the matching development library and Julia companion. Existing C ABI layouts
 and typed network accessors are unchanged.
 
 Legacy UI-manipulator references on loads retain their IDs as provenance. Their
@@ -315,7 +315,7 @@ The reader maps all 15 nodes and 32 equipment records of the small licensed
 SimBench native case. Rust tests cover malformed/unsupported input, service
 states, open terminals, typed routing, binary echo and IR behavior. The
 `evals/sincal/check_balanced_simbench.py` harness checks actual Rust output
-against paired publisher CSV inputs and a fresh pandapower 3.2.2 calculation,
+against paired publisher CSV inputs and a fresh pandapower 3.5.6 calculation,
 including derived nonzero taps on either winding. Stored native results are
 separate evidence; no SINCAL desktop execution has been performed.
 

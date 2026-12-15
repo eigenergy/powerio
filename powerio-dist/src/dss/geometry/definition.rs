@@ -23,6 +23,7 @@ pub(in crate::dss) struct Definition {
     pub reduce: bool,
     pub normamps: f64,
     pub emergamps: f64,
+    pub emergamps_available: bool,
     pub cable_allocations: usize,
     cn_choices: Vec<bool>,
     active: usize,
@@ -37,6 +38,7 @@ impl Default for Definition {
             reduce: false,
             normamps: 0.0,
             emergamps: 0.0,
+            emergamps_available: false,
             cable_allocations: 0,
             cn_choices: Vec::new(),
             active: 0,
@@ -72,6 +74,7 @@ impl Definition {
         self.reduce = source.reduce;
         self.normamps = source.normamps;
         self.emergamps = source.emergamps;
+        self.emergamps_available = source.emergamps_available;
     }
 
     fn bind(
@@ -94,6 +97,7 @@ impl Definition {
             }
             if self.emergamps == 0.0 && source.emergamps > 0.0 {
                 self.emergamps = source.emergamps;
+                self.emergamps_available = true;
             }
         }
         Ok(())
@@ -111,9 +115,9 @@ impl Definition {
             .wires
             .get(&offset)
             .ok_or("missing WireData binding")?;
-        let single = matches!(key, "wire" | "cncable");
+        let single = matches!(key, "wire" | "cncable" | "tscable");
         if key == "wire" && self.cn_choices.get(self.active) == Some(&true) {
-            return Err("replacing a CN cable with a bare phase wire is unqualified".into());
+            return Err("replacing a CN or TS cable with a bare phase wire is unqualified".into());
         }
         let start = if single {
             self.active
@@ -124,7 +128,7 @@ impl Definition {
         };
         let count = if single {
             1
-        } else if key == "cncables" {
+        } else if matches!(key, "cncables" | "tscables") {
             self.phases
         } else {
             self.conductors.len().saturating_sub(start)
@@ -142,11 +146,11 @@ impl Definition {
         }
         if key == "wires" {
             self.active = start + count - 1;
-        } else if key.starts_with("cn") {
+        } else if key.starts_with("cn") || key.starts_with("ts") {
             let choice = self
                 .cn_choices
                 .get_mut(self.active)
-                .ok_or("invalid CN selector")?;
+                .ok_or("invalid cable selector")?;
             if !*choice {
                 self.cable_allocations += 1;
                 *choice = true;
@@ -211,7 +215,7 @@ impl Definition {
                     }
                 }
             }
-            "wire" | "wires" | "cncable" | "cncables" => {
+            "wire" | "wires" | "cncable" | "cncables" | "tscable" | "tscables" => {
                 self.bind_property(raw, object, offset, key, budget)?;
             }
             "spacing" => {
@@ -236,7 +240,10 @@ impl Definition {
                 // Spacing changes neither the geometry's phase count nor its selector.
             }
             "normamps" => self.normamps = number()?,
-            "emergamps" => self.emergamps = number()?,
+            "emergamps" => {
+                self.emergamps = number()?;
+                self.emergamps_available = true;
+            }
             "reduce" => self.reduce = prop.value.text.starts_with(['y', 'Y', 't', 'T']),
             // These are retained metadata, not inputs to static impedance.
             "seasons" | "ratings" | "linetype" => {}
@@ -267,7 +274,9 @@ impl Definition {
             })
             .collect::<Result<Vec<_>, String>>()?;
         if self.cn_choices.iter().any(|v| *v) && !wires.iter().any(|w| w.cable.is_some()) {
-            return Err("replacing all CN cables with bare phase wires is unqualified".into());
+            return Err(
+                "replacing all CN or TS cables with bare phase wires is unqualified".into(),
+            );
         }
         Ok(Geometry {
             wires,
@@ -335,7 +344,7 @@ pub(super) fn resolve(raw: &RawDss, point: Snapshot) -> Result<Definition, Strin
                     .get(&copy.source)
                     .ok_or("unresolved LineGeometry copy")?;
                 if source.cn_choices.iter().any(|v| *v) {
-                    return Err("pinned native engine cannot copy a CN LineGeometry".into());
+                    return Err("pinned native engine cannot copy a CN or TS LineGeometry".into());
                 }
                 state.copy(source);
                 offset = copy.end;

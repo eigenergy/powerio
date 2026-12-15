@@ -488,13 +488,14 @@ fn line_conductor_count_follows_linecode() {
     assert_eq!(net.lines()[0].terminal_map_to, vec!["1", "2", "3", "4"]);
 
     // A switch's linecode is ignored for impedance yet still fixes the
-    // conductor count.
+    // conductor count. The unrated linecode declares no emergency rating,
+    // and switch status does not declare one either (#762).
     let net = parse_dss_str(&format!(
         "{base}New Line.s1 bus1=src.1.2.3.4 bus2=lb.1.2.3.4 linecode=4w switch=yes\n"
     ));
     let switch_line = net.lines().iter().find(|l| l.name == "s1").unwrap();
     assert_eq!(switch_line.terminal_map_to, vec!["1", "2", "3", "4"]);
-    assert_eq!(switch_line.i_max.as_ref().unwrap().len(), 4);
+    assert_eq!(switch_line.i_max, None);
 }
 
 #[test]
@@ -1067,9 +1068,8 @@ SetBusXY bus=a x=-80
     );
 }
 
-/// The static circuit profile boundary: schedules, monitoring requests, and
-/// protection sequencing parse as retained source with one named diagnostic
-/// per class, and a parse never claims a solve occurred.
+/// Regular schedules expose their multipliers. Monitoring requests remain
+/// outside the static model, and parsing preserves the solve command.
 #[test]
 fn calculation_constructs_are_named_outside_the_static_profile() {
     let dss = "Clear\nNew Circuit.profile basekv=4.16 pu=1.0 phases=3 bus1=sb.1.2.3\n\
@@ -1079,11 +1079,16 @@ fn calculation_constructs_are_named_outside_the_static_profile() {
                Solve\n";
     let parsed = parse_dss_str(dss);
     let rendered = &parsed.warnings;
+    let shapes: Vec<_> = parsed
+        .untyped_objects()
+        .iter()
+        .filter_map(powerio_dist::UntypedObject::regular_load_shape)
+        .collect();
+    assert_eq!(shapes.len(), 2);
     assert!(
-        rendered.iter().any(|w| w
-            .contains("2 `loadshape` object(s): static Load UseActual assignments")
-            && w.contains("time-varying simulation remains source-only")),
-        "{rendered:?}"
+        !rendered
+            .iter()
+            .any(|w| w.contains("loadshape") && w.contains("source-only"))
     );
     assert!(
         rendered
