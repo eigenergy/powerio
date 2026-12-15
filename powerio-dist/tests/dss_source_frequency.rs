@@ -1,5 +1,5 @@
 use powerio_core::{DiagnosticSeverity, Source};
-use powerio_dist::parse;
+use powerio_dist::{DssSimulationImportOptions, DssSimulationMode, extract_dss_simulation, parse};
 
 const MISMATCH: &str = "READ.DSS.SOURCE_FREQUENCY_MISMATCH";
 
@@ -116,4 +116,42 @@ fn a_refused_sibling_include_names_the_fatal_error_alongside_the_frequency_warni
             .any(|load| load.name == "shared")
     );
     assert!(module.diagnostics().iter().all(|d| d.code() != MISMATCH));
+}
+
+#[test]
+fn daily_import_keeps_the_source_state_and_warns_only_for_the_cold_start() {
+    let deck = feeder("Set BaseFrequency=50\nSet Mode=Daily ControlMode=Off");
+    let cold = Source::from_memory("feeder.dss", deck.as_bytes()).unwrap();
+    for (source, suppressed) in [(cold, true), (master_at_50_hz(deck), false)] {
+        let (simulation, findings) =
+            extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap();
+        assert_eq!(simulation.mode, DssSimulationMode::Daily);
+        assert_eq!(
+            findings.iter().filter(|d| d.code() == MISMATCH).count(),
+            usize::from(suppressed)
+        );
+        let expected = if suppressed {
+            0.0
+        } else {
+            11_000.0 / 3.0_f64.sqrt()
+        };
+        let voltages = &simulation.network.sources()[0].v_magnitude;
+        assert_eq!(voltages.len(), 3);
+        assert!(voltages.iter().all(|v| (v - expected).abs() < 1e-8));
+    }
+}
+
+#[test]
+fn daily_import_names_a_refused_include_even_with_a_frequency_warning() {
+    let deck = feeder(
+        "Set BaseFrequency=50\nSet Mode=Daily ControlMode=Off\nRedirect ../shared/loads.dss",
+    );
+    let source = Source::from_memory("feeder.dss", deck.as_bytes()).unwrap();
+    let err = extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap_err();
+    assert!(err.diagnostics().iter().any(|d| d.code() == MISMATCH));
+    assert!(
+        err.to_string().contains("READ.DSS.INCLUDE_REFUSED"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("../shared/loads.dss"));
 }

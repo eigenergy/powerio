@@ -714,16 +714,19 @@ pub fn extract_dss_simulation(
     // A budget truncation or clamp leaves the read network different from
     // the script (a dropped `kw=` runs at the default kW), so it refuses the
     // import even though the static reader reports it as a warning.
-    let has_hard_read_error = lowered_diags.iter().any(|d| {
-        d.severity() == powerio_core::DiagnosticSeverity::Error
-            || d.code() == C::READ_DSS_VALUE_CLAMPED.code
-            || d.code() == C::READ_DSS_INCLUDE_BUDGET.code
-    });
+    let cause = lowered_diags
+        .iter()
+        .find(|d| {
+            d.severity() == powerio_core::DiagnosticSeverity::Error
+                || d.code() == C::READ_DSS_VALUE_CLAMPED.code
+                || d.code() == C::READ_DSS_INCLUDE_BUDGET.code
+        })
+        .map(powerio_core::render_diagnostic);
     diagnostics.extend(lowered_diags);
-    if has_hard_read_error {
+    if let Some(cause) = cause {
         return Err(Error::new(
             &C::READ_DSS_SIMULATION_UNSUPPORTED,
-            "OpenDSS electrical model contains unresolved errors; see module diagnostics",
+            format!("OpenDSS electrical model contains unresolved errors ({cause})"),
         )
         .with_diagnostics(diagnostics)
         .with_source(source.clone()));

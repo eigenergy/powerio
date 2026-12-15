@@ -3,8 +3,8 @@
 ## Unreleased
 
 - The OpenDSS reader reports the source and solution frequencies when a mismatch suppresses
-  a voltage source's EMF. A failed snapshot now names the component error in
-  the parse message (#968).
+  a voltage source's EMF. Static and sequential imports now name the component
+  error when the electrical model cannot be built (#968).
 
 - Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
 
