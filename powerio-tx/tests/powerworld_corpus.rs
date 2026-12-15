@@ -74,51 +74,6 @@ fn committed_entries() -> Vec<(&'static str, Option<std::path::PathBuf>, Expect)
             },
         ),
         (
-            "case14 Simulator 24 save, header 577 (vendored)",
-            Some(powerworld_vendored("case14_v577.pwb")),
-            Expect::Decoded {
-                buses: 14,
-                branches: 20,
-                generators: Some(5),
-            },
-        ),
-        (
-            "case14 Simulator 24 PWB20 save, header 483 (vendored)",
-            Some(powerworld_vendored("case14_v483.pwb")),
-            Expect::Decoded {
-                buses: 14,
-                branches: 20,
-                generators: Some(5),
-            },
-        ),
-        (
-            "edited case14 Simulator 24 save, header 577 (vendored)",
-            Some(powerworld_vendored("case14_edits_v577.pwb")),
-            Expect::Decoded {
-                buses: 14,
-                branches: 20,
-                generators: Some(5),
-            },
-        ),
-        (
-            "edited case14 Simulator 24 PWB19 save, header 425 (vendored)",
-            Some(powerworld_vendored("case14_edits_v425.pwb")),
-            Expect::Decoded {
-                buses: 14,
-                branches: 20,
-                generators: Some(5),
-            },
-        ),
-        (
-            "edited case14 Simulator 24 PWB17 save, header 338 (vendored)",
-            Some(powerworld_vendored("case14_edits_v338.pwb")),
-            Expect::Decoded {
-                buses: 14,
-                branches: 20,
-                generators: Some(5),
-            },
-        ),
-        (
             "ACTIVSg2000 June 2016 export (fetched)",
             activsg2000_fetched("Texas2000_June2016.pwb"),
             Expect::Decoded {
@@ -146,9 +101,29 @@ fn committed_entries() -> Vec<(&'static str, Option<std::path::PathBuf>, Expect)
             },
         ),
     ];
-    // The older layouts Simulator 24 writes (PWB17, PWB18, PWB19, PWB21,
-    // PWB22) of the same remote regulator case14.
+    // Both the remote regulator and edited case14 variants have the
+    // same equipment counts across Simulator 24 save layouts.
     for (label, file) in [
+        (
+            "case14 Simulator 24 save, header 577 (vendored)",
+            "case14_v577.pwb",
+        ),
+        (
+            "case14 Simulator 24 PWB20 save, header 483 (vendored)",
+            "case14_v483.pwb",
+        ),
+        (
+            "edited case14 Simulator 24 save, header 577 (vendored)",
+            "case14_edits_v577.pwb",
+        ),
+        (
+            "edited case14 Simulator 24 PWB19 save, header 425 (vendored)",
+            "case14_edits_v425.pwb",
+        ),
+        (
+            "edited case14 Simulator 24 PWB17 save, header 338 (vendored)",
+            "case14_edits_v338.pwb",
+        ),
         (
             "case14 Simulator 24 PWB17 save, header 338 (vendored)",
             "case14_v338.pwb",
