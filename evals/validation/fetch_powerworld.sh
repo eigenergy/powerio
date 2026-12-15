@@ -16,7 +16,7 @@
 #
 # Tests and benchmarks that use these files skip when the directory is absent.
 set -euo pipefail
-dir="$(cd "$(dirname "$0")/.." && pwd)/tests/data/large/ACTIVSg2000"
+dir="$(cd "$(dirname "$0")/../.." && pwd)/tests/data/large/ACTIVSg2000"
 mkdir -p "$dir"
 
 id="1tOIK_RVQaZZDo_oIi75bVdPsAlQ7J1l9"
@@ -50,7 +50,7 @@ ls -l "$dir"
 # the same case in PowerWorld, MATPOWER, and PSS/E form, the cross format
 # .pwb oracle independent of TAMU and of aux exports. The repository has no
 # license file, so these are fetched from a pinned commit and never vendored.
-rts_dir="$(cd "$(dirname "$0")/.." && pwd)/tests/data/large/RTS-GMLC"
+rts_dir="$(cd "$(dirname "$0")/../.." && pwd)/tests/data/large/RTS-GMLC"
 mkdir -p "$rts_dir"
 rts="https://raw.githubusercontent.com/GridMod/RTS-GMLC/3ece0d3725c844056132393ee252b3083dd4eab4/RTS_Data/FormattedData"
 [ -f "$rts_dir/RTS-GMLC.PWB" ] || curl -fsSL "$rts/POWERWORLD/RTS-GMLC.PWB" -o "$rts_dir/RTS-GMLC.PWB"
