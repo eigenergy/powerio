@@ -1,7 +1,7 @@
 //! Typed, deterministic orchestration for multi-stage power-system studies.
 use serde::{
-    de::{self, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -433,7 +433,10 @@ fn cycle_members(
     for id in candidates {
         for dependency in &steps[id].dependencies {
             if candidates.contains(dependency) {
-                reverse.entry(dependency.clone()).or_default().insert(id.clone());
+                reverse
+                    .entry(dependency.clone())
+                    .or_default()
+                    .insert(id.clone());
             }
         }
     }
@@ -585,7 +588,11 @@ impl<E: fmt::Display> fmt::Display for StudyExecutionError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Backend { step, source } => write!(f, "study step '{step}' failed: {source}"),
-            Self::OutputKindMismatch { step, expected, actual } => write!(
+            Self::OutputKindMismatch {
+                step,
+                expected,
+                actual,
+            } => write!(
                 f,
                 "study step '{step}' declared {expected:?} but backend produced {actual:?}"
             ),
@@ -660,10 +667,8 @@ impl CompiledStudy {
                         } else {
                             let artifact = Arc::new(artifact);
                             available.insert(step.id.clone(), Arc::clone(&artifact));
-                            let terminal =
-                                remaining_uses.get(&step.id).copied().unwrap_or(0) == 0;
-                            if terminal
-                                || step.operation == StudyOperation::RunContingencyAnalysis
+                            let terminal = remaining_uses.get(&step.id).copied().unwrap_or(0) == 0;
+                            if terminal || step.operation == StudyOperation::RunContingencyAnalysis
                             {
                                 retained.insert(step.id.clone(), artifact);
                             }
@@ -695,7 +700,9 @@ impl CompiledStudy {
         }
 
         StudyExecutionReport {
-            results: StudyResults { artifacts: retained },
+            results: StudyResults {
+                artifacts: retained,
+            },
             failures,
         }
     }
@@ -1088,10 +1095,30 @@ mod tests {
     #[test]
     fn reports_all_members_of_a_strongly_connected_component_only() {
         let mut plan = StudyPlan::new();
-        plan.add_step("a", StudyOperation::AggregateContingencies, vec!["b".into(), "c".into()]).unwrap();
-        plan.add_step("b", StudyOperation::AggregateContingencies, vec!["a".into()]).unwrap();
-        plan.add_step("c", StudyOperation::AggregateContingencies, vec!["b".into()]).unwrap();
-        plan.add_step("d", StudyOperation::AggregateContingencies, vec!["c".into()]).unwrap();
+        plan.add_step(
+            "a",
+            StudyOperation::AggregateContingencies,
+            vec!["b".into(), "c".into()],
+        )
+        .unwrap();
+        plan.add_step(
+            "b",
+            StudyOperation::AggregateContingencies,
+            vec!["a".into()],
+        )
+        .unwrap();
+        plan.add_step(
+            "c",
+            StudyOperation::AggregateContingencies,
+            vec!["b".into()],
+        )
+        .unwrap();
+        plan.add_step(
+            "d",
+            StudyOperation::AggregateContingencies,
+            vec!["c".into()],
+        )
+        .unwrap();
 
         assert!(matches!(
             plan.compile(),
@@ -1109,13 +1136,39 @@ mod tests {
             let matrix = format!("matrix-{suffix}");
             let power_flow = format!("power-flow-{suffix}");
             let outage = format!("outage-{suffix}");
-            plan.add_step(import.clone(), StudyOperation::ImportNetwork, vec![]).unwrap();
-            plan.add_step(normalize.clone(), StudyOperation::NormalizeNetwork, vec![import]).unwrap();
-            plan.add_step(matrix.clone(), StudyOperation::BuildAdmittance, vec![normalize]).unwrap();
-            plan.add_step(power_flow.clone(), StudyOperation::SolvePowerFlow, vec![matrix]).unwrap();
-            plan.add_step(outage.clone(), StudyOperation::RunContingencyAnalysis, vec![power_flow]).unwrap();
+            plan.add_step(import.clone(), StudyOperation::ImportNetwork, vec![])
+                .unwrap();
+            plan.add_step(
+                normalize.clone(),
+                StudyOperation::NormalizeNetwork,
+                vec![import],
+            )
+            .unwrap();
+            plan.add_step(
+                matrix.clone(),
+                StudyOperation::BuildAdmittance,
+                vec![normalize],
+            )
+            .unwrap();
+            plan.add_step(
+                power_flow.clone(),
+                StudyOperation::SolvePowerFlow,
+                vec![matrix],
+            )
+            .unwrap();
+            plan.add_step(
+                outage.clone(),
+                StudyOperation::RunContingencyAnalysis,
+                vec![power_flow],
+            )
+            .unwrap();
         }
-        plan.add_step("aggregate", StudyOperation::AggregateContingencies, vec!["outage-one".into(), "outage-two".into()]).unwrap();
+        plan.add_step(
+            "aggregate",
+            StudyOperation::AggregateContingencies,
+            vec!["outage-one".into(), "outage-two".into()],
+        )
+        .unwrap();
         assert!(matches!(
             plan.compile(),
             Err(StudyError::ContingencyBaseCaseMismatch { .. })
@@ -1143,8 +1196,14 @@ mod tests {
         }
 
         let mut plan = StudyPlan::new();
-        plan.add_step("import", StudyOperation::ImportNetwork, vec![]).unwrap();
-        plan.add_step("normalize", StudyOperation::NormalizeNetwork, vec!["import".into()]).unwrap();
+        plan.add_step("import", StudyOperation::ImportNetwork, vec![])
+            .unwrap();
+        plan.add_step(
+            "normalize",
+            StudyOperation::NormalizeNetwork,
+            vec!["import".into()],
+        )
+        .unwrap();
         let report = plan.compile().unwrap().execute(&mut WrongKindBackend);
         assert!(matches!(
             report.failures().get("normalize"),
@@ -1181,23 +1240,44 @@ mod tests {
         }
 
         let mut plan = StudyPlan::new();
-        plan.add_step("net", StudyOperation::ImportNetwork, vec![]).unwrap();
-        plan.add_step("norm", StudyOperation::NormalizeNetwork, vec!["net".into()]).unwrap();
-        plan.add_step("mat", StudyOperation::BuildAdmittance, vec!["norm".into()]).unwrap();
-        plan.add_step("pf", StudyOperation::SolvePowerFlow, vec!["mat".into()]).unwrap();
-        plan.add_step("outage-a", StudyOperation::RunContingencyAnalysis, vec!["pf".into()]).unwrap();
-        plan.add_step("outage-b", StudyOperation::RunContingencyAnalysis, vec!["pf".into()]).unwrap();
-        plan.add_step("summary", StudyOperation::AggregateContingencies, vec!["outage-a".into(), "outage-b".into()]).unwrap();
+        plan.add_step("net", StudyOperation::ImportNetwork, vec![])
+            .unwrap();
+        plan.add_step("norm", StudyOperation::NormalizeNetwork, vec!["net".into()])
+            .unwrap();
+        plan.add_step("mat", StudyOperation::BuildAdmittance, vec!["norm".into()])
+            .unwrap();
+        plan.add_step("pf", StudyOperation::SolvePowerFlow, vec!["mat".into()])
+            .unwrap();
+        plan.add_step(
+            "outage-a",
+            StudyOperation::RunContingencyAnalysis,
+            vec!["pf".into()],
+        )
+        .unwrap();
+        plan.add_step(
+            "outage-b",
+            StudyOperation::RunContingencyAnalysis,
+            vec!["pf".into()],
+        )
+        .unwrap();
+        plan.add_step(
+            "summary",
+            StudyOperation::AggregateContingencies,
+            vec!["outage-a".into(), "outage-b".into()],
+        )
+        .unwrap();
 
         let report = plan.compile().unwrap().execute(&mut OneOutageFails);
         assert!(report.results().get("outage-b").is_some());
         assert!(report.results().get("summary").is_none());
-        assert!(matches!(report.failures().get("outage-a"), Some(StudyExecutionError::Backend { .. })));
+        assert!(matches!(
+            report.failures().get("outage-a"),
+            Some(StudyExecutionError::Backend { .. })
+        ));
         assert!(matches!(
             report.failures().get("summary"),
             Some(StudyExecutionError::DependencyFailed { dependencies, .. })
                 if dependencies == &["outage-a".to_string()]
         ));
     }
-
 }
