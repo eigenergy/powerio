@@ -198,6 +198,70 @@ def named_pairing(original, returned):
     return None
 
 
+def bus_labels(solution, bus):
+    """Resolve a solver label inside its own parsed network."""
+    labels, number = solution["voltage"], str(bus["id"])
+    if "powerio_bus_ids" in solution:
+        return {name for name in labels if solution["powerio_bus_ids"].get(name) == number}
+    if solution.get("bus_labels_are_names"):
+        # PyPSA's mixed-name scheme gives *every* bus a positional ID.
+        return labels.keys() & {bus.get("name") or number}
+    if number in labels:
+        return {number}
+    keys = {str(bus[key]) for key in ("id", "name", "uid") if bus.get(key)}
+    return unique_labels(labels, solution.get("aliases", {}), keys)
+
+
+def ucte_pairing(source, output, original_ir, ucte_ir, return_map=None, returned_ir=None):
+    """Join both solves through the UCTE node codes, never through UCTE row numbers."""
+    def buses(path):
+        if not path or not path.is_file():
+            return []
+        data = json.loads(path.read_text())["value"]["data"]
+        return data.get("instance", {}).get("network", data).get("buses", [])
+
+    original, nodes = buses(original_ir), buses(ucte_ir)
+    if not nodes or len(original) != len(nodes):
+        return {}
+    by_number = {bus["id"]: bus for bus in original}
+    by_name = {bus.get("name"): bus for bus in original}
+    returned = buses(returned_ir)
+    readback = {bus.get("name"): bus for bus in returned}
+    by_uid = json.loads(return_map.read_text())["bus"] if return_map else {}
+    result = {}
+    for node in nodes:
+        code = node.get("name")
+        if not code or len(code) != 8:
+            return {}
+        # assign_node_codes preserves native codes. For newly assigned
+        # codes the five-character spot is the original bus ID in base 36.
+        bus = by_name.get(code)
+        if bus is None:
+            try:
+                bus = by_number.get(int(code[1:6], 36))
+            except ValueError:
+                return {}
+        if bus is None:
+            return {}
+        left = bus_labels(source, bus)
+        # The return writer consumes the intermediate network and its UIDs.
+        # Some solvers expose numbers instead of the writer's named keys.
+        row = by_uid.get(node["uid"])
+        if by_uid and (not row or row.get("key") is None):
+            return {}
+        key = str(row["key"]) if row else code
+        right = unique_labels(output["voltage"], output.get("aliases", {}), {key})
+        if not right and key == code and len(readback) == len(returned) == len(nodes) and code in readback:
+            right = bus_labels(output, readback[code])
+        if len(left) != 1 or len(right) != 1:
+            return {}
+        result[left.pop()] = right.pop()
+    if (len(result) != len(nodes) or result.keys() != source["voltage"].keys()
+            or len(output["voltage"]) != len(nodes) or set(result.values()) != output["voltage"].keys()):
+        return {}
+    return result
+
+
 def match_labels(source, target, original_ir, element_map):
     # Accept only an exact one-to-one correspondence through stable labels,
     # the writer's element map, or explicitly named buses in both files.
@@ -205,7 +269,7 @@ def match_labels(source, target, original_ir, element_map):
     by_uid = json.loads(element_map.read_text()).get("bus", {}) if element_map else {}
     identity_map = {name: name for name in expected} if expected.keys() == actual.keys() else None
     source_ids = source.get("powerio_bus_ids")
-    if not by_uid and identity_map and (not original_ir or not source_ids):
+    if not by_uid and identity_map and (not original_ir or not (source_ids or source.get("bus_labels_are_names"))):
         return identity_map
     if not original_ir:
         return None
@@ -227,16 +291,13 @@ def match_labels(source, target, original_ir, element_map):
     for bus in original["buses"]:
         labels = {str(bus[key]) for key in ("id", "uid", "name") if bus.get(key)}
         bus_id = str(bus["id"])
-        if source_ids is not None:
-            identity = {name for name in expected if source_ids.get(name) == bus_id}
-        elif bus_id in expected:
-            identity = {bus_id}
-        else:
-            identity = unique_labels(expected, source.get("aliases", {}), labels)
+        identity = bus_labels(source, bus)
         output = by_uid.get(bus["uid"])
         if output and output.get("key") is not None:
             other = unique_labels(actual, target.get("aliases", {}), {str(output["key"])})
             mapped |= bool(other)
+        elif source.get("bus_labels_are_names") and target.get("bus_labels_are_names"):
+            other = bus_labels(target, bus)
         elif source_ids and "powerio_bus_ids" in target:
             other = {name for name in actual if target["powerio_bus_ids"].get(name) == bus_id}
         else:
@@ -247,7 +308,7 @@ def match_labels(source, target, original_ir, element_map):
             result[identity.pop()] = other.pop()
     # Some readers expose only numeric IDs while the writer keys rows by
     # name. Fall back only when no writer key identifies a solver bus.
-    if not mapped and identity_map and not source_ids:
+    if not mapped and identity_map and not source_ids and not source.get("bus_labels_are_names"):
         return identity_map
     return result if (len(result) == len(actual) and result.keys() == expected.keys()
                       and set(result.values()) == actual.keys()) else None
@@ -371,7 +432,10 @@ def compare(source, target, original_ir=None, element_map=None, pairing=None):
     if source["status"] != "solved":
         return record("unavailable", "The reference file did not have an external solution", output_solver=target["solver"])
     expected, actual = source["voltage"], target["voltage"]
-    pairing = pairing or match_labels(source, target, original_ir, element_map)
+    # An explicit empty mapping records a failed correspondence. Do not
+    # turn that into agreement by falling back to equal numeric labels.
+    if pairing is None:
+        pairing = match_labels(source, target, original_ir, element_map)
     solvers = {"original_solver": source["solver"], "output_solver": target["solver"],
                "original_reader": source.get("reader", "External solver reads the original format"),
                "output_reader": target.get("reader", "External solver reads the output format"),
@@ -518,7 +582,7 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
             pair["target_vs_return"] = pair["round_trip"]
             continue
         input_path, input_format = (forward, target) if format == "gridfm" else (target_ir, None)
-        back, pair["write_source_format"], _ = convert(
+        back, pair["write_source_format"], return_map = convert(
             binary, input_path, input_format, format, cell / "return", formats[format],
         )
         if pair["write_source_format"]["status"] != "ok":
@@ -526,7 +590,7 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
             pair["target_vs_return"] = pair["round_trip"]
             continue
         returned_ir = cell / "return.pio.json"
-        ready[key + "/round_trip"] = (target, "round_trip", original, None)
+        ready[key + "/round_trip"] = (target, "round_trip", original, return_map if target == "ucte" else None)
         pair["check_returned_data"] = check_written_data(binary, original, back, format, returned_ir)
         requests[key + "/round_trip"] = solver_input(
             binary, solver_format, back, returned_ir, operating_point, case["family"], pair["check_returned_data"])
@@ -833,7 +897,11 @@ def main():
                     "Nine named phases. OpenDSS folds the internal source impedance into the circuit.")
             else:
                 pairing = None
-                if (case["source"]["format"] == "powersystems-json" and direction == "round_trip"
+                if target == "ucte" and other["status"] == reference["status"] == "solved":
+                    intermediate = requests[f"{name}/{target}/direct"][2]
+                    pairing = ucte_pairing(reference, other, ir, intermediate, element_map,
+                                           requests[key][2] if direction == "round_trip" else None)
+                elif (case["source"]["format"] == "powersystems-json" and direction == "round_trip"
                         and other["status"] == reference["status"] == "solved"):
                     pairing = named_pairing(ir, requests[key][2])
                     if pairing and (pairing.keys() != reference["voltage"].keys()
@@ -852,7 +920,14 @@ def main():
                 _, _, ir, element_map = ready[key]
                 pair["in_lightsim"] = compare(reference, solved[route + "/lightsim-direct"], ir, element_map)
             if route + "/direct" in solved and route + "/round_trip" in solved:
-                pair["target_vs_return"] = compare_target_and_return(pair, solved[route + "/direct"], solved[route + "/round_trip"])
+                direct, returned = solved[route + "/direct"], solved[route + "/round_trip"]
+                if target == "ucte" and direct["status"] == returned["status"] == "solved":
+                    intermediate = requests[route + "/direct"][2]
+                    pairing = ucte_pairing(direct, returned, intermediate, intermediate,
+                                           ready[route + "/round_trip"][3], requests[route + "/round_trip"][2])
+                    pair["target_vs_return"] = compare(direct, returned, pairing=pairing)
+                else:
+                    pair["target_vs_return"] = compare_target_and_return(pair, direct, returned)
         report["cases"][name] = case
     (work / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     (work / "measured-differences.json").write_text(json.dumps(measured_differences(report), indent=2) + "\n")

@@ -74,6 +74,47 @@ class Comparisons(unittest.TestCase):
             mapping.write_text(json.dumps({"bus": {"a": {"key": "2"}, "b": {"key": "2"}}}))
             self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "not_comparable")
 
+    def test_pypsa_mixed_names_precede_positional_ids(self):
+        with TemporaryDirectory() as tmp:
+            ir, writer = Path(tmp) / "original", Path(tmp) / "map"
+            buses = [{"id": i, "uid": str(i), "name": label} for i, label in enumerate(("2", "1", "A"), 1)]
+            ir.write_text(json.dumps({"value": {"type": "balanced", "data": {"buses": buses}}}))
+            writer.write_text(json.dumps({"bus": {str(i): {"key": str(i)} for i in range(1, 4)}}))
+            source = solution({"2": [1, 0], "1": [0.99, -1], "A": [0.98, -2]}, [])
+            source["bus_labels_are_names"] = True
+            output = solution({"1": [1, 0], "2": [0.99, -1], "3": [0.98, -2]}, [])
+            comparison = compare(source, output, ir, writer)
+            self.assertEqual(comparison["matched_labels"], {"2": "1", "1": "2", "A": "3"})
+            self.assertEqual(comparison["metrics"]["voltage_pu"]["status"], "agree")
+            self.assertEqual(compare(source, source, ir)["matched_labels"], {"2": "2", "1": "1", "A": "A"})
+
+    def test_ucte_return_uses_intermediate_uids_and_rejects_ambiguous_codes(self):
+        from benchmark import ucte_pairing
+
+        with TemporaryDirectory() as tmp:
+            ir, intermediate, writer = (Path(tmp) / name for name in ("original", "ucte", "map"))
+
+            def write(path, buses):
+                path.write_text(json.dumps({"value": {"data": {"buses": buses}}}))
+
+            write(ir, [{"id": 1, "uid": "a"}, {"id": 2, "uid": "b"}])
+            buses = [{"id": 1, "uid": "x", "name": "A0000211"}, {"id": 2, "uid": "y", "name": "A0000111"}]
+            write(intermediate, buses)
+            writer.write_text(json.dumps({"bus": {"x": {"key": "1"}, "y": {"key": "2"}}}))
+            direct = solution({"A0000211": [0.99, -1], "A0000111": [1, 0]}, [])
+            returned = solution({"1": [0.99, -1], "2": [1, 0]}, [])
+            a = ucte_pairing(self.original, direct, ir, intermediate)
+            b = ucte_pairing(self.original, returned, ir, intermediate, writer)
+            self.assertEqual(a, {"2": "A0000211", "1": "A0000111"})
+            self.assertEqual(b, {"2": "1", "1": "2"})
+            self.assertEqual(ucte_pairing(direct, returned, intermediate, intermediate, writer),
+                             {"A0000211": "1", "A0000111": "2"})
+            self.assertEqual(compare(self.original, returned, pairing=b)["metrics"]["voltage_pu"]["status"], "agree")
+            buses[1]["name"] = buses[0]["name"]
+            write(intermediate, buses)
+            invalid = ucte_pairing(self.original, returned, ir, intermediate, writer)
+            self.assertEqual(compare(self.original, returned, pairing=invalid)["status"], "not_comparable")
+
     def test_changed_readback_evidence_even_when_both_statuses_are_different(self):
         from benchmark import measured_differences
 

@@ -331,7 +331,8 @@ def pypsa(path):
             values = [series[field].at[time, key] for field in ("p0", "q0", "p1", "q1")]
             if all(math.isfinite(v) for v in values):
                 powers.append([row.bus0, row.bus1, *values])
-    answer = {"solver": package("pypsa"), "units": "pu", "voltage": voltage, "branch_power": powers}
+    answer = {"solver": package("pypsa"), "units": "pu", "voltage": voltage, "branch_power": powers,
+              "bus_labels_are_names": True}
     if len(network.sub_networks) == 1:
         sub = network.sub_networks.obj.iloc[0]
         answer["admittance"] = admittance(sub.Y, list(sub.buses_o), "network-pu", 1.0)
