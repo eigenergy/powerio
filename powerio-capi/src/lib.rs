@@ -20935,6 +20935,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collection_validates_named_views_after_enforcing_file_limits() {
+        unsafe {
+            for (len, code) in [
+                (1, "BIND.CAPI.NULL_ARGUMENT"),
+                (usize::MAX, "BIND.CAPI.INVALID_ARGUMENT"),
+            ] {
+                let mut error = std::ptr::null_mut();
+                let collection = pio_collection_from_files(
+                    b"x".as_ptr().cast(),
+                    1,
+                    std::ptr::null(),
+                    len,
+                    10,
+                    10,
+                    &mut error,
+                );
+                assert!(collection.is_null());
+                assert_eq!(error_code_text(error), code);
+            }
+        }
+    }
+
+    #[test]
     fn input_slice_rejects_lengths_that_cannot_form_rust_slices() {
         unsafe {
             let error = input_bytes(std::ptr::null(), isize::MAX as usize + 1, "data").unwrap_err();
