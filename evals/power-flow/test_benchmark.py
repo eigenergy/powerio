@@ -218,8 +218,6 @@ class ReferenceChecks(unittest.TestCase):
         self.assertTrue(failures())
 
     def test_renamed_profiles_compare_the_samples_at_each_load(self):
-        import json
-
         from solvers import nominal_snapshot
 
         def snapshot(name, q):
@@ -242,10 +240,6 @@ class ReferenceChecks(unittest.TestCase):
         self.assertNotEqual(old[1], changed[1])
 
     def test_power_systems_return_reuses_numbers_but_preserves_names(self):
-        import json
-        from pathlib import Path
-        from tempfile import TemporaryDirectory
-
         from benchmark import named_pairing
 
         with TemporaryDirectory() as tmp:
