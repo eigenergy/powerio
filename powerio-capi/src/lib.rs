@@ -2665,22 +2665,7 @@ unsafe fn input_bytes<'a>(
     len: usize,
     argument: &str,
 ) -> Result<&'a [u8], *mut PioError> {
-    if len > isize::MAX as usize {
-        return Err(boundary_error(
-            &codes::BIND_CAPI_INVALID_ARGUMENT,
-            format!("{argument} length exceeds the maximum Rust slice length"),
-        ));
-    }
-    if data.is_null() {
-        if len == 0 {
-            return Ok(&[]);
-        }
-        return Err(boundary_error(
-            &codes::BIND_CAPI_NULL_ARGUMENT,
-            format!("{argument} is NULL with a nonzero length"),
-        ));
-    }
-    Ok(unsafe { std::slice::from_raw_parts(data, len) })
+    unsafe { input_slice(data, len, argument) }
 }
 
 unsafe fn input_str<'a>(
@@ -3301,16 +3286,7 @@ pub unsafe extern "C" fn pio_source_from_memory_with_buffers(
         entry(error, std::ptr::null_mut(), || {
             let name = required_str(name, name_len, "name")?;
             let bytes = input_bytes(data, data_len, "data")?;
-            let buffers = if buffers_len == 0 {
-                &[]
-            } else if buffers.is_null() {
-                return Err(boundary_error(
-                    &codes::BIND_CAPI_NULL_ARGUMENT,
-                    "buffers is NULL with a nonzero length",
-                ));
-            } else {
-                std::slice::from_raw_parts(buffers, buffers_len)
-            };
+            let buffers = input_slice(buffers, buffers_len, "buffers")?;
             let mut source = Source::from_memory(name, bytes.to_vec())
                 .map_err(|failure| error_from_core(&failure))?;
             for buffer in buffers {
@@ -17968,17 +17944,7 @@ pub unsafe extern "C" fn pio_apply_updates(
 ) -> *mut PioUpdateReport {
     unsafe {
         entry(error, std::ptr::null_mut(), || {
-            if updates.is_null() && updates_len != 0 {
-                return Err(boundary_error(
-                    &codes::BIND_CAPI_NULL_ARGUMENT,
-                    "updates is NULL with a nonzero length",
-                ));
-            }
-            let handles = if updates_len == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(updates, updates_len)
-            };
+            let handles = input_slice(updates, updates_len, "updates")?;
             let mut values = Vec::with_capacity(handles.len());
             for (index, handle) in handles.iter().copied().enumerate() {
                 let update = PioCalculationUpdate::get(handle).ok_or_else(|| {
@@ -19274,17 +19240,7 @@ unsafe fn dc_operators_vector_from_angles(
 ) -> *mut PioVector {
     unsafe {
         entry(error, std::ptr::null_mut(), || {
-            if voltage_angles.is_null() && voltage_angles_len != 0 {
-                return Err(boundary_error(
-                    &codes::BIND_CAPI_NULL_ARGUMENT,
-                    "voltage_angles is NULL with a nonzero length",
-                ));
-            }
-            let angles = if voltage_angles_len == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(voltage_angles, voltage_angles_len)
-            };
+            let angles = input_slice(voltage_angles, voltage_angles_len, "voltage_angles")?;
             let inner = PioDcOperators::get(operators).ok_or_else(|| {
                 boundary_error(
                     &codes::BIND_CAPI_NULL_HANDLE,
@@ -20068,17 +20024,7 @@ unsafe fn dc_vector_from_angles(
 ) -> *mut PioVector {
     unsafe {
         entry(error, std::ptr::null_mut(), || {
-            if voltage_angles.is_null() && voltage_angles_len != 0 {
-                return Err(boundary_error(
-                    &codes::BIND_CAPI_NULL_ARGUMENT,
-                    "voltage_angles is NULL with a nonzero length",
-                ));
-            }
-            let angles = if voltage_angles_len == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(voltage_angles, voltage_angles_len)
-            };
+            let angles = input_slice(voltage_angles, voltage_angles_len, "voltage_angles")?;
             let operators = dc_operators(network, formula_name, formula_name_len)?;
             calculation(&operators, angles)
                 .map(|values| PioVector::new_raw(VectorInner { values }))
@@ -20392,6 +20338,14 @@ unsafe fn input_slice<'a, T>(
 ) -> Result<&'a [T], *mut PioError> {
     if len == 0 {
         return Ok(&[]);
+    }
+    // An input slice must fit in isize::MAX bytes, including for
+    // multi-byte elements. Check by division so the count cannot wrap.
+    if len > (isize::MAX as usize) / std::mem::size_of::<T>().max(1) {
+        return Err(boundary_error(
+            &codes::BIND_CAPI_INVALID_ARGUMENT,
+            format!("{argument} length exceeds the maximum Rust slice length"),
+        ));
     }
     if data.is_null() {
         return Err(boundary_error(
@@ -20984,6 +20938,23 @@ mod tests {
     fn input_slice_rejects_lengths_that_cannot_form_rust_slices() {
         unsafe {
             let error = input_bytes(std::ptr::null(), isize::MAX as usize + 1, "data").unwrap_err();
+            assert_eq!(error_code_text(error), "BIND.CAPI.INVALID_ARGUMENT");
+
+            let max_angles = (isize::MAX as usize) / std::mem::size_of::<f64>();
+            for len in [max_angles + 1, usize::MAX] {
+                let error = input_slice::<f64>(std::ptr::null(), len, "angles").unwrap_err();
+                assert_eq!(error_code_text(error), "BIND.CAPI.INVALID_ARGUMENT");
+            }
+            let error = input_slice::<f64>(std::ptr::null(), max_angles, "angles").unwrap_err();
+            assert_eq!(error_code_text(error), "BIND.CAPI.NULL_ARGUMENT");
+            assert!(
+                input_slice::<f64>(std::ptr::null(), 0, "angles")
+                    .unwrap()
+                    .is_empty()
+            );
+            let error =
+                input_slice::<*const PioCalculationUpdate>(std::ptr::null(), usize::MAX, "updates")
+                    .unwrap_err();
             assert_eq!(error_code_text(error), "BIND.CAPI.INVALID_ARGUMENT");
         }
     }
