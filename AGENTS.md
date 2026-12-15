@@ -45,6 +45,10 @@ check the current source, tests, and release notes.
 - **`powerio-prob`**: operating points, updates, calculation instances, and
   solutions over both network families. It stays matrix free; sparse
   operators and the DC OPF bundle writer live in `powerio-matrix`.
+- **`powerio-study` (consumer prototype only)**: experimental deterministic
+  study-DAG validation and execution tests. It is `publish = false`, is not
+  re-exported by the facade, and does not define source/outage/solver
+  provenance or a portable calculation contract.
 - **`powerio-matrix`**: sparse matrices and graph data built on the component
   crates. It must not depend on or re-export the `powerio` facade, which
   would create a dependency cycle.
@@ -128,6 +132,7 @@ Matrix outputs (`powerio-matrix`):
 ```
 cargo build --release        # default workspace members except powerio-py and powerio-capi
 cargo test                   # default workspace members
+cargo test -p powerio-study  # experimental study graph prototype
 cargo test -p powerio-capi   # the C ABI tests (not in default-members)
 bash scripts/ci-clippy.sh    # full CI clippy matrix; run before pushing Rust/C ABI changes
 cargo fmt --all --check      # rustfmt is enforced (edition 2024)
@@ -262,6 +267,8 @@ powerio-water/src             model.rs (WaterNetwork), inp.rs (reader, writer),
                               hydraulics.rs (HydraulicSnapshot), controls.rs,
                               energy.rs, map.rs (coordinates, backdrop),
                               diagnostics.rs
+powerio-study/src             experimental typed study DAG, validation,
+                              deterministic compilation, and test execution
 powerio-prob/src              operating/, instance/, solution/, update.rs,
                               reference.rs, goc3/, formats/ (goc3, opfdata, pypsa),
                               diagnostics.rs, error.rs

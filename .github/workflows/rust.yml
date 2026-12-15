@@ -157,7 +157,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
     - name: Build publishable crate archives
-      run: cargo package --workspace --exclude powerio-capi --exclude powerio-py --locked --no-verify
+      run: cargo package --workspace --exclude powerio-capi --exclude powerio-py --exclude powerio-study --locked --no-verify
     - name: Audit licenses and excluded fixtures
       run: python3 scripts/audit-release-archives.py target/package/*.crate
     - name: Check packaged BMOPF schemas
@@ -205,7 +205,7 @@ jobs:
     # Bare `cargo test` only covers the default-members; name the C ABI crate
     # explicitly so its end-to-end ABI tests run in CI too.
     - name: Run tests
-      run: cargo test -p powerio -p powerio-tx -p powerio-core -p powerio-archive -p powerio-synth -p powerio-water -p powerio-matrix -p powerio-prob -p powerio-cli -p powerio-capi -p powerio-dist -p powerio-tnd --verbose
+      run: cargo test -p powerio -p powerio-tx -p powerio-core -p powerio-archive -p powerio-synth -p powerio-water -p powerio-matrix -p powerio-prob -p powerio-cli -p powerio-capi -p powerio-dist -p powerio-tnd -p powerio-study --verbose
     - name: Test problem matrix feature
       run: cargo test -p powerio --features matrix --verbose
     - name: Test gridfm reader feature

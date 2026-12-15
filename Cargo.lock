@@ -2526,6 +2526,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "powerio-study"
+version = "0.12.6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "powerio-py"
 version = "0.12.6"
 dependencies = [

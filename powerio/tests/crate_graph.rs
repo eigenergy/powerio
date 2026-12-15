@@ -167,3 +167,14 @@ fn sincal_storage_dependencies_are_optional() {
         false
     );
 }
+
+
+#[test]
+fn study_graph_prototype_is_not_a_facade_dependency() {
+    let graph = normal_dependencies();
+    assert!(graph.contains_key("powerio-study"));
+    assert!(
+        !graph["powerio"].contains("powerio-study"),
+        "the experimental study prototype must not be re-exported by the facade"
+    );
+}

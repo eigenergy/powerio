@@ -108,7 +108,7 @@ jobs:
             || { echo "$RELEASE_TAG is not a published stable GitHub release" >&2; exit 1; }
       - name: Build and audit crate archives
         run: |
-          cargo package --workspace --exclude powerio-capi --exclude powerio-py \
+          cargo package --workspace --exclude powerio-capi --exclude powerio-py --exclude powerio-study \
             --locked --no-verify
           python3 scripts/audit-release-archives.py target/package/*.crate
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6

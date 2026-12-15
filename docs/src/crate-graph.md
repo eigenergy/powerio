@@ -87,3 +87,15 @@ boundary for the current dependency graph. Its cost is another published crate
 and release bootstrap step. An inventory is not a certificate that every
 unread entry has passed CRC validation, nor a bound on subsequent electrical
 model allocations; callers still inspect diagnostics and apply model limits.
+
+
+## Experimental study graph prototype
+
+`powerio-study` is retained in the workspace only so its graph-validation
+experiment can be tested. It is marked `publish = false` and has no dependency
+edge from the `powerio` facade. Its generic step vocabulary cannot establish
+that a calculation used a particular `PowerIO` source, operating point,
+specification, outage set, or solver configuration. Those associations remain
+consumer-owned pending the prototype work tracked in
+[#982](https://github.com/eigenergy/powerio/issues/982) and
+[#985](https://github.com/eigenergy/powerio/issues/985).
