@@ -103,5 +103,87 @@ class PowsyblAdmittance(unittest.TestCase):
         self.assertEqual(result["admittance_detail"], "could not export the island")
 
 
+class ReferenceChecks(unittest.TestCase):
+    def test_parallel_exclusions_are_separate_from_incomplete_coverage(self):
+        from benchmark import compare_branch_powers
+
+        pairing = {str(i): str(i) for i in range(1, 4)}
+        rows = [["1", "2", 2, 1, -2, -1], ["2", "1", 4, 3, -4, -3], ["2", "3", 1, 0, -1, 0]]
+
+        def check(other):
+            return compare_branch_powers({"branch_power": rows}, {"branch_power": other}, pairing)["branch_active_MW"]
+
+        metric = check(rows[::-1])
+        self.assertEqual(metric["status"], "agree")
+        self.assertEqual(metric["branches_compared"], 1)
+        self.assertEqual(metric["excluded_parallel_pairs"], [{"endpoints": ("1", "2"), "original": 2, "output": 2}])
+        self.assertEqual(check(rows[1:])["status"], "partial")
+        self.assertEqual(check(rows + [["2", "4", 0, 0, 0, 0]])["status"], "partial")
+        self.assertEqual(check(rows[:2])["status"], "unavailable")
+
+    def test_reference_rejects_measured_regressions_and_incomplete_alignment(self):
+        from check_coverage import reference_failures
+
+        metric = {"status": "agree", "relative_error": 1e-16, "order": 14}
+        result = {"metrics": {"admittance_relative_2_norm": metric},
+                  "original_nodes": 14, "output_nodes": 14, "nodes_compared": 14}
+
+        def failures():
+            return list(reference_failures(result, "case14", 14, metric_names))
+
+        metric_names = ["admittance_relative_2_norm"]
+        self.assertFalse(failures())
+        for error in (0.05, -1, float("nan"), float("inf"), None):
+            metric["relative_error"] = error
+            self.assertTrue(failures())
+        metric.update(relative_error=0, status="different")
+        self.assertTrue(failures())
+        metric["status"] = "agree"
+        result["nodes_compared"] = 13
+        self.assertTrue(failures())
+
+    def test_renamed_profiles_compare_the_samples_at_each_load(self):
+        import json
+
+        from solvers import nominal_snapshot
+
+        def snapshot(name, q):
+            doc = {
+                "IdentifiedObject.name": name,
+                "BasicIntervalSchedule.value1Unit": "UnitSymbol.none",
+                "BasicIntervalSchedule.value2Unit": "UnitSymbol.none",
+                "EnergyConsumerSchedule.timeStep": 60,
+                "EnergyConsumerSchedule.RegularTimePoints": [
+                    {"RegularTimePoint.sequenceNumber": 1, "RegularTimePoint.value1": 1, "RegularTimePoint.value2": q}
+                ],
+            }
+            item = {"name": name, "class": "EnergyConsumerSchedule", "props": [["ravens_json", json.dumps(doc)]]}
+            load = {"name": "l", "p_nom": [2], "q_nom": [1], "extras": {"daily": name}}
+            return nominal_snapshot({"untyped": [item], "loads": [load]})
+
+        self.assertEqual(snapshot("original", 1), snapshot("regenerated", 1))
+        old, changed = snapshot("original", 1), snapshot("regenerated", 0.9)
+        self.assertEqual(old[0], changed[0])
+        self.assertNotEqual(old[1], changed[1])
+
+    def test_nominal_snapshot_preserves_input_and_validates_references(self):
+        from solvers import nominal_snapshot
+
+        load = {"name": "l", "p_nom": [1], "q_nom": [2], "extras": {"time_series": {"p_nom": "a", "q_nom": "b"}}}
+        profiles = [{"class": "time_series", "name": name, "props": [[None, raw]]} for name, raw in
+                    (("a", '{"time":[1,2],"values":[0.1,0.2]}'), ("b", '{"time":[1,2],"values":[0.3,0.4]}'))]
+        network = {"loads": [load], "untyped": profiles}
+        snapshot, samples = nominal_snapshot(network)
+        self.assertEqual(snapshot["loads"][0]["extras"], {})
+        self.assertEqual(samples["l"], ([1, 2], [0.1, 0.2], [0.3, 0.4]))
+        self.assertEqual(len(network["untyped"]), 2)
+        for bad in (profiles[:1], profiles * 2, profiles + [{"class": "regcontrol", "name": "c"}]):
+            with self.assertRaises(ValueError):
+                nominal_snapshot({**network, "untyped": bad})
+        profiles[0]["props"][0][1] = '{"time":[1,1],"values":[0.1,0.2]}'
+        with self.assertRaises(ValueError):
+            nominal_snapshot(network)
+
+
 if __name__ == "__main__":
     unittest.main()

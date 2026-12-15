@@ -518,12 +518,94 @@ def tellegen_version(binary):
     return f"Tellegen {info['tellegen_version']} with PowerIO {info['powerio_version']}"
 
 
+def nominal_profiles(network):
+    """Return load -> (time, P, Q) for the supported finite multiplier profiles."""
+    def numbers(items):
+        return isinstance(items, list) and items and all(
+            type(x) in (int, float) and math.isfinite(x) for x in items)
+
+    profiles = {}
+    for item in network["untyped"]:
+        name = item["name"]
+        if not name or name in profiles:
+            raise ValueError("Missing or duplicate load shape name")
+        if item["class"] == "EnergyConsumerSchedule":
+            spec = json.loads(dict(item["props"])["ravens_json"])
+            step = spec["EnergyConsumerSchedule.timeStep"]
+            points = spec["EnergyConsumerSchedule.RegularTimePoints"]
+            if (not numbers([step]) or step <= 0 or spec["IdentifiedObject.name"] != name
+                    or any(spec[f"BasicIntervalSchedule.value{i}Unit"] != "UnitSymbol.none" for i in (1, 2))
+                    or any(p["RegularTimePoint.sequenceNumber"] != i for i, p in enumerate(points, 1))):
+                raise ValueError(f"Unsupported multiplier schedule {name}")
+            times = [step * i for i in range(1, len(points) + 1)]
+            p, q = ([point[f"RegularTimePoint.value{i}"] for point in points] for i in (1, 2))
+        elif item["class"] == "time_series":
+            ((key, raw),) = item["props"]
+            spec = json.loads(raw)
+            if key is not None or set(spec) != {"time", "values"}:
+                raise ValueError(f"Unsupported time series {name}")
+            times, p = spec["time"], spec["values"]
+            q = p
+        else:
+            raise ValueError(f"Unexpected control or object {item['class']}")
+        if (not all(numbers(v) for v in (times, p, q)) or len(times) != len(p) or len(p) != len(q)
+                or times[0] <= 0 or any(b <= a for a, b in zip(times, times[1:]))):
+            raise ValueError(f"Invalid samples for {name}")
+        profiles[name] = (item["class"], times, p, q)
+
+    used, by_load = set(), {}
+    for load in network["loads"]:
+        extras = load["extras"]
+        name = load["name"]
+        if (name in by_load or not all(numbers(load[k]) for k in ("p_nom", "q_nom"))
+                or len(load["p_nom"]) != len(load["q_nom"]) or "duty" in extras):
+            raise ValueError(f"Invalid nominal load {name}")
+        if "time_series" in extras:
+            refs = extras["time_series"]
+            if set(refs) != {"p_nom", "q_nom"} or {"daily", "yearly"} & extras.keys():
+                raise ValueError(f"Unexpected profile references for {name}")
+            active, reactive = refs["p_nom"], refs["q_nom"]
+            kind = "time_series"
+        else:
+            active = reactive = extras.get("daily")
+            if extras.get("yearly", active) != active:
+                raise ValueError(f"Conflicting schedules for {name}")
+            kind = "EnergyConsumerSchedule"
+        if any(ref not in profiles or profiles[ref][0] != kind for ref in (active, reactive)):
+            raise ValueError(f"Unresolved load schedule for {name}")
+        _, times, p, _ = profiles[active]
+        _, q_times, _, q = profiles[reactive]
+        if times != q_times:
+            raise ValueError(f"Inconsistent time axes for {name}")
+        used.update((active, reactive))
+        by_load[name] = (times, p, q)
+    if not by_load or used != profiles.keys() or network.get("commands") or network.get("options"):
+        raise ValueError("Unexpected schedules, commands or options in nominal case")
+    return by_load
+
+
+def nominal_snapshot(network):
+    """Detach validated schedules on a solver copy. Keep every other electrical field."""
+    profiles = nominal_profiles(network)
+    loads = []
+    for load in network["loads"]:
+        extras = {k: v for k, v in load["extras"].items() if k not in ("daily", "yearly", "time_series")}
+        loads.append({**load, "extras": extras})
+    return {**network, "loads": loads, "untyped": []}, profiles
+
+
 def tellegen(request, bmopf=False):
     _, path, ir, operating_point = request
     binary = os.environ.get("TELLEGEN") or executable("tellegen")
     version = tellegen_version(binary)
     module = json.loads(ir.read_text()) if ir and ir.is_file() else None
     network = module["value"]["data"] if module else {}
+    profiles = None
+    if operating_point == "nominal":
+        # Use the same candidate PowerIO reader on all three legs.
+        bmopf = False
+        network, profiles = nominal_snapshot(network)
+        module["value"]["data"] = network
     if bmopf:
         data = path.read_text()
         reader = "Tellegen BMOPF reader (PowerIO)"
@@ -534,15 +616,6 @@ def tellegen(request, bmopf=False):
             # PowerIO preserves CIM identifiers in extras. They do not enter
             # the electrical model and Tellegen rejects unknown source extras.
             source.get("extras", {}).pop("ravens_mrid", None)
-        if operating_point == "nominal":
-            # This fixture's schedule is deliberately disabled for the static
-            # test. Other controls remain subject to Tellegen's normal checks.
-            network["untyped"] = [item for item in network.get("untyped", [])
-                                  if (item["class"], item["name"]) != ("EnergyConsumerSchedule", "ls1")]
-            for load in network.get("loads", []):
-                for key in ("daily", "yearly"):
-                    if load.get("extras", {}).get(key) == "ls1":
-                        del load["extras"][key]
         data = json.dumps(module)
         reader = "PowerIO reads the case, Tellegen solves the parsed grid"
     settings = {"output": "tables", "tolerance": 1e-9}
@@ -565,7 +638,7 @@ def tellegen(request, bmopf=False):
     return {"solver": version, "reader": reader, "units": "V", "voltage": points(rows),
             "shared_powerio_reader": True,
             "one_island": len(set(table["source_name"])) == 1,
-            "operating_point": operating_point,
+            "operating_point": operating_point, "nominal_profiles": profiles,
             "solver_settings": summary["load_model"]["options"]}
 
 
