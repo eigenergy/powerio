@@ -68,7 +68,7 @@ impl SolutionMode {
     }
 }
 
-fn resolve(value: &str) -> &'static str {
+pub(super) fn resolve(value: &str) -> &'static str {
     let value = value.to_ascii_lowercase();
     // Native MinChars=2, MaxChars=9, TryExactFirst for short aliases,
     // UseFirstFound for ambiguous prefixes; unmatched text defaults to Snap.

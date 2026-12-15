@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` for the
+  buses PowerModels.jl retypes as `parse_file` validates: a PQ bus with an
+  in-service generator, which it makes PV, and a reference bus with none,
+  which it makes PQ. The document keeps the stated types. A PyPSA `PQ`
+  generator or a pandapower static generator on a PQ bus is the common case.
+
+- The OpenDSS reader reports the source and solution frequencies when a mismatch suppresses
+  a voltage source's EMF. Static and sequential imports now name the component
+  error when the electrical model cannot be built (#968).
+
+- The C ABI checks the byte length of typed input arrays before borrowing them, including named buffers, updates and voltage angles (#918).
+
+- The PowerWorld `.pwb` reader decodes switched shunt nominal MW and
+  transformer phase shift. It reads voltage limit set A on supported bus
+  layouts and retains 0.9/1.1 defaults elsewhere (#868, #874).
+
+- OpenDSS scalar series reactors now carry a current limit into BMOPF only
+  when the input specifies `EmergAmps`. An unrated reactor no longer gets a
+  limit from the constructor’s default bank rating (#992).
+
+- Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
+
+- OpenDSS emission folds isolated MG-RAVENS source impedance into a native Circuit only when the generated bus/branch identity matches.
+
+- XIIDM/JIIDM emission rejects duplicate document-global equipment identifiers, including boundary, tie-line, and DC equipment records.
+
+- PowerWorld `.pwb` and `.aux` preserve remote generator targets. AUX also
+  preserves disabled voltage control and warns before falling back to
+  the terminal bus for an unknown target (#868, #876).
+
+- OpenDSS emission bounds stashed phase counts to the available terminal map and reports invalid counts instead of emitting an overflowing conductor count.
+
 - `serde_json` 1.0.157 is now the minimum required version, and the lockfile
   uses it. It resolves RUSTSEC-2026-0649, where deserializing a `RawValue`
   from a `Map` skipped JSON validation, and RUSTSEC-2026-0650, where crafted
@@ -40,6 +72,17 @@
   PV or reference bus and reports conflicting setpoints. Reading the file
   restores the original bus voltage magnitude (#955).
 
+- Add `McSequentialSimulation` (`powerio.McSequentialSimulation`), checked
+  simulation clocks, typed load/growth profiles, capability qualification, and
+  `import_dss_sequential_simulation` for controls-off OpenDSS modes (#818).
+
+- OpenDSS `Load` records now evaluate `kva=` specifications (`kW = kva * |pf|`)
+  during static `parse` as well as sequential simulation import (#818).
+
+- Canonical OpenDSS output omits a load's `growth=` reference with
+  `EMIT.DSS.EXTRAS_DROPPED`, as it already does for `daily=`, `yearly=`, and
+  `duty=`, since GrowthShape objects are not regenerated (#818).
+
 - PSS/E RAW and RAWX output gives every branch between one pair of buses its
   own circuit id. PSS/E names a non-transformer branch and a two winding
   transformer alike by their two buses, in either order, and the circuit id,
@@ -64,6 +107,13 @@
 
 - New tests show what PowerIO preserves when it rewrites MATPOWER case14
   and the IEEE 13-bus OpenDSS feeder in their original formats
+  ([#957](https://github.com/eigenergy/powerio/issues/957)).
+
+- The Python Sienna and PyPSA file readers share HDF5 link and storage checks
+  and report unsupported null datasets before loading their contents (#918).
+
+- The conversion benchmark compares AC power flow and admittance for
+  original, converted, and converted-back files using external solvers
   ([#957](https://github.com/eigenergy/powerio/issues/957)).
 
 ## 0.12.5

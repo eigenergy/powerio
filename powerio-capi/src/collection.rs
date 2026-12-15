@@ -104,13 +104,7 @@ pub unsafe extern "C" fn pio_collection_from_files(
                 return Err(invalid("collection file limit exceeded"));
             }
             let name = required_str(name, name_len, "name")?;
-            let buffers = if buffers_len == 0 {
-                &[]
-            } else if buffers.is_null() {
-                return Err(invalid("buffers is NULL with a nonzero length"));
-            } else {
-                std::slice::from_raw_parts(buffers, buffers_len)
-            };
+            let buffers = input_slice(buffers, buffers_len, "buffers")?;
             let total = buffers
                 .iter()
                 .try_fold(0u64, |n, b| n.checked_add(b.bytes.len as u64));

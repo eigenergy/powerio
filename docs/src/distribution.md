@@ -64,6 +64,29 @@ returns using exact equivalent circuits. Reimport can introduce auxiliary
 components, so canonical output is electrically equivalent rather than a text
 fixed point. Unchanged source replay remains byte exact.
 
+PowerIO starts each OpenDSS parse with a 60 Hz default. `New Circuit` creates
+`Vsource.source` at the circuit's fundamental frequency. A later
+`Set BaseFrequency=50` or `Set DefaultBaseFrequency=50` changes the active
+circuit and solution to 50 Hz. The existing source keeps its own frequency.
+When the two frequencies differ by more than 0.001 Hz, OpenDSS applies zero
+source EMF. PowerIO reports `READ.DSS.SOURCE_FREQUENCY_MISMATCH` for each
+enabled source whose nonzero EMF this suppresses. Its series impedance stays
+in the network.
+
+For a feeder that expects a 50 Hz OpenDSS session, put a master file in the
+common parent of the feeder and its included files. Parse that file with
+`PowerIO.parse`. Its directory is the default read root, so a feeder can
+refer to sibling directories within it. The frequency default survives a
+`Clear` inside the feeder.
+
+```dss
+Set DefaultBaseFrequency=50
+Redirect feeder/Master.dss
+```
+
+To retune an existing source, use `Edit Vsource.source Frequency=50`.
+Its `BaseFreq` property sets the reference frequency for its impedance.
+
 Names from other formats can be free text (a CIM `IdentifiedObject.name`
 such as `Cable type A`), but OpenDSS splits a token on whitespace, `,`, `=`,
 quotes, and brackets, reads `!` and `//` as comment openers, and reads a `.`

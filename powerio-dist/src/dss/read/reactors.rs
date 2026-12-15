@@ -91,7 +91,11 @@ impl Reader<'_> {
             &name,
             1.0,
         );
-        line.i_max = Some(vec![emergency; phases]);
+        // The constructor's default comes from an unrelated kvar/kV bank.
+        // As for a Line, only an explicit EmergAmps declares a current limit.
+        if props.get("emergamps").is_some() {
+            line.i_max = Some(vec![emergency; phases]);
+        }
         line.extras.insert("normamps".into(), normal.into());
         line.extras.insert(
             "dss_original_element".into(),

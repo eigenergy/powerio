@@ -1874,8 +1874,35 @@ impl Mapper<'_> {
             let sections = fnum(obj, "ShuntCompensator.sections")
                 .or_else(|| fnum(obj, "ShuntCompensator.normalSections"))
                 .unwrap_or(1.0);
-            let b_phase = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0) * sections;
-            let g_phase = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0) * sections;
+            let b_per_section = f_or(obj, "LinearShuntCompensator.bPerSection", 0.0);
+            let g_per_section = f_or(obj, "LinearShuntCompensator.gPerSection", 0.0);
+            let b0_per_section =
+                fnum(obj, "LinearShuntCompensator.b0PerSection").unwrap_or(b_per_section);
+            let g0_per_section =
+                fnum(obj, "LinearShuntCompensator.g0PerSection").unwrap_or(g_per_section);
+            let has_sequence_fields = obj
+                .props
+                .contains_key("LinearShuntCompensator.b0PerSection")
+                || obj
+                    .props
+                    .contains_key("LinearShuntCompensator.g0PerSection");
+            let has_phase_rows = obj
+                .props
+                .get("ShuntCompensator.ShuntCompensatorPhase")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| !rows.is_empty());
+            let b_phase = b_per_section * sections;
+            let g_phase = g_per_section * sections;
+            let b0_phase = b0_per_section * sections;
+            let g0_phase = g0_per_section * sections;
+            let legacy_delta_geometry_lost = delta
+                && !has_phase_rows
+                && (!has_sequence_fields
+                    || (b_phase != 0.0 && b0_phase.to_bits() == b_phase.to_bits())
+                    || (g_phase != 0.0 && g0_phase.to_bits() == g_phase.to_bits()));
+            if legacy_delta_geometry_lost {
+                self.warn(&C::READ_RAVENS_DIST_VALUE_COLLAPSED, format!("shunt {name}: delta connection has equal positive- and zero-sequence admittance; retained as a per-phase diagonal because its off-diagonal delta geometry cannot be reconstructed"));
+            }
             let (Some(g), Some(b)) = (
                 shunt_matrix(obj, &map, "g", g_phase, sections, delta),
                 shunt_matrix(obj, &map, "b", b_phase, sections, delta),

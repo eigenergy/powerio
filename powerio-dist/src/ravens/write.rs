@@ -16,6 +16,11 @@ use serde_json::{Map, Number, Value};
 
 use crate::convert::TextEmission;
 use crate::diagnostics::codes as C;
+use crate::sequence::{
+    has_off_diagonal, is_abc_terminal_map, sequence_diagonal_projection,
+    sequence_projection_matches,
+};
+
 use crate::model::{
     ConductorMatrix, Configuration, DistLoadVoltageModel, DistTransformer, DistWindingConn, Extras,
     IbrPrimeMover, MulticonductorNetwork,
@@ -1560,9 +1565,47 @@ impl Writer {
             let diag = |m: &ConductorMatrix, k: usize| {
                 m.get(k).and_then(|r| r.get(k)).copied().unwrap_or(0.0)
             };
-            let sequence = shunt
-                .sequence_admittances()
-                .filter(|_| n == 3 && shunt.terminal_map.iter().all(|t| is_hot(t)));
+            let has_coupling = has_off_diagonal(&shunt.g) || has_off_diagonal(&shunt.b);
+            let coupled_abc = is_abc_terminal_map(&shunt.terminal_map);
+            let sequence = if has_coupling && coupled_abc {
+                let (Some(g_projection), Some(b_projection)) = (
+                    sequence_diagonal_projection(&shunt.g),
+                    sequence_diagonal_projection(&shunt.b),
+                ) else {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, format!("{what}: mutual admittance sequence diagonals are not representable as finite values; record dropped"));
+                    continue;
+                };
+                let g_phase = g_projection.positive_by_phase;
+                let b_phase = b_projection.positive_by_phase;
+                if g_projection.positive == 0.0
+                    && b_projection.positive == 0.0
+                    && g_projection.zero == 0.0
+                    && b_projection.zero == 0.0
+                {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, format!("{what}: coupled admittance has no positive- or zero-sequence diagonal; inter-sequence-only coupling cannot be represented, record dropped"));
+                    continue;
+                }
+                let uneven = g_phase.iter().zip(b_phase.iter()).skip(1).any(|(g, b)| {
+                    (*g - g_phase[0]).abs() > f64::EPSILON * g_phase[0].abs().max(1.0)
+                        || (*b - b_phase[0]).abs() > f64::EPSILON * b_phase[0].abs().max(1.0)
+                });
+                if uneven {
+                    self.warn(&C::EMIT_RAVENS_DIST_VALUE_COLLAPSED, format!("{what}: per-phase positive-sequence equivalents differ; MG-RAVENS carries one scalar, so their mean is written"));
+                }
+                if !sequence_projection_matches(&shunt.g, g_projection)
+                    || !sequence_projection_matches(&shunt.b, b_projection)
+                {
+                    self.warn(&C::EMIT_RAVENS_DIST_VALUE_COLLAPSED, format!("{what}: mutual admittance has inter-sequence coupling; MG-RAVENS carries only the positive- and zero-sequence diagonals, so cross-sequence coupling is not represented"));
+                }
+                Some([
+                    (g_projection.positive, b_projection.positive),
+                    (g_projection.zero, b_projection.zero),
+                ])
+            } else {
+                shunt
+                    .sequence_admittances()
+                    .filter(|_| n == 3 && shunt.terminal_map.iter().all(|t| is_hot(t)))
+            };
             let [(g, b), (g0, b0)] = sequence.unwrap_or_else(|| {
                 let first = (diag(&shunt.g, 0), diag(&shunt.b, 0));
                 [first, first]
@@ -1643,6 +1686,9 @@ impl Writer {
                             phase_values.push((label, diag(&shunt.g, k), diag(&shunt.b, k)));
                         }
                     }
+                } else if has_coupling && !diagonal {
+                    self.warn(&C::EMIT_RAVENS_DIST_RECORD_DROPPED, format!("{what}: coupled admittance cannot be represented by sequence values or per-phase coils; record dropped"));
+                    continue;
                 } else if !diagonal || (1..n).any(|k| values(k, k) != Some((g, b))) {
                     self.warn(&C::EMIT_RAVENS_DIST_VALUE_COLLAPSED, format!("{what}: the admittance matrix cannot be represented by sequence or per-phase shunt values; the first diagonal is retained"));
                 }

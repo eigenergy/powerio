@@ -48,6 +48,7 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
     let p = 1.0 / base;
     let a = normalize::DEG_TO_RAD;
     let mut warnings = unwritten_warnings(net);
+    warn_retyped_buses(net, &mut warnings);
 
     let mut bus = Map::new();
     for b in net.buses() {
@@ -231,6 +232,78 @@ fn unwritten_warnings(net: &BalancedNetwork) -> Diagnostics {
         );
     }
     warnings
+}
+
+/// Report the buses PowerModels.jl retypes when it reads the document in a
+/// way that changes what a solve computes.
+///
+/// `parse_file` validates by default, and its `correct_bus_types!` makes a
+/// PQ bus with an in-service generator PV, where MATPOWER keeps it PQ with
+/// the generator as a fixed injection. It also makes a reference bus with no
+/// in-service generator PQ and, when no reference bus with one remains,
+/// makes the bus of the in-service generator with the largest `pmax` the
+/// reference. That changes the reference set the case states, which
+/// PowerIO's own builders ground bus by bus. It skips the correction when no
+/// generator is in service and leaves an isolated bus alone. A PV bus with
+/// no in-service generator also becomes PQ, as MATPOWER's `bustypes` treats
+/// it, so that one goes unreported. The document keeps the stated types, so
+/// a comparison against a PowerModels solve still shows the difference.
+fn warn_retyped_buses(net: &BalancedNetwork, warnings: &mut Diagnostics) {
+    let generated: std::collections::HashSet<BusId> = net
+        .generators()
+        .iter()
+        .filter(|g| g.in_service)
+        .map(|g| g.bus)
+        .collect();
+    if generated.is_empty() {
+        return;
+    }
+    let (mut promoted, mut demoted_ref) = (Vec::new(), Vec::new());
+    let mut reference_kept = false;
+    for bus in net.buses() {
+        let has_generator = generated.contains(&bus.id);
+        match bus.kind {
+            BusType::Pq if has_generator => promoted.push(bus.id),
+            BusType::Ref if has_generator => reference_kept = true,
+            BusType::Ref => demoted_ref.push(bus.id),
+            _ => {}
+        }
+    }
+    let info = &codes::EMIT_POWERMODELS_BUS_RETYPED;
+    if !promoted.is_empty() {
+        warnings.push(info, format!(
+            "{} PQ bus(es) with an in-service generator ({}): PowerModels.jl parse_file retypes them PV (correct_bus_types!), so a PowerModels power flow solves their generators' reactive output to hold vm rather than keeping qg fixed; the document keeps the stated type",
+            promoted.len(),
+            bus_list(&promoted)
+        ));
+    }
+    if !demoted_ref.is_empty() {
+        let moved = if reference_kept {
+            ""
+        } else {
+            ", and with no reference bus left that has an in-service generator it makes the bus of the in-service generator with the largest pmax the reference"
+        };
+        warnings.push(info, format!(
+            "{} reference bus(es) with no in-service generator ({}): PowerModels.jl parse_file retypes them PQ (correct_bus_types!){moved}; the document keeps the stated type",
+            demoted_ref.len(),
+            bus_list(&demoted_ref)
+        ));
+    }
+}
+
+/// `bus 3` or `bus 2, 3, 4, 5, 6, and 2 more`: a bounded list for a message.
+fn bus_list(buses: &[BusId]) -> String {
+    const SHOWN: usize = 5;
+    let shown = buses
+        .iter()
+        .take(SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match buses.len().checked_sub(SHOWN) {
+        Some(more) if more > 0 => format!("bus {shown}, and {more} more"),
+        _ => format!("bus {shown}"),
+    }
 }
 
 /// One PowerModels table: each record keyed by its 1-based index.
@@ -1864,6 +1937,138 @@ mod tests {
                 && approx(q4.1, 6.0 / 0.9)
                 && approx(q4.2, -5.0)
                 && approx(q4.3, 3.0)
+        );
+    }
+
+    /// A PowerModels document with these bus and generator rows.
+    fn bus_type_case(buses: &str, gens: &str) -> BalancedNetwork {
+        parse_powermodels_json(&format!(
+            r#"{{"baseMVA":100.0,"per_unit":true,"bus":{{{buses}}},"gen":{{{gens}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// The messages of the writer's `BUS_RETYPED` findings.
+    fn retyped_bus_warnings(net: &BalancedNetwork) -> Vec<String> {
+        write_powermodels_json(net)
+            .diagnostics
+            .iter()
+            .filter(|d| d.code() == "EMIT.POWERMODELS.BUS_RETYPED")
+            .map(|d| d.message().to_owned())
+            .collect()
+    }
+
+    /// PowerModels.jl's `correct_bus_types!` makes a PQ bus with an
+    /// in-service generator PV when `parse_file` validates, so a fixed
+    /// reactive injection becomes voltage control. The writer keeps the
+    /// stated type and says what PowerModels will do with it.
+    #[test]
+    fn a_pq_bus_with_an_in_service_generator_is_reported_and_written_as_stated() {
+        let net = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"3":{"bus_i":3,"bus_type":1}"#,
+            r#""1":{"gen_bus":1,"pg":0.5},"2":{"gen_bus":3,"pg":0.05,"qg":0.0}"#,
+        );
+        let warnings = retyped_bus_warnings(&net);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("1 PQ bus(es) with an in-service generator (bus 3)")
+                && warnings[0].contains("retypes them PV"),
+            "{warnings:?}"
+        );
+        let written: Value = serde_json::from_str(&write_powermodels_json(&net).text).unwrap();
+        assert_eq!(written["bus"]["3"]["bus_type"], 1);
+    }
+
+    /// A reference bus with no in-service generator becomes PQ. When no
+    /// reference bus with one remains, PowerModels.jl makes the bus of the
+    /// in-service generator with the largest `pmax` the reference.
+    #[test]
+    fn a_reference_bus_without_an_in_service_generator_is_reported() {
+        let kept = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":3}"#,
+            r#""1":{"gen_bus":1}"#,
+        );
+        let warnings = retyped_bus_warnings(&kept);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("1 reference bus(es) with no in-service generator (bus 2)")
+                && warnings[0].contains("retypes them PQ")
+                && !warnings[0].contains("largest pmax"),
+            "{warnings:?}"
+        );
+
+        let moved = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2}"#,
+            r#""1":{"gen_bus":2}"#,
+        );
+        let warnings = retyped_bus_warnings(&moved);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("1 reference bus(es) with no in-service generator (bus 1)")
+                && warnings[0].contains("largest pmax"),
+            "{warnings:?}"
+        );
+    }
+
+    /// One finding per kind of retyping names a bounded number of buses.
+    #[test]
+    fn many_retyped_buses_are_counted_in_one_finding() {
+        let buses = (1..=8)
+            .map(|i| {
+                format!(
+                    r#""{i}":{{"bus_i":{i},"bus_type":{}}}"#,
+                    if i == 1 { 3 } else { 1 }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let gens = (1..=8)
+            .map(|i| format!(r#""{i}":{{"gen_bus":{i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let warnings = retyped_bus_warnings(&bus_type_case(&buses, &gens));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "7 PQ bus(es) with an in-service generator (bus 2, 3, 4, 5, 6, and 2 more)"
+            ),
+            "{warnings:?}"
+        );
+    }
+
+    /// PowerModels.jl makes a PV bus with no in-service generator PQ, and
+    /// MATPOWER's `bustypes` treats it as PQ too, so a power flow solves the
+    /// same problem either way and the writer does not report it.
+    #[test]
+    fn a_pv_bus_without_an_in_service_generator_is_not_reported() {
+        let net = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2}"#,
+            r#""1":{"gen_bus":1},"2":{"gen_bus":2,"gen_status":0}"#,
+        );
+        assert_eq!(retyped_bus_warnings(&net), Vec::<String>::new());
+    }
+
+    /// Buses whose types agree with their in-service generators are not
+    /// reported: an out of service generator does not count, PowerModels.jl
+    /// leaves an isolated bus alone, and it skips the correction when no
+    /// generator is in service.
+    #[test]
+    fn bus_types_powermodels_keeps_are_not_reported() {
+        let agreeing = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2},
+               "3":{"bus_i":3,"bus_type":1},"4":{"bus_i":4,"bus_type":4}"#,
+            r#""1":{"gen_bus":1},"2":{"gen_bus":2},"3":{"gen_bus":3,"gen_status":0},
+               "4":{"gen_bus":4}"#,
+        );
+        assert_eq!(retyped_bus_warnings(&agreeing), Vec::<String>::new());
+
+        let no_generator_in_service = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2}"#,
+            r#""1":{"gen_bus":1,"gen_status":0}"#,
+        );
+        assert_eq!(
+            retyped_bus_warnings(&no_generator_in_service),
+            Vec::<String>::new()
         );
     }
 }

@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ._hdf5 import checked_objects
+
 FORMATS = {"pypsa-netcdf": ".nc", "pypsa-hdf5": ".h5"}
 MAX_BYTES = 64 << 20
 MAX_FILES = 4096
@@ -50,32 +52,14 @@ def _check_size(path: Path) -> None:
         return
     total = 0
     with h5py.File(path, "r") as store:
-        seen = set()
-        def check_links(group):
-            address = h5py.h5o.get_info(group.id).addr
-            if address in seen:
-                raise ValueError("HDF5 aliases and cycles are unsupported")
-            seen.add(address)
-            if isinstance(group, h5py.Dataset):
-                if group.is_virtual or group.external:
-                    raise ValueError("External HDF5 data is unsupported")
-                return
-            for key in group:
-                if not isinstance(group.get(key, getlink=True), h5py.HardLink):
-                    raise ValueError("External and soft HDF5 links are unsupported")
-                check_links(group[key])
-        check_links(store)
-        def visit(_name, obj):
-            nonlocal total
+        for name, obj, size in checked_objects(store, minimum_width=8):
+            total += size
+            if total > MAX_BYTES:
+                raise ValueError("PyPSA expanded arrays exceed the 64 MiB acquisition limit")
             if isinstance(obj, h5py.Dataset):
-                total += obj.size * max(obj.dtype.itemsize, 8)
-                if total > MAX_BYTES:
-                    raise ValueError("PyPSA expanded arrays exceed the 64 MiB acquisition limit")
                 if (obj.dtype.kind == "O" and h5py.check_string_dtype(obj.dtype) is None
-                        and _name not in {"meta/values", "crs/values"}):
+                        and name not in {"meta/values", "crs/values"}):
                     raise ValueError("Object/pickled HDF5 arrays are unsupported; export tabular PyPSA HDF5")
-        store.visititems(visit)
-
 
 
 class _GlobalRequested(Exception):

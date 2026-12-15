@@ -11091,6 +11091,548 @@
       ],
       "type": "object"
     },
+    "McGrowthProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "multipliers": {
+          "items": {
+            "$ref": "#/$defs/StoredF64"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "years": {
+          "items": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "years",
+        "multipliers"
+      ],
+      "type": "object"
+    },
+    "McLoadLawPolicy": {
+      "enum": [
+        "qualified_dss_subset",
+        "native_solver_laws"
+      ],
+      "type": "string"
+    },
+    "McLoadProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "meaning": {
+          "$ref": "#/$defs/McProfileMeaning"
+        },
+        "name": {
+          "type": "string"
+        },
+        "p": {
+          "items": {
+            "$ref": "#/$defs/StoredF64"
+          },
+          "type": "array"
+        },
+        "precision": {
+          "$ref": "#/$defs/McProfilePrecision"
+        },
+        "q": {
+          "items": {
+            "$ref": "#/$defs/StoredF64"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sampling": {
+          "$ref": "#/$defs/McSamplingPolicy"
+        },
+        "schedule": {
+          "$ref": "#/$defs/McProfileSchedule"
+        }
+      },
+      "required": [
+        "name",
+        "schedule",
+        "p",
+        "meaning",
+        "precision",
+        "sampling"
+      ],
+      "type": "object"
+    },
+    "McLoadReactiveSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "kilovars",
+              "type": "string"
+            },
+            "kvar": {
+              "$ref": "#/$defs/StoredF64"
+            }
+          },
+          "required": [
+            "kind",
+            "kvar"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "power_factor",
+              "type": "string"
+            },
+            "pf": {
+              "$ref": "#/$defs/StoredF64"
+            }
+          },
+          "required": [
+            "kind",
+            "pf"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McLoadSimulationBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "base_kvar": {
+          "$ref": "#/$defs/StoredF64"
+        },
+        "base_kw": {
+          "$ref": "#/$defs/StoredF64"
+        },
+        "daily_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duty_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "growth_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "load": {
+          "type": "string"
+        },
+        "reactive_spec": {
+          "$ref": "#/$defs/McLoadReactiveSpec"
+        },
+        "status": {
+          "$ref": "#/$defs/McLoadStatus"
+        },
+        "yearly_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "load",
+        "enabled",
+        "base_kw",
+        "base_kvar",
+        "reactive_spec",
+        "status"
+      ],
+      "type": "object"
+    },
+    "McLoadStatus": {
+      "enum": [
+        "variable",
+        "fixed",
+        "exempt"
+      ],
+      "type": "string"
+    },
+    "McObservationRequest": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "all_terminal_voltages",
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "terminal_voltages",
+              "type": "string"
+            },
+            "terminals": {
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "channel",
+            "terminals"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "source_powers",
+              "type": "string"
+            },
+            "sources": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "channel",
+            "sources"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "load_powers",
+              "type": "string"
+            },
+            "loads": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "channel",
+            "loads"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "line_flows",
+              "type": "string"
+            },
+            "lines": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "channel",
+            "lines"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "transformer_flows",
+              "type": "string"
+            },
+            "transformers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "channel",
+            "transformers"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "const": "summary_energy_and_losses",
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McProfileMeaning": {
+      "enum": [
+        "multiplier",
+        "actual_kilowatts_kilovars"
+      ],
+      "type": "string"
+    },
+    "McProfilePrecision": {
+      "enum": [
+        "float64",
+        "float32"
+      ],
+      "type": "string"
+    },
+    "McProfileSchedule": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "fixed_interval",
+              "type": "string"
+            },
+            "step": {
+              "$ref": "#/$defs/McSimulationDuration"
+            }
+          },
+          "required": [
+            "kind",
+            "step"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "hours": {
+              "items": {
+                "$ref": "#/$defs/StoredF64"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "explicit_hours",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "hours"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McSamplingPolicy": {
+      "enum": [
+        "open_dss_capi_v014"
+      ],
+      "type": "string"
+    },
+    "McSequentialSimulation": {
+      "additionalProperties": false,
+      "properties": {
+        "bindings": {
+          "items": {
+            "$ref": "#/$defs/McLoadSimulationBinding"
+          },
+          "type": "array"
+        },
+        "growth_profiles": {
+          "items": {
+            "$ref": "#/$defs/McGrowthProfile"
+          },
+          "type": "array"
+        },
+        "load_profiles": {
+          "items": {
+            "$ref": "#/$defs/McLoadProfile"
+          },
+          "type": "array"
+        },
+        "network": {
+          "$ref": "#/$defs/MulticonductorNetwork"
+        },
+        "observations": {
+          "items": {
+            "$ref": "#/$defs/McObservationRequest"
+          },
+          "type": "array"
+        },
+        "settings": {
+          "$ref": "#/$defs/McSimulationSettings"
+        }
+      },
+      "required": [
+        "network",
+        "load_profiles",
+        "growth_profiles",
+        "bindings",
+        "settings",
+        "observations"
+      ],
+      "type": "object"
+    },
+    "McShapeClass": {
+      "enum": [
+        "daily",
+        "yearly",
+        "duty",
+        "none"
+      ],
+      "type": "string"
+    },
+    "McSimulationDuration": {
+      "additionalProperties": false,
+      "properties": {
+        "nanoseconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seconds",
+        "nanoseconds"
+      ],
+      "type": "object"
+    },
+    "McSimulationInstant": {
+      "additionalProperties": false,
+      "properties": {
+        "nanoseconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seconds",
+        "nanoseconds"
+      ],
+      "type": "object"
+    },
+    "McSimulationMode": {
+      "enum": [
+        "daily",
+        "yearly",
+        "dutycycle",
+        "time"
+      ],
+      "type": "string"
+    },
+    "McSimulationSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "compatibility_engine": {
+          "type": "string"
+        },
+        "control_mode_override_recorded": {
+          "type": "boolean"
+        },
+        "controls_off": {
+          "type": "boolean"
+        },
+        "default_growth_percent": {
+          "$ref": "#/$defs/StoredF64"
+        },
+        "initial_time": {
+          "$ref": "#/$defs/McSimulationInstant"
+        },
+        "load_law_policy": {
+          "$ref": "#/$defs/McLoadLawPolicy"
+        },
+        "load_multiplier": {
+          "$ref": "#/$defs/StoredF64"
+        },
+        "mode": {
+          "$ref": "#/$defs/McSimulationMode"
+        },
+        "shape_class": {
+          "$ref": "#/$defs/McShapeClass"
+        },
+        "step": {
+          "$ref": "#/$defs/McSimulationDuration"
+        },
+        "step_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "year": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "shape_class",
+        "initial_time",
+        "step",
+        "step_count",
+        "year",
+        "load_multiplier",
+        "default_growth_percent",
+        "controls_off",
+        "control_mode_override_recorded",
+        "load_law_policy",
+        "compatibility_engine"
+      ],
+      "type": "object"
+    },
     "MinMaxReactiveLimits": {
       "description": "Reactive power limits that do not vary with active power.",
       "properties": {
@@ -17020,6 +17562,23 @@
             },
             "type": {
               "const": "powerio.McAcOpfInstance",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/McSequentialSimulation"
+            },
+            "type": {
+              "const": "powerio.McSequentialSimulation",
               "type": "string"
             }
           },

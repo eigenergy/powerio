@@ -985,6 +985,7 @@ fn multiconductor_calculation_network(
     match value {
         PioValue::McAcPfInstance(instance) => Some(instance.network()),
         PioValue::McAcOpfInstance(instance) => Some(instance.network()),
+        PioValue::McSequentialSimulation(sim) => Some(sim.network()),
         // The source network, not the prepared formulation network: emitting
         // the latter would silently drop lowered and omitted components.
         PioValue::LinDist3FlowPfInstance(instance) => Some(instance.source_network()),
@@ -1275,10 +1276,15 @@ fn emit_dynamic(
 
     // A parse-only calculation format can still reproduce an unchanged
     // retained source exactly. A derived module has no retained source, so a
-    // solved result never falls through to stale input bytes here.
+    // solved result never falls through to stale input bytes here. A
+    // sequential simulation keeps its DSS script as provenance only: echoing
+    // it would emit the profiles, controls, and `Solve` the network-only
+    // projection omits, and only for a one-buffer deck.
     if !matches!(
         &module.value(),
-        PioValue::BalancedNetwork(_) | PioValue::MulticonductorNetwork(_)
+        PioValue::BalancedNetwork(_)
+            | PioValue::MulticonductorNetwork(_)
+            | PioValue::McSequentialSimulation(_)
     ) && let Some(bytes) = echo_retained_source(module, format)
     {
         let artifact = powerio_core::MemoryArtifact::new(
@@ -1335,6 +1341,7 @@ fn emit_dynamic(
         | PioValue::AcOpfInstance(_)
         | PioValue::McAcPfInstance(_)
         | PioValue::McAcOpfInstance(_)
+        | PioValue::McSequentialSimulation(_)
         | PioValue::LinDist3FlowPfInstance(_)
         | PioValue::LinDist3FlowOpfInstance(_)
         | PioValue::AcScucInstance(_) => emit_network_or_calculation(module, format, destination),

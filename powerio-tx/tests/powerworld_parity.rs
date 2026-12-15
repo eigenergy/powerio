@@ -138,7 +138,7 @@ fn activsg2000_june2016_aux_vs_matpower_values() {
         fetched("Texas2000_June2016.AUX"),
         fetched("Texas2000_June2016.m"),
     ) else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh to fetch ACTIVSg2000");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh to fetch ACTIVSg2000");
         return;
     };
     let aux = parse_file(&aux_path, Some("powerworld")).unwrap().network;

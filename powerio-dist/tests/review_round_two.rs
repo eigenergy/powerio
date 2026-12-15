@@ -1,4 +1,7 @@
 //! Regressions for the neutral, bounds and load-law review follow-up.
+#[allow(dead_code)]
+#[path = "helpers/electrical_projection.rs"]
+mod electrical_projection;
 mod helpers;
 #[allow(dead_code)]
 #[path = "helpers/source_equivalents.rs"]

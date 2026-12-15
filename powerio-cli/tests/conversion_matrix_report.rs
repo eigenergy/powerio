@@ -203,6 +203,9 @@ fn warning_level(segment: &str, leg: Leg) -> Option<(Level, String)> {
         | "PANDAPOWER_NONPASSIVE_CORRECTION" => (Level::Approximate, "value"),
         "NOT_A_NUMBER" => (Level::Approximate, "nonfinite"),
         "REFERENCE_MISSING" => (Level::Approximate, "reference"),
+        // The file states the bus type, and PowerModels.jl changes it on
+        // read, so a PowerModels solve computes a different case.
+        "BUS_RETYPED" => (Level::Approximate, "bus type"),
         "SECTION_UNSUPPORTED" => (Level::Dropped, "section"),
         "TABLE_UNSUPPORTED" | "PANDAPOWER_TABLE_UNSUPPORTED" => (Level::Dropped, "table"),
         "RECORD_IGNORED" => (Level::Dropped, "record"),
