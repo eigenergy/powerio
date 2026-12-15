@@ -168,7 +168,6 @@ fn sincal_storage_dependencies_are_optional() {
     );
 }
 
-
 #[test]
 fn study_graph_prototype_is_not_a_facade_dependency() {
     let graph = normal_dependencies();
