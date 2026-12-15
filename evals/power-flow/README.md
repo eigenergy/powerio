@@ -75,7 +75,14 @@ measurements and unequal multiplicities still give incomplete coverage.
 
 PowerSystems can assign a new number to an existing bus on return. The
 comparison uses a complete one-to-one name mapping when available, including
-the geographical name retained in UCTE. For the MG-RAVENS to OpenDSS route
+the geographical name retained in the input. PyPSA mixed labels are names
+even when an individual label looks numeric. For a conversion through UCTE,
+match the complete set of retained or generated node codes, then use the
+return writer's map keyed by the intermediate bus UIDs or the preserved
+codes in the returned network. An ambiguous join leaves the comparison
+unavailable even if both files use the same numbers.
+
+For the MG-RAVENS to OpenDSS route
 the benchmark requires the same nine physical phases as the upstream case.
 OpenDSS represents the internal source impedance in the circuit. A static
 projection without profiles can still yield voltages, and missing schedules
