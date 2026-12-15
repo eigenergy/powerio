@@ -238,13 +238,18 @@ test('every applicable transmission writer runs in browser WASM', async ({ page 
   await expect(page.getByRole('button', { name: 'Convert', exact: true })).toBeEnabled();
   const settings = page.getByRole('complementary', { name: 'Convert to' });
   const checkboxes = settings.getByRole('checkbox');
+  let writers = 0;
   for (const checkbox of await checkboxes.all()) {
     const label = await checkbox.evaluate(input => input.parentElement?.textContent ?? '');
-    if (!label.includes('GO Challenge')) await checkbox.check();
+    if (!label.includes('GO Challenge')) {
+      await checkbox.check();
+      writers += 1;
+    }
   }
+  expect(writers).toBeGreaterThan(20);
   await page.getByRole('button', { name: 'Convert', exact: true }).click();
   await expect(page.getByText('Conversion finished. Review any warnings, then download your files.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(22);
+  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(writers);
   const finished = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Download all', exact: false }).click();
   const archive = await entries(await downloadBytes(await finished));
@@ -253,8 +258,8 @@ test('every applicable transmission writer runs in browser WASM', async ({ page 
   await page.getByRole('button', { name: 'Clear all', exact: true }).click();
   await page.getByLabel('Choose power system files', { exact: true }).setInputFiles({ name: 'converted.zip', mimeType: 'application/zip', buffer: Buffer.from(await zip.close()) });
   await inspectQueued(page);
-  await expect(page.getByRole('article')).toHaveCount(22);
-  await expect(page.getByText('Ready to convert', { exact: true })).toHaveCount(22);
+  await expect(page.getByRole('article')).toHaveCount(writers);
+  await expect(page.getByText('Ready to convert', { exact: true })).toHaveCount(writers);
   await expect(page.getByText("Couldn't convert", { exact: true })).toHaveCount(0);
 });
 
@@ -409,9 +414,14 @@ test('cancelled work restarts offline and retains completed outputs', async ({ p
   await expect(page.getByRole('button', { name: 'Convert', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Convert', exact: true }).click();
   await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(1);
+  let writers = 0;
   for (const checkbox of await page.getByRole('complementary', { name: 'Convert to' }).getByRole('checkbox').all()) {
-    if (await checkbox.isEnabled()) await checkbox.check();
+    if (await checkbox.isEnabled()) {
+      await checkbox.check();
+      writers += 1;
+    }
   }
+  expect(writers).toBeGreaterThan(20);
   await page.evaluate(() => { (window as any).pauseNextEmission = true; });
   const reconnect = await disconnect(context, browserName);
   await page.getByRole('button', { name: 'Convert again', exact: true }).click();
@@ -422,7 +432,7 @@ test('cancelled work restarts offline and retains completed outputs', async ({ p
   await expect(page.getByRole('button', { name: 'Convert again', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Convert again', exact: true }).click();
   await expect(page.getByText('Conversion finished. Review any warnings, then download your files.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(22);
+  await expect(page.getByRole('button', { name: /^Download case9.m as / })).toHaveCount(writers);
   await reconnect();
 });
 

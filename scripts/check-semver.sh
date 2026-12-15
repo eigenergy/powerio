@@ -59,6 +59,11 @@ if [ -f powerio-synth/Cargo.toml ] \
     echo "powerio-synth is new since $baseline; no previous API to compare"
     excluded+=(--exclude powerio-synth)
 fi
+if [ -f powerio-water/Cargo.toml ] \
+    && ! git cat-file -e "$baseline:powerio-water/Cargo.toml" 2>/dev/null; then
+    echo "powerio-water is new since $baseline; no previous API to compare"
+    excluded+=(--exclude powerio-water)
+fi
 baseline_root=$(mktemp -d)
 current_root=$(mktemp -d)
 trap 'rm -rf "$baseline_root" "$current_root"' EXIT

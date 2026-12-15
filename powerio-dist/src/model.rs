@@ -601,6 +601,25 @@ pub struct DistGenerator {
 }
 
 impl DistGenerator {
+    /// Number of power channels explicitly stated by a dispatch or rating.
+    pub(crate) fn stated_power_channels(&self) -> Option<usize> {
+        [&self.p_nom, &self.q_nom]
+            .into_iter()
+            .chain(
+                [
+                    &self.p_min,
+                    &self.p_max,
+                    &self.q_min,
+                    &self.q_max,
+                    &self.s_max,
+                ]
+                .into_iter()
+                .filter_map(Option::as_ref),
+            )
+            .map(Vec::len)
+            .find(|n| *n != 0)
+    }
+
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -637,6 +656,18 @@ pub enum IbrTopology {
     SinglePhase,
     ThreeLeg,
     FourLeg,
+}
+
+impl IbrTopology {
+    /// AC connection used to turn inverter terminal ratings into physical coils.
+    #[must_use]
+    pub const fn configuration(self) -> Configuration {
+        match self {
+            Self::SinglePhase => Configuration::SinglePhase,
+            Self::ThreeLeg => Configuration::Delta,
+            Self::FourLeg => Configuration::Wye,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +869,30 @@ pub struct DistShunt {
 }
 
 impl DistShunt {
+    /// Positive- and zero-sequence (G, B) for a transposed three-phase shunt.
+    /// Both matrices must have equal self entries and equal mutual entries.
+    #[must_use]
+    pub fn sequence_admittances(&self) -> Option<[(f64, f64); 2]> {
+        fn sequence(matrix: &ConductorMatrix) -> Option<(f64, f64)> {
+            if matrix.len() != 3 || matrix.iter().any(|row| row.len() != 3) {
+                return None;
+            }
+            let own = matrix[0][0];
+            let mutual = matrix[0][1];
+            if !matrix.iter().enumerate().all(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .all(|(j, &v)| v.total_cmp(&(if i == j { own } else { mutual })).is_eq())
+            }) {
+                return None;
+            }
+            Some((own - mutual, own + 2.0 * mutual))
+        }
+        let (g1, g0) = sequence(&self.g)?;
+        let (b1, b0) = sequence(&self.b)?;
+        Some([(g1, b1), (g0, b0)])
+    }
+
     #[must_use]
     pub fn new(
         name: impl Into<String>,

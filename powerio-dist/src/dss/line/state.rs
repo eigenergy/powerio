@@ -38,8 +38,8 @@ pub(in crate::dss) struct State {
     kxg: f64,
     dirty: bool,
     cached: Option<(f64, LineMatrices)>,
-    geometry: Option<usize>,
-    spacing: Option<Binding>,
+    pub(in crate::dss) geometry: Option<usize>,
+    pub(in crate::dss) spacing: Option<Binding>,
     ratings_specified: bool,
     // True only when emergamps comes from an explicit rating or a rated
     // LineCode/geometry conductor, never from the Line constructor default.

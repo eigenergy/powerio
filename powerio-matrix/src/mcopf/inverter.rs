@@ -32,12 +32,7 @@ pub(super) fn prepare(
     }
     for (row, inv) in ctx.net.ibrs().iter().enumerate() {
         extras(&inv.name, &inv.extras, INTERPRETED_EXTRAS)?;
-        let config = match inv.topology {
-            IbrTopology::SinglePhase => Configuration::SinglePhase,
-            IbrTopology::ThreeLeg => Configuration::Delta,
-            IbrTopology::FourLeg => Configuration::Wye,
-            _ => return Err(unsupported(&inv.name, "unknown inverter topology")),
-        };
+        let config = inv.topology.configuration();
         let (ids, pairs) = ctx.coils(&inv.name, &inv.bus, &inv.terminal_map, config)?;
         let n = pairs.len();
         if inv.topology == IbrTopology::ThreeLeg && n != 3 {

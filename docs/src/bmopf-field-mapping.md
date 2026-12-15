@@ -274,7 +274,11 @@ The classes below read into `MulticonductorNetwork::untyped()` by class and
 name, with their properties kept as text, and are written back to the
 top-level table the schema declares. A time series profile whose meaning
 BMOPF's multiplicative profiles cannot carry stays under `extras.time_series`.
-Reading each one reports `READ.BMOPF.RETAINED_SOURCE_ONLY`.
+Fixed-interval `p_nom` and `q_nom` load multipliers with compatible numeric
+time axes convert to OpenDSS and MG-RAVENS schedules. A diagnostic records
+that the schedule repeats beyond the finite BMOPF horizon. Converting a
+repeating schedule to BMOPF writes one cycle. Other source-only tables
+report `READ.BMOPF.RETAINED_SOURCE_ONLY`.
 
 `dc_bus`, `dc_branch`, `dc_grounding`, `dc_load`, `dc_source`, `time_series`,
 `wire_data`, `line_geometry`, and a per-element `time_series` reference map.

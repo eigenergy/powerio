@@ -309,14 +309,15 @@ pub fn classify_json_text(text: &str) -> JsonClass {
     }
     // Windows tooling saves JSON with a UTF-8 byte order mark, which
     // serde_json rejects; strip it so a BOM never hides the format.
-    let Ok(header) = serde_json::from_str::<JsonHeader>(text.trim_start_matches('\u{feff}')) else {
+    let text = text.trim_start_matches('\u{feff}');
+    let Ok(header) = serde_json::from_str::<JsonHeader>(text) else {
         return JsonClass::Case(Detection::Unknown);
     };
     // PowerIO IR names itself in its header.
     if header.schema.as_deref() == Some(POWERIO_IR_SCHEMA) {
         return JsonClass::Module;
     }
-    header.classify()
+    header.classify(text)
 }
 
 /// Classify JSON bytes without performing lossy text replacement.
@@ -557,7 +558,7 @@ struct JsonHeader {
 }
 
 impl JsonHeader {
-    fn classify(&self) -> JsonClass {
+    fn classify(&self, text: &str) -> JsonClass {
         let is_pandapower = self.pandapower_class.as_deref() == Some("pandapowerNet");
         let is_egret = self.elements && self.system;
         let is_goc3 = self.time_series_output
@@ -583,11 +584,20 @@ impl JsonHeader {
                 .as_ref()
                 .is_some_and(|metadata| metadata.objective);
         let is_ravens = self.connectivity_node || self.power_system_resource;
-        // A multiconductor table at the top level selects the distribution
-        // profile here; a per-phase class nested deeper is caught by the
-        // facade's content check before the balanced reader sees it.
-        let is_ravens_multiconductor =
-            is_ravens && (self.per_length_line_parameter || self.asset_info);
+        // PerLengthLineParameter and AssetInfo select distribution directly. Fragments
+        // without them can still carry explicit phase connections on equipment.
+        let is_ravens_multiconductor = if !is_ravens {
+            false
+        } else if self.per_length_line_parameter || self.asset_info {
+            true
+        } else {
+            use powerio_core::cim::ravens::{Profile, detect_profile};
+            match detect_profile(text) {
+                Profile::Balanced => false,
+                Profile::Multiconductor => true,
+                _ => return JsonClass::Case(Detection::Ambiguous),
+            }
+        };
         // PMD's `data_model` marker is its own: a MATHEMATICAL document
         // carries `branch` and `gen` tables shaped like PowerModels', and the
         // marker says which reader they belong to.

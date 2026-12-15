@@ -1,0 +1,108 @@
+[TITLE]
+Feature tour: every typed section and a few retained ones; values ; are illustrative
+
+[JUNCTIONS]
+;ID              Elev        Demand      Pattern
+ J10             710         0                        ;source side
+ J11             710         150         day
+ J12             700         150
+ "Hill Top"      745         100         day
+ J21             700         150
+ J22             695         200
+
+[RESERVOIRS]
+;ID              Head        Pattern
+ SRC             800
+
+[TANKS]
+;ID   Elev   InitLvl  MinLvl  MaxLvl  Diam  MinVol  VolCurve  Overflow
+ T1    850    120      100     150     50.5  0       *         NO
+
+[PIPES]
+;ID     Node1      Node2      Length  Diam  Roughness  MinorLoss  Status
+ P10    J10        J11        10530   18    100        0          Open
+ P11    J11        J12        5280    14    100        0.5
+ P12    J12        "Hill Top" 5280    10    100        CV
+ P21    J11        J21        5280    10    100        0          Open
+ P22    J21        J22        5280    12    100        0          Closed
+ P31    J12        J22        5280    6     100
+ P110   T1         J12        200     18    100        0          Open
+
+[PUMPS]
+;ID     Node1   Node2   Parameters
+ PU9    SRC     J10     HEAD C1  SPEED 1.0  PATTERN day
+
+[VALVES]
+;ID     Node1   Node2   Diam   Type   Setting   MinorLoss
+ V1     J21     J22     8      PRV    40        0.2
+ V2     J22     J12     6      TCV    12
+
+[DEMANDS]
+;Junction  Demand  Pattern  Category
+ J21       100     day      ;residential
+ J21       50               ;commercial
+
+[EMITTERS]
+ J22   0.5
+
+[STATUS]
+ PU9   Open
+ V2    Open
+
+[PATTERNS]
+;ID   Multipliers
+ day  1.0  1.2  1.4  1.6  1.4  1.2
+ day  1.0  0.8  0.6  0.4  0.6  0.8
+ 1    1.0  1.0
+
+[CURVES]
+;PUMP: single point curve for PU9
+ C1   1500   250
+
+[CONTROLS]
+ LINK PU9 CLOSED IF NODE T1 ABOVE 140
+ LINK PU9 OPEN IF NODE T1 BELOW 110
+
+[RULES]
+RULE 1
+IF TANK T1 LEVEL ABOVE 145
+THEN PUMP PU9 STATUS IS CLOSED
+
+[ENERGY]
+ Global Efficiency   75
+ Global Price        0.0
+
+[REPORT]
+ Status   No
+ Summary  No
+
+[OPTIONS]
+ Units              GPM
+ Headloss           H-W
+ Specific Gravity   1.0
+ Viscosity          1.0
+ Trials             40
+ Accuracy           0.001
+ Pattern            1
+ Demand Multiplier  1.5
+ Emitter Exponent   0.5
+ Quality            None mg/L
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    2:00
+ Pattern Start       0:00
+ Start ClockTime     12 am
+
+[COORDINATES]
+;Node   X-Coord   Y-Coord
+ J10    20.0      70.0
+ J11    30.0      70.0
+ "Hill Top" 50.0  70.0
+
+[VERTICES]
+;Link   X-Coord   Y-Coord
+ P10    25.0      72.5
+
+[END]

@@ -297,6 +297,8 @@ pub enum PioValue {
     /// A PSS/E monitored element file (`.mon`): the branch flows, interface
     /// flows, and bus voltages a contingency analysis reports on.
     MonitoredSet(MonitoredSet),
+    /// A water distribution network, as an EPANET `.inp` states it.
+    WaterNetwork(powerio_water::WaterNetwork),
     BalancedOperatingPoint(OperatingPoint<BalancedNetwork>),
     MulticonductorOperatingPoint(OperatingPoint<MulticonductorNetwork>),
     TimeSeries(PioTimeSeries),
@@ -308,6 +310,7 @@ pub enum PioValue {
     AcOtsInstance(powerio_prob::AcOtsInstance),
     McAcPfInstance(powerio_prob::McAcPfInstance),
     McAcOpfInstance(powerio_prob::McAcOpfInstance),
+    McSequentialSimulation(powerio_prob::McSequentialSimulation),
     LinDist3FlowPfInstance(powerio_prob::LinDist3FlowPfInstance),
     LinDist3FlowOpfInstance(powerio_prob::LinDist3FlowOpfInstance),
     AcScucInstance(powerio_prob::AcScucInstance),
@@ -335,6 +338,7 @@ impl PioValue {
             Self::ContingencySet(_) => "powerio.ContingencySet",
             Self::SubsystemSet(_) => "powerio.SubsystemSet",
             Self::MonitoredSet(_) => "powerio.MonitoredSet",
+            Self::WaterNetwork(_) => "powerio.WaterNetwork",
             Self::BalancedOperatingPoint(_) => "powerio.OperatingPoint<powerio.BalancedNetwork>",
             Self::MulticonductorOperatingPoint(_) => {
                 "powerio.OperatingPoint<powerio.MulticonductorNetwork>"
@@ -348,6 +352,7 @@ impl PioValue {
             Self::AcOtsInstance(_) => "powerio.AcOtsInstance",
             Self::McAcPfInstance(_) => "powerio.McAcPfInstance",
             Self::McAcOpfInstance(_) => "powerio.McAcOpfInstance",
+            Self::McSequentialSimulation(_) => "powerio.McSequentialSimulation",
             Self::LinDist3FlowPfInstance(_) => "powerio.LinDist3FlowPfInstance",
             Self::LinDist3FlowOpfInstance(_) => "powerio.LinDist3FlowOpfInstance",
             Self::AcScucInstance(_) => "powerio.AcScucInstance",
@@ -387,6 +392,7 @@ value_conversion!(GeoLayer, GeoLayer);
 value_conversion!(ContingencySet, ContingencySet);
 value_conversion!(SubsystemSet, SubsystemSet);
 value_conversion!(MonitoredSet, MonitoredSet);
+value_conversion!(powerio_water::WaterNetwork, WaterNetwork);
 value_conversion!(OperatingPoint<BalancedNetwork>, BalancedOperatingPoint);
 value_conversion!(
     OperatingPoint<MulticonductorNetwork>,
@@ -399,6 +405,7 @@ value_conversion!(powerio_prob::AcOpfInstance, AcOpfInstance);
 value_conversion!(powerio_prob::AcOtsInstance, AcOtsInstance);
 value_conversion!(powerio_prob::McAcPfInstance, McAcPfInstance);
 value_conversion!(powerio_prob::McAcOpfInstance, McAcOpfInstance);
+value_conversion!(powerio_prob::McSequentialSimulation, McSequentialSimulation);
 value_conversion!(powerio_prob::LinDist3FlowPfInstance, LinDist3FlowPfInstance);
 value_conversion!(
     powerio_prob::LinDist3FlowOpfInstance,

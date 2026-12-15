@@ -246,7 +246,7 @@ pub mod codes {
         READ_PMD_RECORD_DROPPED = "READ.PMD.RECORD_DROPPED", Warning,
             "a PMD object beyond the modeled set was dropped";
         READ_PMD_VALUE_INLINED = "READ.PMD.VALUE_INLINED", Remark,
-            "an inline PMD impedance was materialized as a named linecode";
+            "impedance from a PMD line record is stored in a named line code";
 
         // EMIT.PMD.
         EMIT_PMD_FIELD_DROPPED = "EMIT.PMD.FIELD_DROPPED", Warning,
@@ -452,6 +452,8 @@ pub mod codes {
             "MG-RAVENS structure was reduced to what one model field can carry";
         READ_RAVENS_DIST_VALUE_CONFLICT = "READ.RAVENS_DIST.VALUE_CONFLICT", Warning,
             "two MG-RAVENS statements of one value disagree and the first was kept";
+        READ_RAVENS_DIST_NEUTRAL_FROM_OPENDSS = "READ.RAVENS_DIST.NEUTRAL_FROM_OPENDSS", Remark,
+            "the matching OpenDSS line identifies the neutral at a RAVENS conductor position";
         READ_RAVENS_DIST_RETAINED_SOURCE_ONLY = "READ.RAVENS_DIST.RETAINED_SOURCE_ONLY", Warning,
             "an MG-RAVENS object survives untyped: it round-trips to MG-RAVENS and is dropped elsewhere";
 
@@ -511,6 +513,24 @@ pub mod codes {
             category = Request;
         TRANSFORM_DIST_KRON_REDUCTION_FAILED = "TRANSFORM.DIST.KRON_REDUCTION_FAILED", Error,
             "a neutral Kron projection could not preserve the network semantics",
+            category = Data;
+        VALIDATE_DIST_LOAD_BRANCH_INVALID = "VALIDATE.DIST.LOAD_BRANCH_INVALID", Error,
+            "a load branch identity or connection channel mapping is invalid, duplicated, or unsupported",
+            category = Data;
+        VALIDATE_DIST_PROFILE_INVALID = "VALIDATE.DIST.PROFILE_INVALID", Error,
+            "a load or growth profile has empty, unsorted, mismatched, or nonfinite samples",
+            category = Data;
+        READ_DSS_SIMULATION_UNSUPPORTED = "READ.DSS.SIMULATION_UNSUPPORTED", Error,
+            "an OpenDSS sequential simulation script uses an unsupported mode, command sequence, control setting, or reference",
+            category = Data;
+        READ_DSS_SIMULATION_CONTROL_OVERRIDDEN = "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN", Warning,
+            "the simulation importer applied an explicit caller override forcing controls off";
+        READ_DSS_SIMULATION_COMMAND_IGNORED = "READ.DSS.SIMULATION_COMMAND_IGNORED", Warning,
+            "a read-only OpenDSS reporting, plotting, or inspection command was ignored during sequential simulation import";
+        TRANSFORM_DIST_FIXED_STATE_PROJECTED = "TRANSFORM.DIST.FIXED_STATE_PROJECTED", Remark,
+            "inactive regulator or capacitor controller definitions were separated into provenance for fixed-state execution";
+        BUILD_DIST_SIMULATION_CAPABILITY_BLOCKED = "BUILD.DIST.SIMULATION_CAPABILITY_BLOCKED", Error,
+            "the multiconductor network uses an electrical feature outside the qualified sequential simulation subset",
             category = Data;
     }
 }

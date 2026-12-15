@@ -812,7 +812,7 @@ struct Mapper<'a> {
     catalogs: HashMap<String, Option<Rc<Catalog>>>,
     /// Core admittances a transformer read.
     core_read: HashSet<String>,
-    /// Segments whose impedance came from wire catalog entries.
+    /// Segments whose impedance was calculated from conductor properties and spacing.
     catalog_lines: usize,
 }
 
@@ -1169,7 +1169,7 @@ impl<'a> Mapper<'a> {
             };
 
             let name = self.unique_name("line", "ACLineSegment", &id);
-            let catalog = self.wire_catalog_code(
+            let catalog = self.line_code_from_conductors(
                 &id,
                 &name,
                 &phases,
@@ -1212,7 +1212,7 @@ impl<'a> Mapper<'a> {
             self.diags.record(Diagnostic::of(
                 &C::READ_CIM_DIST_VALUE_DEFAULTED,
                 format!(
-                    "{} ACLineSegment(s) take their impedance from wire catalog entries; CIM \
+                    "{} ACLineSegment(s) use impedance calculated from conductor properties and spacing; CIM \
                      states no earth model, so OpenDSS's default (Deri, 100 ohm-m) applies",
                     self.catalog_lines
                 ),
@@ -1396,7 +1396,7 @@ impl<'a> Mapper<'a> {
     }
 
     /// The line code of a segment that names a `WireSpacingInfo` and no
-    /// `PerLengthImpedance`, computed from its wire catalog entries by
+    /// `PerLengthImpedance`, computed from its conductor properties and spacing by
     /// [`super::wire_info::segment_impedance`]. `None` leaves the segment to
     /// [`Self::line_code_for`]: it has a per-length impedance or no spacing,
     /// or its catalog is refused but it states series totals. A refused
@@ -1404,7 +1404,7 @@ impl<'a> Mapper<'a> {
     /// neutral phase the segment's terminal phases do not state is Kron
     /// reduced and leaves `map`.
     #[allow(clippy::too_many_arguments)]
-    fn wire_catalog_code(
+    fn line_code_from_conductors(
         &mut self,
         line: &str,
         line_name: &str,
@@ -1460,7 +1460,7 @@ impl<'a> Mapper<'a> {
                         "ACLineSegment",
                         line,
                         format!(
-                            "ACLineSegment {label}: its wire catalog impedance is per meter and \
+                            "ACLineSegment {label}: the impedance calculated from conductor spacing is per meter and \
                              needs a positive Conductor.length; the segment has no series \
                              impedance"
                         ),
@@ -1478,7 +1478,7 @@ impl<'a> Mapper<'a> {
                         "ACLineSegment",
                         line,
                         format!(
-                            "ACLineSegment {label}: its wire catalog impedance is refused ({why}); \
+                            "ACLineSegment {label}: impedance could not be calculated from conductor data ({why}); \
                              its series r and x are used"
                         ),
                     );
@@ -1494,7 +1494,7 @@ impl<'a> Mapper<'a> {
                     "ACLineSegment",
                     line,
                     format!(
-                        "ACLineSegment {label}: its wire catalog impedance is refused: {why}; the \
+                        "ACLineSegment {label}: impedance could not be calculated from conductor data: {why}; the \
                          segment has no series impedance"
                     ),
                 );
@@ -1506,7 +1506,7 @@ impl<'a> Mapper<'a> {
     }
 
     /// The positions of `spacing` and the segment's conductors on them, in
-    /// conductor order, for [`Self::wire_catalog_code`]; and whether the
+    /// conductor order, for [`Self::line_code_from_conductors`]; and whether the
     /// segment's terminals connect a neutral. The records read are consumed.
     fn catalog_conductors<'s>(
         &mut self,
@@ -1574,7 +1574,7 @@ impl<'a> Mapper<'a> {
     }
 
     /// The ampacity of a segment's conductors, amps: the `ratedCurrent` of
-    /// the wire or cable catalog entry its `PowerSystemResource.AssetDatasheet`
+    /// the conductor specification its `PowerSystemResource.AssetDatasheet`
     /// names. A stated value that is no ampacity gets a finding, once per
     /// catalog entry, and reads as absent.
     fn wire_rating(&mut self, line: &str) -> Option<f64> {
@@ -1589,7 +1589,7 @@ impl<'a> Mapper<'a> {
                 line,
                 format!(
                     "ACLineSegment {label}: its AssetDatasheet {datasheet} is a {class}, not a \
-                     wire or cable catalog entry; no ampacity is read"
+                     conductor specification; no ampacity is read"
                 ),
             );
             return None;

@@ -12,7 +12,7 @@ pub(crate) const AC_TO_DC_RESISTANCE: f64 = 1.02;
 /// A conductor's `(dc, ac)` resistance from whichever it states: the missing
 /// one is OpenDSS's `ConductorData` default, `rac = 1.02 rdc` (which its CIM
 /// export also writes). `None` when it states neither. The one completion
-/// for a DSS `WireData` and a CIM wire catalog entry.
+/// for a DSS `WireData` and a CIM `WireInfo` record.
 pub(crate) fn calc_conductor_resistances(rdc: Option<f64>, rac: Option<f64>) -> Option<(f64, f64)> {
     match (rdc, rac) {
         (Some(dc), Some(ac)) => Some((dc, ac)),

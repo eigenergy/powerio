@@ -1,6 +1,6 @@
-//! Wire catalog line impedance from every reader that states conductors:
-//! an OpenDSS geometry (overhead, concentric-neutral and tape-shielded
-//! cable), and the same conductors as CIM and MG-RAVENS wire catalog lines
+//! Compare line impedances for identical conductor properties and spacing in
+//! OpenDSS, CIM and MG-RAVENS. The cases cover overhead wires, concentric-neutral
+//! cables and tape-shielded cables
 //! (`WireSpacingInfo`, `WirePosition`, `OverheadWireInfo`,
 //! `ConcentricNeutralCableInfo`, `TapeShieldCableInfo`). All three go
 //! through the one DSS line constants kernel.
@@ -153,6 +153,7 @@ fn assert_matches(net: &MulticonductorNetwork, line: &str, reference: &Reference
     for i in 0..n {
         for j in 0..n {
             let k = i * n + j;
+            assert_eq!(code.b_from[i][j].to_bits(), code.b_from[j][i].to_bits());
             let b = code.b_from[i][j] + code.b_to[i][j];
             for (what, got, want, tolerance) in [
                 ("r", code.r_series[i][j], reference.r[k], 1e-13 * z_scale),
@@ -186,9 +187,9 @@ fn dss_geometries_match_opendss_including_tape_shielded_cable() {
     emit_value(&net, DistTargetFormat::RavensJson);
 }
 
-// ----- the same conductors as CIM wire catalog entries ----------------------
+// ----- the same conductors as CIM WireInfo records ----------------------
 
-/// One catalog entry: CIM class, id, and its properties in SI units.
+/// A conductor’s CIM class, ID and properties in SI units.
 struct Entry {
     class: &'static str,
     id: &'static str,
@@ -491,7 +492,7 @@ fn ravens(omit_neutrals: bool) -> String {
 }
 
 #[test]
-fn cim_wire_catalog_lines_match_opendss() {
+fn cim_line_impedances_match_opendss() {
     let net = parse_str(&cim(false), "cim-dist").unwrap();
     assert!(
         !net.warnings
@@ -511,7 +512,7 @@ fn cim_wire_catalog_lines_match_opendss() {
 }
 
 #[test]
-fn ravens_wire_catalog_lines_match_opendss() {
+fn ravens_line_impedances_match_opendss() {
     let net = parse_str(&ravens(false), "ravens-json").unwrap();
     assert!(
         !net.warnings
@@ -528,6 +529,61 @@ fn ravens_wire_catalog_lines_match_opendss() {
 /// The MG-RAVENS exporter names no wire for a spacing's neutral position.
 /// That neutral's effect on the phase impedance is unknown, so the segment
 /// is refused with the position named, never computed without it.
+#[test]
+fn an_explicit_opendss_companion_supplies_only_matching_missing_neutrals() {
+    let text = ravens(true).replace("s601", "601").replace("s607", "607");
+    let read = |dss: &str| {
+        let source =
+            powerio_core::Source::from_memory("grid.json", text.as_bytes().to_vec()).unwrap();
+        let companion =
+            powerio_core::Source::from_memory("feeder.dss", dss.as_bytes().to_vec()).unwrap();
+        powerio_dist::ravens::parse_with_opendss(
+            source,
+            &companion,
+            powerio_dist::DssReadLimits::default(),
+        )
+        .unwrap()
+    };
+    let module = read(DSS);
+    let assignments: Vec<_> = module
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code() == "READ.RAVENS_DIST.NEUTRAL_FROM_OPENDSS")
+        .map(powerio_core::Diagnostic::message)
+        .collect();
+    assert_eq!(assignments.len(), 2);
+    assert!(
+        assignments
+            .iter()
+            .any(|d| d.contains("position 2 = CU_1/0"))
+    );
+    assert!(
+        assignments
+            .iter()
+            .any(|d| d.contains("position 4 = ACSR_4/0"))
+    );
+    assert_matches(module.value(), "oh", &OVERHEAD);
+    assert_matches(module.value(), "ts", &TAPE_SHIELD);
+    assert_matches(module.value(), "cn", &CONCENTRIC_NEUTRAL);
+
+    for (wrong, expected) in [
+        (DSS.replace("Bus2=a.1.2.3", "Bus2=c.1.2.3"), "endpoints"),
+        (DSS.replace("Bus2=a.1.2.3", "Bus2=a.2.1.3"), "phase order"),
+        (DSS.replace("28 28 28 24", "28 28 28 22"), "coordinates"),
+        (DSS.replace("Length=1000", "Length=900"), "length"),
+    ] {
+        let module = read(&wrong);
+        assert!(!module.value().lines().iter().any(|line| line.name == "oh"));
+        assert!(
+            module
+                .diagnostics()
+                .iter()
+                .any(|d| d.message().contains(expected))
+        );
+        assert_matches(module.value(), "ts", &TAPE_SHIELD);
+    }
+}
+
 #[test]
 fn an_unstated_neutral_wire_is_refused_with_its_position() {
     let net = parse_str(&cim(true), "cim-dist").unwrap();
@@ -568,7 +624,11 @@ fn an_unstated_neutral_wire_is_refused_with_its_position() {
         ),
     ] {
         let net = parse_str(&source, format).unwrap();
-        for target in [DistTargetFormat::Dss, DistTargetFormat::PmdJson] {
+        for target in [
+            DistTargetFormat::Dss,
+            DistTargetFormat::PmdJson,
+            DistTargetFormat::BmopfJson,
+        ] {
             let error = powerio_dist::emit(
                 &powerio_core::PioModule::new((*net).clone()),
                 target,
@@ -588,4 +648,30 @@ fn an_unstated_neutral_wire_is_refused_with_its_position() {
         powerio_core::Destination::memory("out").unwrap(),
     );
     assert!(echo.is_ok());
+    let mut net = (*net).clone();
+    let emitted = helpers::emit_value(&net, DistTargetFormat::RavensJson);
+    let parsed = parse_str(&emitted.text, "ravens-json").unwrap();
+    for source_line in net
+        .untyped_objects()
+        .iter()
+        .filter(|u| u.class == "ACLineSegment")
+    {
+        let actual = parsed
+            .untyped_objects()
+            .iter()
+            .find(|u| u.name == source_line.name && u.class == source_line.class)
+            .unwrap();
+        assert_eq!(source_line.props, actual.props);
+    }
+    net.untyped_objects_mut().retain(|u| u.name != "s601");
+    // A connectivity node with the same name cannot supply the missing spacing.
+    net.buses_mut()
+        .push(powerio_dist::DistBus::new("s601", vec!["1".into()]));
+    let error = powerio_dist::emit(
+        &powerio_core::PioModule::new(net),
+        DistTargetFormat::RavensJson,
+        powerio_core::Destination::memory("out").unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("missing native dependency"));
 }

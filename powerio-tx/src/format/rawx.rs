@@ -2671,13 +2671,21 @@ fn apply_detailed_equipment_ids(
         }
     }
 
+    // A two winding transformer states its retained id as the source spelled
+    // it only where the RAW allocation kept that id. A record the allocation
+    // renumbered, because another record on its bus pair already holds the
+    // id, keeps its allocated id, so RAW and RAWX state the same circuits.
+    let circuit_ids = super::psse::branch_circuit_ids(net, &mut 0);
     let mut row = 0usize;
-    for transformer in net
+    for (index, transformer) in net
         .branches()
         .iter()
-        .filter(|branch| branch.is_transformer())
+        .enumerate()
+        .filter(|(_, branch)| !super::psse::writes_as_branch_record(branch))
     {
-        if let Some(id) = source_id("transformer", transformer.uid.as_deref()) {
+        if let Some(id) = source_id("transformer", transformer.uid.as_deref())
+            && super::psse::keeps_retained_circuit_id(&circuit_ids[index], &id)
+        {
             replace_table_string(network, "transformer", row, "ckt", &id)?;
         }
         row += 1;
@@ -2833,11 +2841,18 @@ fn output_equipment_keys(
         for (row, branch) in table.rows.iter().zip(
             net.branches()
                 .iter()
-                .filter(|branch| !branch.is_transformer()),
+                .filter(|branch| super::psse::writes_as_branch_record(branch)),
         ) {
+            // A unit ratio transformer written as an AC line row is still a
+            // transformer to anything that names it by that component type.
+            let component_types: &[&str] = if branch.is_transformer() {
+                &["branch", "transformer"]
+            } else {
+                &["branch"]
+            };
             insert_output_equipment_key(
                 &mut keys,
-                &["branch"],
+                component_types,
                 branch.uid.as_deref(),
                 &table_equipment_key(&table, row, "B", "ckt", &["ibus", "jbus"])?,
             )?;
@@ -2848,7 +2863,7 @@ fn output_equipment_keys(
         for branch in net
             .branches()
             .iter()
-            .filter(|branch| branch.is_transformer())
+            .filter(|branch| !super::psse::writes_as_branch_record(branch))
         {
             if let Some(row) = rows.next() {
                 insert_output_equipment_key(
@@ -4653,6 +4668,112 @@ mod tests {
                 .lines()
                 .iter()
                 .all(|line| !line.contains("outside the typed balanced calculation view"))
+        );
+    }
+
+    /// The `(ibus, jbus, ckt)` of every AC line row and two winding
+    /// transformer row of an emitted RAWX document.
+    fn branch_circuits(root: &Value) -> Vec<(&'static str, u64, u64, String)> {
+        let mut circuits = Vec::new();
+        for (name, table) in [("acline", "acline"), ("transformer", "transformer")] {
+            let table = &root["network"][table];
+            let fields = table["fields"].as_array().unwrap();
+            let column = |field: &str| fields.iter().position(|value| value == field).unwrap();
+            let kbus = fields.iter().position(|value| value == "kbus");
+            for row in table["data"].as_array().unwrap() {
+                if kbus.is_some_and(|kbus| row[kbus].as_u64().unwrap_or(0) != 0) {
+                    continue;
+                }
+                circuits.push((
+                    name,
+                    row[column("ibus")].as_u64().unwrap(),
+                    row[column("jbus")].as_u64().unwrap(),
+                    row[column("ckt")].as_str().unwrap().trim().to_owned(),
+                ));
+            }
+        }
+        circuits
+    }
+
+    /// The fixture's two winding transformer row, with its uid.
+    fn two_winding(net: &BalancedNetwork) -> (usize, String) {
+        let index = net
+            .branches()
+            .iter()
+            .position(crate::network::Branch::is_transformer)
+            .expect("the fixture states a two winding transformer");
+        let uid = net.branches()[index]
+            .uid
+            .clone()
+            .expect("the transformer has a uid");
+        (index, uid)
+    }
+
+    #[test]
+    fn a_retained_transformer_id_another_record_holds_is_not_restated() {
+        // The transformer between buses 1 and 2 retains circuit '1' only
+        // through its detailed source, and a line on the same pair retains
+        // '1' too. The line is written first and keeps it, so the transformer
+        // takes '2' in RAW, and RAWX must not write the retained '1' back
+        // over it.
+        let mut net =
+            parse_rawx_source(TRANSFORMERS_AND_SWITCH, None, &mut Diagnostics::new()).unwrap();
+        let (index, uid) = two_winding(&net);
+        net.branches_mut()[index].extras.remove("id");
+        let detailed = std::sync::Arc::make_mut(net.detailed_connectivity_mut().as_mut().unwrap());
+        detailed
+            .component_metadata
+            .iter_mut()
+            .find(|metadata| {
+                metadata.component.component_type() == "transformer"
+                    && metadata.component.local_id() == uid
+            })
+            .expect("the transformer has detailed metadata")
+            .properties
+            .insert("psse_eqid".into(), "1".into());
+        let mut line = crate::network::Branch::new(BusId(1), BusId(2), 0.01, 0.1);
+        line.extras.insert("id".into(), Value::from("1"));
+        net.branches_mut().push(line);
+
+        let root: Value = serde_json::from_str(&write_rawx(&net).unwrap().text).unwrap();
+        let circuits = branch_circuits(&root);
+        assert_eq!(
+            circuits,
+            [
+                ("acline", 1, 2, "1".to_owned()),
+                ("transformer", 1, 2, "2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_unit_ratio_transformer_written_as_an_ac_line_keeps_its_terminals() {
+        // A tap of exactly 1, no shift, no control, and charging at the to
+        // end: the writer states the transformer as an AC line row, and its
+        // detailed terminals must name that row.
+        let mut net =
+            parse_rawx_source(TRANSFORMERS_AND_SWITCH, None, &mut Diagnostics::new()).unwrap();
+        let (index, _) = two_winding(&net);
+        let branch = &mut net.branches_mut()[index];
+        branch.tap = 1.0;
+        branch.shift = 0.0;
+        branch.control = None;
+        branch.charging = Some(crate::network::BranchCharging::new(0.0, 0.01, 0.0, 0.01));
+        assert!(crate::format::psse::writes_as_branch_record(branch));
+
+        let root: Value = serde_json::from_str(&write_rawx(&net).unwrap().text).unwrap();
+        let circuits = branch_circuits(&root);
+        assert_eq!(circuits, [("acline", 1, 2, "T1".to_owned())]);
+        let terminals: Vec<&Value> = root["network"]["subterm"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[3] == "T1")
+            .collect();
+        assert_eq!(terminals.len(), 2, "{terminals:?}");
+        assert!(
+            terminals.iter().all(|row| row[2] == "B"),
+            "the terminals name the AC line row: {terminals:?}"
         );
     }
 

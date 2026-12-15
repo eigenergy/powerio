@@ -840,7 +840,7 @@ impl Reader<'_> {
                 );
                 self.net.line_codes_mut().push(lc);
                 self.diagnostics.push(&C::READ_PMD_VALUE_INLINED, format!(
-                    "line {name}: inline impedance materialized as linecode {lc_name}; the PMD writer re-inlines it"
+                    "line {name} stores impedance on its line record. PowerIO keeps the values in line code {lc_name} and writes them back on the line when exporting PMD"
                 ));
                 extras.insert("pmd_inline".into(), Value::Bool(true));
                 linecode = lc_name;

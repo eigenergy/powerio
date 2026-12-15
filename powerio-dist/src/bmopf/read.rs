@@ -591,7 +591,10 @@ fn report_non_numeric_fields(doc: &Map<String, Value>, diags: &mut crate::collec
     // descends into and for a field it reports, never for a sound leaf.
     fn walk(obj: &Map<String, Value>, path: &str, diags: &mut crate::collect::Diagnostics) {
         for (key, value) in obj {
-            if key == "extras" || (key == "provenance" && path == "/meta") {
+            if key == "extras"
+                || (key == "time_series" && path.starts_with("/load/"))
+                || (key == "provenance" && path == "/meta")
+            {
                 continue;
             }
             if is_numeric_field(key) {
@@ -988,10 +991,16 @@ impl Reader<'_> {
                         .insert("bmopf_meta".into(), Value::Object(items.clone()));
                 }
                 other => {
-                    self.diagnostics.push(
-                        &C::READ_BMOPF_RETAINED_SOURCE_ONLY,
-                        format!("top level `{other}` has no typed PowerIO representation; kept as named JSON data"),
-                    );
+                    if other != "time_series"
+                        || !items
+                            .values()
+                            .all(crate::load_shape::representable_bmopf_series)
+                    {
+                        self.diagnostics.push(
+                            &C::READ_BMOPF_RETAINED_SOURCE_ONLY,
+                            format!("top level `{other}` has no typed PowerIO representation; kept as named JSON data"),
+                        );
+                    }
                     for (name, v) in items {
                         self.net.untyped_objects_mut().push(UntypedObject {
                             class: other.to_string(),
@@ -1742,6 +1751,7 @@ impl Reader<'_> {
         for (name, v) in items {
             let Value::Object(o) = v else { continue };
             let known = [
+                "time_series",
                 "p_nom",
                 "q_nom",
                 "bus",
@@ -1806,13 +1816,19 @@ impl Reader<'_> {
                 p_nom: floats(o.get("p_nom")).unwrap_or_default(),
                 q_nom: floats(o.get("q_nom")).unwrap_or_default(),
                 voltage_model,
-                extras: take_extras(
-                    o,
-                    &known,
-                    &format!("load {name}"),
-                    &mut self.diagnostics,
-                    &[],
-                ),
+                extras: {
+                    let mut extras = take_extras(
+                        o,
+                        &known,
+                        &format!("load {name}"),
+                        &mut self.diagnostics,
+                        &[],
+                    );
+                    if let Some(refs) = o.get("time_series") {
+                        extras.insert("time_series".into(), refs.clone());
+                    }
+                    extras
+                },
             });
         }
     }
