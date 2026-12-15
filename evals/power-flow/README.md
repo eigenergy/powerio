@@ -146,6 +146,10 @@ The GitHub Conversion Matrix workflow builds Tellegen at
 check out that commit and run `cargo build --locked -p tellegen-cli` from its
 repository, then point `TELLEGEN` at the resulting executable.
 
+Each invocation keeps its converted files and solver inputs in a fresh
+`run-*` subdirectory. The report files at the output root describe the
+latest completed run. Pass `--previous` to regenerate `changes.json`.
+
 Open `target/power-flow-report/matrix.md` for the matrix. The detailed
 `report.json` includes the numerical differences, changed grid fields, input
 hashes, and conversion warnings. `solutions.json` records the measured values.

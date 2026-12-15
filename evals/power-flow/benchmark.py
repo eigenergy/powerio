@@ -1,14 +1,15 @@
 """Convert each reference case and compare solved AC voltages with the original."""
 
 import argparse
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
-from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from solvers import HERE, ROOT, SOLVERS, solve_many
 
@@ -70,7 +71,7 @@ def input_files(case, path):
 def cli(binary, *args):
     try:
         run = subprocess.run([binary, *args, "--diagnostics-format", "json"],
-                             text=True, capture_output=True, timeout=60)
+                             text=True, capture_output=True, timeout=60, check=False)
     except subprocess.TimeoutExpired:
         return record("conversion_failed", "PowerIO did not finish within 60 seconds", diagnostics=[])
     try:
@@ -201,12 +202,18 @@ def match_labels(source, target, original_ir, element_map):
     # Accept only an exact one-to-one correspondence through stable labels,
     # the writer's element map, or explicitly named buses in both files.
     expected, actual = source["voltage"], target["voltage"]
-    if expected.keys() == actual.keys():
-        return {name: name for name in expected}
+    by_uid = json.loads(element_map.read_text()).get("bus", {}) if element_map else {}
+    identity_map = {name: name for name in expected} if expected.keys() == actual.keys() else None
+    source_ids = source.get("powerio_bus_ids")
+    if not by_uid and identity_map and (not original_ir or not source_ids):
+        return identity_map
     if not original_ir:
         return None
     value = json.loads(original_ir.read_text())["value"]
     original = value["data"]
+    if value["type"] == "powerio.AcOpfSolution":
+        # OPFData's writer maps the network embedded in the solved instance.
+        original = original["instance"]["network"]
     if not isinstance(original, dict) or "buses" not in original:
         return None
     if value["type"] == "powerio.MulticonductorNetwork":
@@ -215,30 +222,44 @@ def match_labels(source, target, original_ir, element_map):
         physical = {f"{bus['id'].lower()}.{terminal}" for bus in original["buses"]
                     for terminal in bus["terminals"] if terminal not in bus["grounded"]}
         return {name: name for name in sorted(physical)} if physical <= expected.keys() & actual.keys() else None
-    by_uid = json.loads(element_map.read_text()).get("bus", {}) if element_map else {}
     result = {}
+    mapped = False
     for bus in original["buses"]:
         labels = {str(bus[key]) for key in ("id", "uid", "name") if bus.get(key)}
-        identity = unique_labels(expected, source.get("aliases", {}), labels)
+        bus_id = str(bus["id"])
+        if source_ids is not None:
+            identity = {name for name in expected if source_ids.get(name) == bus_id}
+        elif bus_id in expected:
+            identity = {bus_id}
+        else:
+            identity = unique_labels(expected, source.get("aliases", {}), labels)
         output = by_uid.get(bus["uid"])
-        if output:
-            other = unique_labels(actual, target.get("aliases", {}), {str(output.get("key"))})
+        if output and output.get("key") is not None:
+            other = unique_labels(actual, target.get("aliases", {}), {str(output["key"])})
+            mapped |= bool(other)
+        elif source_ids and "powerio_bus_ids" in target:
+            other = {name for name in actual if target["powerio_bus_ids"].get(name) == bus_id}
         else:
             other = unique_labels(actual, target.get("aliases", {}), labels)
         if not other and bus.get("name"):
             other = unique_labels(actual, target.get("aliases", {}), {bus["name"].strip()})
         if len(identity) == len(other) == 1:
             result[identity.pop()] = other.pop()
-    return result if result.keys() == expected.keys() and set(result.values()) == actual.keys() else None
+    # Some readers expose only numeric IDs while the writer keys rows by
+    # name. Fall back only when no writer key identifies a solver bus.
+    if not mapped and identity_map and not source_ids:
+        return identity_map
+    return result if (len(result) == len(actual) and result.keys() == expected.keys()
+                      and set(result.values()) == actual.keys()) else None
 
 
 def branch_powers(rows, labels):
     values = {}
     counts = Counter()
-    for a, b, pf, qf, pt, qt in rows:
-        if a not in labels or b not in labels:
+    for start, end, pf, qf, pt, qt in rows:
+        if start not in labels or end not in labels:
             continue
-        a, b = labels[a], labels[b]
+        a, b = labels[start], labels[end]
         key = (a, b) if a <= b else (b, a)
         counts[key] += 1
         values[key] = (pf, qf, pt, qt) if a <= b else (pt, qt, pf, qf)
@@ -616,7 +637,7 @@ def summary_markdown(report, changes):
     lightsim = (cases.get("matpower-case14", {}).get("conversions", {})
                 .get("pandapower-json", {}).get("in_lightsim", {}))
     if value := lightsim.get("metrics", {}).get("voltage_pu"):
-        lines += ["", f"- MATPOWER and LightSim2Grid on the converted case14 — "
+        lines += ["", "- MATPOWER and LightSim2Grid on the converted case14 — "
                   + f"{value['maximum_difference']:.3g} p.u. across {lightsim['nodes_compared']} buses."]
     lines += ["", "— means that quantity was not measured. The full matrix gives all three comparisons for "
               + "every route. The JSON gives each metric, tolerance, solver, and reason for missing coverage."]
@@ -650,16 +671,19 @@ def report_changes(previous, current):
 
         def compare_metrics(case, target, direction, result):
             checks[(case, target, direction, "overall")] = result["status"]
+            if "changed_field_count" in result:
+                checks[(case, target, direction, "changed_fields")] = {
+                    "count": result["changed_field_count"], "fields": result["changed_fields"],
+                }
             if "independent_readers" in result:
                 checks[(case, target, direction, "independent_readers")] = (
                     "agree" if result["independent_readers"] else "not_applicable")
             for metric, reading in result.get("metrics", {}).items():
                 error = reading.get("maximum_difference", reading.get("relative_error"))
-                checks[(case, target, direction, metric)] = (
-                    reading["status"], error, reading.get("branches_compared",
-                                                          reading.get("order", result["nodes_compared"]))
-                    if error is not None else None,
-                )
+                count = reading.get("samples")
+                if error is not None:
+                    count = reading.get("branches_compared", reading.get("order", result.get("nodes_compared")))
+                checks[(case, target, direction, metric)] = (reading["status"], error, count)
 
         for case, spec in report["cases"].items():
             for check in ("recover_original_files", "upstream_companion_comparison", "same_file_in_pmd",
@@ -715,14 +739,20 @@ def measured_differences(report):
                                if value["status"] == "different"}
                 if not differences:
                     continue
+                diagnostics = ["read_original", "write_target", "check_target_data"]
+                if stage != "direct":
+                    diagnostics += ["write_source_format", "check_returned_data"]
+                legs = {"direct": ("check_target_data",), "round_trip": ("check_returned_data",),
+                        "target_vs_return": ("check_target_data", "check_returned_data")}[stage]
+                fields = {leg: pair.get(leg, {}).get("changed_fields", []) for leg in legs}
                 findings.append({
                     "input": name, "output_format": target, "comparison": stage,
                     "independent_readers": result["independent_readers"], "checks": differences,
-                    "diagnostic_codes": sorted({item["code"] for key in ("read_original", "write_target",
-                                                                        "write_source_format", "check_target_data")
+                    "diagnostic_codes": sorted({item["code"] for key in diagnostics
                                                 for item in pair.get(key, case.get(key, {})).get("diagnostics", [])
                                                 if item.get("code")}),
-                    "changed_fields": pair.get("check_target_data", {}).get("changed_fields", []),
+                    "changed_fields": sorted({path for paths in fields.values() for path in paths}),
+                    "changed_fields_by_readback": fields,
                 })
     return findings
 
@@ -763,11 +793,14 @@ def main():
         balanced_options += ["--missing-gen-cost", args.missing_gen_cost]
     if args.default_gen_cost is not None:
         balanced_options += ["--default-gen-cost", args.default_gen_cost]
+    # Never let files from an interrupted run stand in for a failed write.
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=work))
+    previous = json.loads(args.previous.read_text()) if args.previous else None
     with ThreadPoolExecutor(max_workers=4) as pool:
-        measured = list(pool.map(lambda c: prepare_case(binary, c, corpus, work, args.target, balanced_options), selected))
+        measured = list(pool.map(lambda c: prepare_case(binary, c, corpus, run, args.target, balanced_options), selected))
     requests = {key: value for _, subset, _ in measured for key, value in subset.items()}
     print(f"PowerIO prepared {len(requests)} files for external tools", flush=True)
-    solved = solve_many(requests, work)
+    solved = solve_many(requests, run)
     (work / "solutions.json").write_text(json.dumps(solved, allow_nan=False) + "\n")
     report = {"schema": "powerio-ac-power-flow", "version": 1, "git_revision": revision,
               "worktree_dirty": dirty, "powerio_version": version, "tolerances": TOLERANCE,
@@ -826,7 +859,6 @@ def main():
     (work / "matrix.md").write_text(markdown(report) + "\n")
     changes = None
     if args.previous:
-        previous = json.loads(args.previous.read_text())
         if (previous.get("schema"), previous.get("version")) != (report["schema"], report["version"]):
             parser.error("The previous report uses a different schema")
         changes = report_changes(previous, report)

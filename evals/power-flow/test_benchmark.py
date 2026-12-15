@@ -1,7 +1,16 @@
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from benchmark import compare, compare_admittance, compare_target_and_return, json_differences, report_changes
+from benchmark import (
+    compare,
+    compare_admittance,
+    compare_target_and_return,
+    json_differences,
+    report_changes,
+)
 from solvers import ROOT, powsybl, powsybl_run
 
 
@@ -49,6 +58,72 @@ class Comparisons(unittest.TestCase):
         result = compare_target_and_return(pair, converted, self.original)
         self.assertEqual(result["status"], "agree")
         self.assertEqual(result["matched_labels"], {"A": "1", "B": "2"})
+
+    def test_writer_key_permutation_precedes_identical_labels(self):
+        with TemporaryDirectory() as directory:
+            ir, mapping = (Path(directory) / name for name in ("source.json", "map.json"))
+            buses = [{"id": 1, "uid": "a"}, {"id": 2, "uid": "b"}]
+            ir.write_text(json.dumps({"value": {"type": "balanced", "data": {"buses": buses}}}))
+            mapping.write_text(json.dumps({"bus": {"a": {"key": "2"}, "b": {"key": "1"}}}))
+            swapped = solution({"2": [1, 0], "1": [0.99, -1]}, [[0, 0, 2, 0], [1, 1, 1, 0]],
+                               branches=[["2", "1", 2, 1, -1.9, -0.9]])
+            self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "agree")
+            saved = {"type": "powerio.AcOpfSolution", "data": {"instance": {"network": {"buses": buses}}}}
+            ir.write_text(json.dumps({"value": saved}))
+            self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "agree")
+            mapping.write_text(json.dumps({"bus": {"a": {"key": "2"}, "b": {"key": "2"}}}))
+            self.assertEqual(compare(self.original, swapped, ir, mapping)["status"], "not_comparable")
+
+    def test_changed_readback_evidence_even_when_both_statuses_are_different(self):
+        from benchmark import measured_differences
+
+        def report(paths):
+            check = {"status": "different", "independent_readers": True,
+                     "metrics": {"voltage_pu": {"status": "different"}}}
+            cell = dict.fromkeys(("direct", "round_trip", "target_vs_return"), check)
+            for leg, fields in (("target", ["/b"]), ("returned", paths)):
+                cell[f"check_{leg}_data"] = {"status": "different", "changed_field_count": len(fields),
+                                             "changed_fields": fields, "diagnostics": [{"code": leg}]}
+            case = {"input": {}, "source": {}, "conversions": {"matpower": cell}}
+            return {"git_revision": "test", "solvers": [], "tolerances": {}, "cases": {"test": case}}
+
+        current = report(["/x"])
+        changes = report_changes(report(["/r"]), current)["changes"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["after"], {"count": 1, "fields": ["/x"]})
+        self.assertFalse(changes[0]["coverage_reduced"])
+        evidence = {item["comparison"]: item for item in measured_differences(current)}
+        self.assertEqual(evidence["direct"]["diagnostic_codes"], ["target"])
+        self.assertEqual(evidence["round_trip"]["changed_fields"], ["/x"])
+        self.assertIn("returned", evidence["round_trip"]["diagnostic_codes"])
+        self.assertEqual(evidence["target_vs_return"]["changed_fields"], ["/b", "/x"])
+        self.assertEqual(len(evidence["target_vs_return"]["changed_fields_by_readback"]), 2)
+
+    def test_pandapower_source_indices_are_not_ir_bus_ids(self):
+        with TemporaryDirectory() as directory:
+            ir = Path(directory) / "source.json"
+            buses = [{"id": 1, "uid": "a"}, {"id": 2, "uid": "b"}]
+            ir.write_text(json.dumps({"value": {"type": "balanced", "data": {"buses": buses}}}))
+            source = solution({"0": [1, 0], "1": [0.99, -1]}, [[0, 0, 2, 0], [1, 1, 1, 0]],
+                              branches=[["0", "1", 2, 1, -1.9, -0.9]])
+            source["powerio_bus_ids"] = {"0": "1", "1": "2"}
+            direct = compare(source, self.original, ir)
+            self.assertEqual(direct["matched_labels"], {"0": "1", "1": "2"})
+            self.assertEqual(direct["status"], "agree")
+            self.assertEqual(compare(source, source, ir)["status"], "agree")
+
+    def test_lost_nominal_samples_reduce_coverage_even_if_schedules_agree(self):
+        def report(samples):
+            result = {"status": "agree", "metrics": {"schedule_samples": {"status": "agree", "samples": samples}}}
+            cell = {"direct": result}
+            case = {"input": {}, "source": {}, "conversions": {"bmopf-json": cell}}
+            return {"git_revision": "test", "solvers": [], "tolerances": {}, "cases": {"test": case}}
+
+        changes = report_changes(report(30), report(0))["changes"]
+        self.assertEqual(len(changes), 1)
+        self.assertTrue(changes[0]["coverage_reduced"])
+        self.assertEqual(changes[0]["before"], ("agree", None, 30))
+        self.assertEqual(changes[0]["after"], ("agree", None, 0))
 
     def test_zero_reference_admittance_has_no_relative_error(self):
         empty = solution({"1": [1, 0]}, [])
