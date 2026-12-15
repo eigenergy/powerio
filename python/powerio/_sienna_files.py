@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ._hdf5 import checked_objects
+
 KEY = "org.eigenergy.powerio.sienna.arrays"
 MAX_BYTES = 64 << 20
 MAX_ITEMS = 4096
@@ -74,35 +76,19 @@ def _read_hdf(data: bytes) -> str:
     """The companion's array records as JSON text, serialized once."""
     import h5py
     total = 0
-    records = []
+    records: list[dict[str, Any]] = []
     with h5py.File(io.BytesIO(data), "r") as store:
-        seen = set()
-        def visit(group, path):
-            nonlocal total
-            address = h5py.h5o.get_info(group.id).addr
-            if address in seen:
-                raise ValueError("HDF5 aliases and cycles are unsupported")
-            seen.add(address)
+        for path, group, size in checked_objects(store, minimum_width=1, check_name=_name):
+            if len(records) >= MAX_ITEMS:
+                raise ValueError("Sienna companion exceeds acquisition limits")
             attrs = {key: _array(value) for key, value in group.attrs.items()}
-            total += sum(_decode(v).nbytes for v in attrs.values())
+            total += size + sum(_decode(v).nbytes for v in attrs.values())
+            if total > MAX_BYTES:
+                raise ValueError("Expanded HDF5 arrays exceed the 64 MiB limit")
             record = {"path": path, "attributes": attrs}
             if isinstance(group, h5py.Dataset):
-                if group.is_virtual or group.external:
-                    raise ValueError("External HDF5 data is unsupported")
-                total += group.size * max(group.dtype.itemsize, 1)
-                if total > MAX_BYTES:
-                    raise ValueError("Expanded HDF5 arrays exceed the 64 MiB limit")
                 record["array"] = _array(group[()])
             records.append(record)
-            if len(records) > MAX_ITEMS or total > MAX_BYTES:
-                raise ValueError("Sienna companion exceeds acquisition limits")
-            if isinstance(group, h5py.Group):
-                for name in group:
-                    _name(name)
-                    if not isinstance(group.get(name, getlink=True), h5py.HardLink):
-                        raise ValueError("HDF5 external and soft links are unsupported")
-                    visit(group[name], f"{path}/{name}" if path else name)
-        visit(store, "")
     text = json.dumps(records)
     if len(text.encode()) > MAX_BYTES:
         raise ValueError("Structured HDF5 arrays exceed the 64 MiB limit")

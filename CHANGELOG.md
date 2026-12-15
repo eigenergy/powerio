@@ -105,6 +105,9 @@
   and the IEEE 13-bus OpenDSS feeder in their original formats
   ([#957](https://github.com/eigenergy/powerio/issues/957)).
 
+- The Python Sienna and PyPSA file readers share HDF5 link and storage checks
+  and report unsupported null datasets before loading their contents (#918).
+
 ## 0.12.5
 
 - Surge JSON output gives parallel branches distinct circuits. Every branch
