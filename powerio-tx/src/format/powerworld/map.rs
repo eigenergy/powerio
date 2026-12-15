@@ -513,6 +513,9 @@ fn drop_unknown_regulated_buses(
     generators: &mut [Generator],
     warnings: &mut Diagnostics,
 ) {
+    if !generators.iter().any(|g| g.regulated_bus.is_some()) {
+        return;
+    }
     let known: std::collections::HashSet<BusId> = buses.iter().map(|b| b.id).collect();
     for (index, g) in generators.iter_mut().enumerate() {
         let Some(regulated) = g.regulated_bus.filter(|b| !known.contains(b)) else {
@@ -522,7 +525,7 @@ fn drop_unknown_regulated_buses(
             &codes::READ_POWERWORLD_REFERENCE_DROPPED,
             format!(
                 "PowerWorld .aux Gen record {} at bus {}: GenRegNum names bus {regulated}, \
-                 which the case does not declare; the machine reads as regulating its own bus",
+                 which the case does not declare. The voltage target defaults to its terminal bus",
                 index + 1,
                 g.bus
             ),
@@ -532,14 +535,14 @@ fn drop_unknown_regulated_buses(
 }
 
 /// PowerWorld stores no PV/PQ bus type; it follows from the machines. A bus
-/// with an in-service generator regulates voltage (PV) unless it is the slack.
+/// with an in-service generator on AVR is PV unless it is the slack.
 /// Only buses left at the PQ default are promoted, so an explicit `BusCat`
 /// from our own writer is never overridden.
 pub(super) fn derive_bus_kinds(buses: &mut [Bus], generators: &[Generator]) {
     use std::collections::HashSet;
     let gen_buses: HashSet<BusId> = generators
         .iter()
-        .filter(|g| g.in_service)
+        .filter(|g| g.in_service && g.voltage_regulation_on)
         .map(|g| g.bus)
         .collect();
     for b in buses {
@@ -706,15 +709,27 @@ fn read_shunt(r: &Row, bus_labels: &HashMap<&str, BusId>) -> Result<Shunt> {
 }
 
 // `Generator` has no extras map (a deliberate parse-performance decision; see
-// the `GenCaps` doc), so GenID and the regulation fields other than the
-// regulated bus are not retained on the typed model. They stay reachable
-// through the generic layer and survive aux → aux via the retained source.
+// the GenCaps doc). GenID and additional controls such as GenRMPCT stay
+// reachable through the generic layer and survive via the retained source.
 fn read_gen(r: &Row, bus_labels: &HashMap<&str, BusId>) -> Result<Generator> {
     let bus = bus_ref(r, &["BusNum"], &["BusName_NomVolt"], bus_labels)?;
     // The regulated bus equals the terminal bus unless the machine regulates
     // a remote bus, and the model states only the remote case. Absent, empty,
     // and zero (no PowerWorld bus is numbered zero) regulate the terminal bus.
     let regulated = uid_alias(r, GEN_REG_NUM)?;
+    // The configured target survives even with automatic regulation off.
+    // Missing AVR fields retain the balanced generator's enabled default.
+    let voltage_regulation_on = match first(r, &["GenAVRAble", "AVRAble"]) {
+        None => true,
+        Some(value) if value.eq_ignore_ascii_case("YES") || value == "1" => true,
+        Some(value) if value.eq_ignore_ascii_case("NO") || value == "0" => false,
+        Some(value) => {
+            return Err(Error::FormatRead {
+                format: FMT,
+                message: format!("invalid GenAVRAble value {value:?}, expected YES or NO"),
+            });
+        }
+    };
     Ok(Generator {
         bus,
         energy_source: GeneratorEnergySource::default(),
@@ -731,7 +746,7 @@ fn read_gen(r: &Row, bus_labels: &HashMap<&str, BusId>) -> Result<Generator> {
         in_service: on_alias(r, &["GenStatus", "Status"])?,
         cost: read_gen_cost(r)?,
         caps: Default::default(),
-        voltage_regulation_on: true,
+        voltage_regulation_on,
         regulating_terminal: None,
         regulated_bus: (regulated != 0 && regulated != bus.0).then_some(BusId(regulated)),
         active_power_control: None,

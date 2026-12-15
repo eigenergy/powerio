@@ -125,7 +125,9 @@ Counts that survived the baseline: 200 buses, 49 generators, 160 loads,
   carries the sum at nominal voltage; nonzero I/Z components are kept in
   extras under their PowerWorld field names.
 - PowerWorld stores no PV/PQ type: `BusSlack` marks the reference and PV is
-  derived from in service generators. `BusVoltLim` is a YES/NO monitoring
+  derived from in-service generators with AVR enabled. The AUX reader
+  preserves a disabled `GenAVRAble` separately from the configured target.
+  Missing AVR values default to enabled. `BusVoltLim` is a YES/NO monitoring
   toggle, never a number; per rating set limits live in
   `BusVoltLimHigh:n`/`BusVoltLimLow:n` (empty in the ACTIVSg exports).
 - Branch identity (circuit ID, device type) and substation coordinates ride
@@ -133,7 +135,7 @@ Counts that survived the baseline: 200 buses, 49 generators, 160 loads,
   `BranchDeviceType`, `Latitude:1`, ...), so the aux writer reproduces them
   and writers for other file types report them as extras.
 - Generator has no extras map (a deliberate performance decision), so GenID
-  and the regulation fields other than the regulated bus are reachable only
+  and additional controls such as GenRMPCT are reachable only
   through the generic layer. The regulated bus (`GenRegNum`, `RegBusNum` in
   the concise vocabulary) maps to `regulated_bus` when it differs from the
   terminal bus; absent, empty, or zero, the machine regulates its own bus.
@@ -515,7 +517,7 @@ Every save decodes every machine onto the terminal bus and with the status
 `GetParametersMultipleElement` reports. The 13 bus 508 save above, written
 by Simulator 21 (2020 build), has one remote regulator; its PSS/E export,
 from the same Simulator, puts the machine on bus 5 with `IREG` 6, and the
-decode reads it on bus 5 (the earlier model read bus 6).
+decode places it on bus 5 with regulated bus 6.
 
 Some writers of this era follow the f32 block with the same status tail the
 2021 era regulated record carries: a zero byte at block +32, the status byte
@@ -789,7 +791,7 @@ rejected, out of scope.
 | case14_v483.pwb | vendored (Simulator 24 `PWB20` save, cut) | 483 | 0x06/0x07 | case14.m; Simulator's own field values | decoded, parity on every quantity including three remote regulators' terminal and regulated buses | 14 buses, 20 branches |
 | case14_v338.pwb, case14_v368.pwb, case14_v425.pwb, case14_v508.pwb, case14_v537.pwb | vendored (Simulator 24 `PWB17`, `PWB18`, `PWB19`, `PWB21`, `PWB22` saves, cut) | 338, 368, 425, 508, 537 | 0x06/0x07 | case14.m; Simulator's own field values | decoded, parity on every quantity including three remote regulators' terminal and regulated buses (older generator reader); the same records as case14_v577.pwb | 14 buses, 20 branches |
 | Simulator 24 saves of three remote regulator cases (two case14 variants, case118) | local only (generated) | 338, 368, 425, 483, 508, 537, 554, 577 | 0x06/0x07 | Simulator's own Gen field values through SimAuto | decoded; every machine on its terminal bus with its status, including open remote regulators and two character IDs; the same records in all eight layouts | 14 and 118 buses |
-| 13 bus case saved by Simulator 21 | local only | 508 | 0x3026-0x3067 | its PSS/E export from the same Simulator | decoded; generator terminal and regulated buses match the export's, including its one remote regulator (bus 5 regulating 6) | 13 buses, 19 branches |
+| 13 bus case saved by Simulator 21 | local only | 508 | 0x3026-0x3067 | its PSS/E export from the same Simulator | decoded; generator terminal buses match the export's, including its one remote regulator | 13 buses, 19 branches |
 | Simulator 24 saves of case9, case14, case30, case57, case118, case2869pegase, ACTIVSg200 | local only (generated) | 577, 554, 508, 483 | 0x06/0x07 | Simulator's own field values through SimAuto | decoded, parity on every quantity except pegase shunt G and phase shift (undecoded) and the open ACTIVSg200 machines' reported output | up to 2869 buses, 4582 branches |
 | Simulator 24 `PWB17`/`PWB18`/`PWB19`/`PWB22` saves of case2869pegase and the remote regulator case14 | local only (generated) | 338, 368, 425, 537 | 0x06/0x07 | the 554 save of the same case | decoded, same records as the 554 save | up to 2869 buses, 4582 branches |
 | Simulator 24 `PWB16` saves | local only (generated) | 305 | — | — | rejected: header constant | |

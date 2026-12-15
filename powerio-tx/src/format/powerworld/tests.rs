@@ -505,8 +505,8 @@ fn an_unknown_gen_reg_num_is_dropped_with_a_warning() {
 #[test]
 fn gen_reg_num_survives_aux_to_aux_through_the_typed_model() {
     let src = "DATA (Bus, [BusNum])\n{\n1\n2\n3\n}\n\
-         DATA (Gen, [BusNum, GenID, GenStatus, GenMW, GenVoltSet, GenRegNum, GenCostModel, GenFuelCost, GenFixedCost, GenIOB, GenIOC, GenIOD])\n\
-         {\n1 \"1\" \"Closed\" 50 1.02 3 \"Cubic\" 2 10 20 0.5 0\n2 \"1\" \"Open\" 30 1.01 2 \"Cubic\" 1 0 15 0 0\n}\n";
+         DATA (Gen, [BusNum, GenID, GenStatus, GenAVRAble, GenMW, GenVoltSet, GenRegNum, GenCostModel, GenFuelCost, GenFixedCost, GenIOB, GenIOC, GenIOD])\n\
+         {\n1 \"1\" \"Closed\" \"YES\" 50 1.02 3 \"Cubic\" 2 10 20 0.5 0\n2 \"1\" \"Open\" \"NO\" 30 1.01 2 \"Cubic\" 1 0 15 0 0\n}\n";
     let net = parse_powerworld(src).unwrap();
     assert_eq!(regulated_buses(&net), [Some(3), None]);
     let out = write_powerworld(&net);
@@ -533,6 +533,38 @@ fn gen_reg_num_survives_aux_to_aux_through_the_typed_model() {
     .unwrap();
     let out = write_powerworld(&local);
     assert!(!out.text.contains("GenRegNum"), "{}", out.text);
+}
+
+/// An explicit AVR setting and the configured target are independent.
+#[test]
+fn disabled_avr_keeps_its_target_without_promoting_a_pq_bus() {
+    use crate::network::BusType;
+
+    let src = "DATA (Bus, [BusNum])\n{\n1\n2\n3\n}\n\
+        DATA (Gen, [BusNum, GenID, GenAVRAble, GenRegNum])\n\
+        {\n1 \"1\" \"NO \" 3\n2 \"1\" \"YES\" 1\n2 \"2\" \"NO\" 3\n}\n";
+    let net = parse_powerworld(src).unwrap();
+    assert_eq!(net.buses()[0].kind, BusType::Pq);
+    assert_eq!(net.buses()[1].kind, BusType::Pv);
+    assert_eq!(regulated_buses(&net), [Some(3), Some(1), Some(3)]);
+    let out = write_powerworld(&net).text;
+    assert_eq!(
+        written_column(&out, "Gen", "GenAVRAble"),
+        ["NO", "YES", "NO"]
+    );
+    assert_eq!(written_column(&out, "Gen", "GenID"), ["1", "1", "2"]);
+    assert_eq!(written_column(&out, "Gen", "GenRegNum"), ["3", "1", "3"]);
+    assert_eq!(
+        parse_powerworld(&out).unwrap().generators(),
+        net.generators()
+    );
+    let bad = src.replace("\"NO \"", "\"unknown\"");
+    assert!(
+        parse_powerworld(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("GenAVRAble")
+    );
 }
 
 // ---- Writing what Simulator loads --------------------------------------------

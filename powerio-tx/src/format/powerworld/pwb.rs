@@ -50,6 +50,9 @@
 //!   Simulator 24 saves of case2869pegase put the shift right after the tap
 //!   (FORMAT.md), but the older corpus has no nonzero phase to confirm the
 //!   slot against, so the decode waits for that check.
+//! - Remote regulation: every generator reader places the machine on its
+//!   terminal bus and requires the regulated bus to be a known bus, but the
+//!   AVR enable flag is undecoded and retains its enabled default.
 //! - The slack designation is not stored in the bus record; buses read as
 //!   PQ/PV (from the generators) and no bus is marked `Ref`.
 //! - The system MVA base is not decoded; per unit values are converted with
