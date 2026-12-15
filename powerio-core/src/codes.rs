@@ -68,6 +68,11 @@ crate::diagnostic_codes! {
         "a time point duration has an invalid nanosecond remainder", category = Data;
     VALIDATE_TIME_SERIES_SHAPE = "VALIDATE.TIME_SERIES.SHAPE", Error,
         "time point and value counts differ", category = Data;
+    VALIDATE_SIMULATION_TIME_INVALID = "VALIDATE.SIMULATION_TIME.INVALID", Error,
+        "a simulation instant or step duration is negative, nonfinite, or out of range",
+        category = Data;
+    VALIDATE_SIMULATION_TIME_OVERFLOW = "VALIDATE.SIMULATION_TIME.OVERFLOW", Error,
+        "advancing simulation time overflows the representable instant range", category = Data;
 
     VALIDATE_SCENARIO_INVALID_ID = "VALIDATE.SCENARIO.INVALID_ID", Error,
         "a scenario identity is empty, contains NUL, or exceeds its bound", category = Data;
@@ -98,6 +103,12 @@ crate::diagnostic_codes! {
         "a complete staged output could not be moved into place", category = Io;
     EMIT_IO_CLEANUP = "EMIT.IO.CLEANUP", Error,
         "an incomplete output staging path could not be removed", category = Io;
+    EMIT_ELEMENT_MAP_DUPLICATE_ROW = "EMIT.ELEMENT_MAP.DUPLICATE_ROW", Error,
+        "a writer recorded two elements for one written row or row key", category = Output;
+    EMIT_ELEMENT_MAP_DUPLICATE_UID = "EMIT.ELEMENT_MAP.DUPLICATE_UID", Warning,
+        "two elements of one kind share a uid, so the emission returns no element map";
+    EMIT_ELEMENT_MAP_UNMAPPED = "EMIT.ELEMENT_MAP.UNMAPPED", Warning,
+        "the target wrote no row for an element, so its element map entry is null";
 }
 
 pub use ALL as CORE_DIAGNOSTIC_CODES;

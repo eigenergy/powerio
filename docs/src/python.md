@@ -16,6 +16,7 @@ pip install 'powerio[gridfm]'   # Polars
 pip install 'powerio[all]'      # the three above
 pip install 'powerio[pandas]'   # pandas and PyArrow tables, Python 3.10 or later
 pip install 'powerio[mcp]'      # the MCP server, Python 3.10 or later
+pip install 'powerio[simauto]'  # pywin32, for writing PowerWorld .pwb on Windows
 ```
 
 Importing `powerio` and calling `parse`, `emit`, `serialize`, or `deserialize`
@@ -94,6 +95,21 @@ dictionaries, and `powerio.diagnostic_record` turns one. Each record keeps
 `suggested_action`, `related`, `details`, and `spans` when the diagnostic
 carries them.
 
+A module also carries extensions: JSON values under namespaced keys such as
+`org.eigenergy.powerio.sienna`, which PowerIO IR serializes alongside the
+value. `module.extension_keys` lists the namespaces, `module.extension(key)`
+decodes one value (or returns `None`), and `module.with_extension(key, value)`
+returns a copy carrying `value` under `key`. None of the three serializes the
+typed value, so adding a companion record to a large network costs the record,
+not the network.
+
+```python
+tagged = module.with_extension("org.example.audit", {"reviewed": True})
+assert "org.example.audit" in tagged.extension_keys
+assert tagged.extension("org.example.audit") == {"reviewed": True}
+assert module.extension("org.example.audit") is None   # the original is unchanged
+```
+
 The value classes are `BalancedNetwork`, `dist.MulticonductorNetwork`,
 `OperatingPoint`, `TimeSeries`, `ScenarioSet`, `GeoLayer`, `ContingencySet`,
 `SubsystemSet`, `MonitoredSet`, the PF, OPF, and SCUC instances and solutions,
@@ -118,6 +134,35 @@ An `EmitResult` has the artifacts (one `Artifact` per produced file, with its
 commit), the layout, the fidelity, and the emission diagnostics. `result.text`
 is the UTF-8 memory artifact when there is a single one, and `None` otherwise.
 
+`result.id_map` says which written row each bus, branch, and generator became,
+so results another tool reports per row can be joined back to element `uid`s:
+
+```python
+result = powerio.emit(module, "surge-json")
+result.id_map["branch"]["10-20-2"]
+# {'table': 'branches', 'index': 1, 'flip': False}
+result.id_map["gen"]["bus-10"]
+# {'table': 'generators', 'index': 0, 'key': 'gen_10_1'}
+```
+
+It is a `dict` with `"format"`, `"powerio"` (the release that wrote it), and a
+`"bus"`, `"branch"`, and `"gen"` section, each mapping every element `uid` in
+module order to its row: `table` is the target's table, `index` the 0-based
+row position in that table as written, `key` the target's own name for the row
+when it has one (always a string), and `flip`, on branches only, is true when
+the row's first end is the element's `to` bus. An element the target writes no
+row for maps to `None`, with an `EMIT.ELEMENT_MAP.UNMAPPED` diagnostic. Rows a
+writer adds with no element behind them are absent. The `matpower`, `psse`,
+`pandapower-json`, `pypsa-csv`, `surge-json`, `egret-json`, and
+`powersystems-json` writers record maps, and `serialize` returns the identity
+map over the IR network's `buses`, `branches`, and `generators`. `id_map` is
+`None` for other targets and when the emission returned the retained source
+bytes (an unchanged module emitted to its own format runs no writer, and its
+source's row order is not known in general). Python calls it `id_map`; Rust
+and C call the same JSON the element map. Look egret and pandapower rows up
+by `key` rather than `index`; [Element maps](format-fidelity.md#element-maps)
+gives each target's tables, indices, and keys.
+
 PowerIO IR has its own pair of functions:
 
 ```python
@@ -126,11 +171,45 @@ powerio.serialize(module, "case.pio.json")
 same_module = powerio.deserialize(ir.artifacts[0].data)
 ```
 
-The IR header is `"schema": "pio-ir"` with the integer `"version": 2`, and
-`powerio.versions()["powerio_ir"]` reports both. The producer record gives
-`powerio.__version__` separately. `deserialize` refuses a document whose schema
-or version it does not support and reports what it found. PowerIO IR is not a
+The IR header is `"schema": "pio-ir"` with a `"version"` that names the
+release whose schema the document follows, such as `"0.12.0"`, and
+`powerio.versions()["powerio_ir"]` reports both. The producer record names the
+software that wrote the document separately. `deserialize` reads the documents
+of its own release series and the `"version": 2` documents 0.11 wrote; it
+refuses any other schema or version and reports what it found. PowerIO IR is not a
 grid exchange format, so it does not appear in format discovery.
+
+### PowerWorld binary cases
+
+PowerWorld does not publish the `.pwb` layout, so `emit` does not write it.
+On Windows with PowerWorld Simulator and its SimAuto add-on,
+`powerio.powerworld.write_pwb` writes one through Simulator: it emits the
+module as PowerWorld `.aux`, has Simulator load that text into a new case,
+and has Simulator save the binary case.
+
+```bash
+pip install 'powerio[simauto]'   # pywin32, Windows only
+```
+
+```python
+from powerio import powerworld
+
+result = powerworld.write_pwb(module, "case.pwb")
+result = powerworld.write_pwb(module, "case23.pwb", version=23)  # Simulator 23 layout
+```
+
+The destination is a path, a binary file object, or `None` for an in-memory
+artifact, as with `emit`. The result's diagnostics are the `.aux` emission's,
+and its fidelity is `canonical`. If Simulator's message log reports a field it
+does not define or an object it could not create, nothing is written and
+`powerworld.SimAutoError` (code `BIND.PY.SIMAUTO`) lists those log lines.
+Without `simauto=`, each call starts a SimAuto server and stops it afterward.
+Pass a running pywin32 `pwrworld.SimulatorAuto` dispatch, or an ESA `SAW`, to
+reuse it; its open case is replaced by the written case, which stays open.
+`version=None` saves the running Simulator's own layout. PowerIO's `.pwb`
+reader decodes the Simulator 21 and 23 layouts (`version=21` and `version=23`)
+but not yet Simulator 24's, so pass one of those to read the file back with
+`powerio.parse`.
 
 ## PSS/E contingency analysis files
 
@@ -333,7 +412,6 @@ emit `solved_network()` to write the solved case.
 | `features()` | which build features the installed extension carries |
 | `versions()` | the release, the PowerIO IR identity, and the BMOPF schema version |
 | `parse_geo(text, name_hint=None)` | a geographic layer in canonical form with its diagnostics |
-| `parse_display(path, format=None)` | the raw PowerWorld `.pwd` display record as `DisplayData`; kept only for 0.11 compatibility and removed in 0.12, so use `parse`, which returns a `GeoLayer` |
 | `from_ppc(ppc)` | a `BalancedNetwork` from a pandapower or PYPOWER case dictionary |
 | `PioModule.from_value(value)` | a module around a value built in Python |
 | `diagnostic_record(diagnostic)` | one diagnostic as a JSON-ready dictionary |
@@ -352,6 +430,9 @@ have a stable diagnostic code, so branch on `.code` rather than on the rendered
 message. A Rust panic inside the extension raises `PowerIOError` with code
 `BIND.PY.PANIC` instead of `pyo3_runtime.PanicException`, and the module is
 left unchanged, because each mutation is built in full before it is installed.
+`powerio.powerworld.SimAutoError`, raised when PowerWorld Simulator is absent or
+refuses a step of a `.pwb` write, also derives from `PowerIOError`, with code
+`BIND.PY.SIMAUTO`.
 
 ## MCP server
 
@@ -366,3 +447,10 @@ settings `POWERIO_MCP_ROOT` and `POWERIO_MCP_ALLOWED_ROOT` follow it in preceden
 Remote URI schemes are rejected. Host
 approval, request identifiers, timeouts, and cancellation are MCP transport
 concerns and do not touch the PowerIO data.
+
+### Reading a switching solution
+
+An `AcOtsInstance` exposes `branch_order` and `initial_closed` in the same
+order as `AcOtsSolution.branch_closed`. To identify the lines a solver
+switched, compare the two vectors and keep the matching branch IDs.
+`solution.ac_solution` returns the typed AC dispatch on the final topology.

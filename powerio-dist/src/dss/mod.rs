@@ -8,7 +8,8 @@
 pub mod defaults;
 mod emit_project;
 mod frequency;
-mod geometry;
+pub(crate) mod geometry;
+mod growthshape;
 pub mod lex;
 mod line;
 mod line_history;
@@ -20,13 +21,19 @@ pub mod prop;
 pub mod raw;
 pub mod read;
 mod rpn;
+pub mod sim;
 mod solution_mode;
 mod source;
 mod write;
 mod xfmrcode;
 
 pub use lex::{BusSpec, Param, Scanner, Value, VarMap};
-pub use raw::{BusCoord, RawCommand, RawDss, RawObject, RawProp};
+pub use raw::{BusCoord, DssReadLimits, RawCommand, RawDss, RawObject, RawProp};
+pub use sim::{
+    DEFAULT_DSS_COMPATIBILITY_ENGINE, DssExtractedSimulation, DssLoadBinding, DssLoadReactiveSpec,
+    DssLoadStatus, DssShapeClass, DssSimulationImportOptions, DssSimulationMode,
+    extract_dss_simulation,
+};
 
 pub(crate) use emit_project::retained_project;
 #[doc(hidden)]

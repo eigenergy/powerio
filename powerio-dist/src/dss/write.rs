@@ -20,9 +20,10 @@ use crate::convert::{TextEmission, TextSidecar};
 use crate::diagnostics::codes as C;
 use crate::model::{
     ActivePowerReference, ConductorMatrix, Configuration, ControlVoltageReference, DistBus,
-    DistControlProfile, DistIbr, DistLineCode, DistLoad, DistLoadVoltageModel, DistTransformer,
-    DistWinding, DistWindingConn, Extras, IbrPrimeMover, IbrTopology, IbrVoltageAggregation,
-    MulticonductorNetwork, ReactivePowerReference, VoltVarControl, VoltWattControl,
+    DistControlProfile, DistGenerator, DistIbr, DistLineCode, DistLoad, DistLoadVoltageModel,
+    DistTransformer, DistWinding, DistWindingConn, Extras, IbrPrimeMover, IbrTopology,
+    IbrVoltageAggregation, MulticonductorNetwork, ReactivePowerReference, VoltVarControl,
+    VoltWattControl,
 };
 
 use super::read::delta_edges;
@@ -146,14 +147,15 @@ fn emit_renamed(
             .iter()
             .map(|b| (b.id.to_ascii_lowercase(), b.grounded.clone()))
             .collect(),
-        terminals: net
+        nodes: net
             .buses()
             .iter()
-            .map(|b| (b.id.to_ascii_lowercase(), b.terminals.clone()))
+            .map(|b| (b.id.to_ascii_lowercase(), BusNodes::new(b)))
             .collect(),
         kv_estimate: estimate_bus_kv(net),
         terminal_kv: terminal_voltage::estimate(net),
         native_source_line: None,
+        shape_names: BTreeSet::new(),
         native_source_code: None,
     };
     w.network(net);
@@ -173,13 +175,60 @@ struct DssWriter {
     options: DssEmitOptions,
     /// Bus id (lowercase) → perfectly grounded terminal names.
     grounded: BTreeMap<String, Vec<String>>,
-    /// Bus id (lowercase) → ordered terminal names.
-    terminals: BTreeMap<String, Vec<String>>,
+    /// Node assignments shared by every element on a bus.
+    nodes: BTreeMap<String, BusNodes>,
     /// Bus id (lowercase) → phase to neutral voltage estimate, volts.
     kv_estimate: BTreeMap<String, f64>,
     terminal_kv: terminal_voltage::TerminalVoltages,
     native_source_line: Option<String>,
+    shape_names: BTreeSet<String>,
     native_source_code: Option<String>,
+}
+
+#[derive(Default)]
+struct BusNodes {
+    used: BTreeSet<usize>,
+    aliases: BTreeMap<String, NodeAlias>,
+}
+
+struct NodeAlias {
+    number: usize,
+    preferred: usize,
+    reported: bool,
+}
+
+impl BusNodes {
+    fn new(bus: &crate::DistBus) -> Self {
+        let mut nodes = Self {
+            used: bus
+                .terminals
+                .iter()
+                .filter_map(|t| t.parse().ok())
+                .collect(),
+            aliases: BTreeMap::new(),
+        };
+        for (index, terminal) in bus.terminals.iter().enumerate() {
+            if terminal.parse::<u32>().is_ok() || bus.grounded.contains(terminal) {
+                continue;
+            }
+            nodes.assign(terminal, index + 1);
+        }
+        nodes
+    }
+
+    fn assign(&mut self, terminal: &str, preferred: usize) -> &mut NodeAlias {
+        self.aliases.entry(terminal.to_owned()).or_insert_with(|| {
+            let mut node = preferred;
+            while !self.used.insert(node) {
+                node += 1;
+            }
+            NodeAlias {
+                number: node,
+                preferred,
+                reported: false,
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -270,7 +319,7 @@ fn estimate_bus_kv(net: &MulticonductorNetwork) -> BTreeMap<String, f64> {
                 }) {
                     v
                 } else {
-                    v / 3f64.sqrt()
+                    crate::electrical::calc_wye_phase_voltage(v)
                 }
             };
             let known: Option<(usize, f64)> = t
@@ -365,6 +414,17 @@ fn winding_array(
                 let _ = write!(edit, " {scalar_key}={}", num(*v));
             }
         }
+    }
+}
+
+/// Give a part split from one element a name no other record has, adding a
+/// numeric suffix when the first choice is taken.
+fn reserve_part_name(names: &mut BTreeSet<String>, name: &mut String) {
+    let base = name.clone();
+    let mut suffix = 2;
+    while !names.insert(name.to_ascii_lowercase()) {
+        *name = format!("{base}_{suffix}");
+        suffix += 1;
     }
 }
 
@@ -636,10 +696,8 @@ impl DssWriter {
 
     /// `bus.1.2.0` syntax: terminals in the bus's perfectly grounded set
     /// emit as node 0, the inverse of the reader's neutral naming. dss
-    /// nodes are positional integers, so a non numeric terminal name emits
-    /// as its 1 based position on the bus (the element map position when
-    /// the bus does not list it), reported, keeping the conductor structure
-    /// intact across the trip.
+    /// nodes are integers. Each named conductor gets a distinct number
+    /// for the entire bus, retaining its positional number when available.
     fn bus_ref(&mut self, bus: &str, map: &[String]) -> String {
         let key = bus.to_ascii_lowercase();
         if name_breaks_dss(bus, true) {
@@ -652,7 +710,6 @@ impl DssWriter {
             );
         }
         let grounded = self.grounded.get(&key).cloned();
-        let terminals = self.terminals.get(&key).cloned().unwrap_or_default();
         let nodes: Vec<String> = map
             .iter()
             .enumerate()
@@ -662,15 +719,20 @@ impl DssWriter {
                 } else if t.parse::<u32>().is_ok() {
                     t.clone()
                 } else {
-                    let pos = terminals.iter().position(|x| x == t).unwrap_or(i) + 1;
-                    self.warn(
-                        &C::EMIT_DSS_VALUE_SUBSTITUTED,
-                        format!(
-                            "bus {bus}: terminal `{t}` is not a dss node number; \
-                         emitted as node {pos}, its position on the bus"
-                        ),
-                    );
-                    pos.to_string()
+                    let alias = self.nodes.entry(key.clone()).or_default().assign(t, i + 1);
+                    let node = alias.number;
+                    if !std::mem::replace(&mut alias.reported, true) {
+                        let reason = if alias.preferred == node {
+                            "its position on the bus"
+                        } else {
+                            "its positional number is already in use"
+                        };
+                        self.warn(
+                            &C::EMIT_DSS_VALUE_SUBSTITUTED,
+                            format!("bus {bus}: terminal `{t}` is not a dss node number; emitted as node {node}, {reason}"),
+                        );
+                    }
+                    node.to_string()
                 }
             })
             .collect();
@@ -705,16 +767,27 @@ impl DssWriter {
                 ));
                 continue;
             }
-            // Canonical output is a static snapshot and does not regenerate
-            // loadshape objects. Replaying these references creates dangling
-            // native dependencies even when the snapshot never uses a shape.
+            // A reference is valid only when its definition was emitted.
             if matches!(class, "load" | "generator" | "vsource")
                 && matches!(key.as_str(), "daily" | "yearly" | "duty")
+                && !value
+                    .as_str()
+                    .is_some_and(|v| self.shape_names.contains(&v.to_ascii_lowercase()))
             {
                 self.warn(
                     &C::EMIT_DSS_EXTRAS_DROPPED,
                     format!(
                         "{class} {name}: extra `{key}` loadshape reference omitted from the static snapshot; its definition is not regenerated"
+                    ),
+                );
+                continue;
+            }
+            // GrowthShape objects are not regenerated either.
+            if class == "load" && key == "growth" {
+                self.warn(
+                    &C::EMIT_DSS_EXTRAS_DROPPED,
+                    format!(
+                        "{class} {name}: extra `growth` growthshape reference omitted from the static snapshot; its definition is not regenerated"
                     ),
                 );
                 continue;
@@ -823,8 +896,29 @@ impl DssWriter {
         class: &str,
         name: &str,
     ) -> usize {
+        // A stashed phase count is only credible when the terminal map can
+        // represent it. Never let malformed metadata reach the writer and
+        // overflow the neutral-inclusive conductor count.
+        let maximum = match configuration {
+            Configuration::Delta => match terminal_map.len() {
+                2 => 1,
+                n => n.max(1),
+            },
+            Configuration::Wye => terminal_map.len().saturating_sub(1).max(1),
+            _ => 1,
+        };
         if let Some(p) = extras_usize(extras, "phases") {
-            return p.max(1);
+            let p = p.max(1);
+            if p > maximum {
+                self.warn(
+                    &C::EMIT_DSS_VALUE_DEFAULTED,
+                    format!(
+                        "{class} {name}: recorded phases={p} exceeds the terminal map capacity; emitted phases={maximum}"
+                    ),
+                );
+                return maximum;
+            }
+            return p;
         }
         match configuration {
             Configuration::Delta => match terminal_map.len() {
@@ -851,8 +945,60 @@ impl DssWriter {
                     n.max(1)
                 }
             },
-            Configuration::Wye => terminal_map.len().saturating_sub(1).max(1),
-            _ => 1,
+            _ => maximum,
+        }
+    }
+    fn load_shapes(&mut self, net: &MulticonductorNetwork) {
+        let mut seen = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        for u in net.untyped_objects().iter().filter(|u| {
+            u.class.eq_ignore_ascii_case("loadshape") || u.class == "EnergyConsumerSchedule"
+        }) {
+            if !seen.insert(u.name.to_ascii_lowercase()) {
+                repeated.insert(u.name.to_ascii_lowercase());
+            }
+        }
+        for u in net.untyped_objects() {
+            if repeated.contains(&u.name.to_ascii_lowercase())
+                || !u
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                continue;
+            }
+            if let Some(shape) = u.regular_load_shape() {
+                let array =
+                    |values: &[f64]| values.iter().map(|v| num(*v)).collect::<Vec<_>>().join(" ");
+                let _ = writeln!(
+                    self.out,
+                    "New LoadShape.{} npts={} sinterval={} mult=({}) qmult=({})",
+                    u.name,
+                    shape.p.len(),
+                    num(shape.interval_seconds),
+                    array(&shape.p),
+                    array(&shape.q)
+                );
+                self.shape_names.insert(u.name.to_ascii_lowercase());
+            }
+        }
+    }
+
+    fn untyped_objects(&mut self, net: &MulticonductorNetwork) {
+        for u in net.untyped_objects() {
+            if (u.class.eq_ignore_ascii_case("loadshape") || u.class == "EnergyConsumerSchedule")
+                && self.shape_names.contains(&u.name.to_ascii_lowercase())
+            {
+                continue;
+            }
+
+            self.warn(
+                &C::EMIT_DSS_RECORD_DROPPED,
+                format!(
+                    "{} {}: untyped object is not regenerated in canonical dss output",
+                    u.class, u.name
+                ),
+            );
         }
     }
 
@@ -864,6 +1010,7 @@ impl DssWriter {
         ));
         self.out.push('\n');
 
+        self.load_shapes(net);
         self.source_elements(net);
         self.line_codes(net);
         self.lines(net);
@@ -875,15 +1022,7 @@ impl DssWriter {
         self.generators(net);
         self.ibrs(net);
 
-        for u in net.untyped_objects() {
-            self.warn(
-                &C::EMIT_DSS_RECORD_DROPPED,
-                format!(
-                    "{} {}: untyped object is not regenerated in canonical dss output",
-                    u.class, u.name
-                ),
-            );
-        }
+        self.untyped_objects(net);
         for b in net.buses() {
             self.bus_extras(b);
         }
@@ -958,7 +1097,7 @@ impl DssWriter {
         let mut bases: Vec<f64> = self
             .kv_estimate
             .values()
-            .map(|v| v * 3f64.sqrt() / 1e3)
+            .map(|v| crate::electrical::calc_wye_line_voltage(*v) / 1e3)
             .collect();
         bases.sort_by(f64::total_cmp);
         bases.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
@@ -1449,13 +1588,15 @@ impl DssWriter {
             if let Some(((rs, rm), (xs, xm))) =
                 self.take_seq_pair(&mut extras, "pmd_rs", "pmd_xs", &what)
             {
+                let (r1, r0) = crate::sequence::calc_sequence_from_phase(rs, rm);
+                let (x1, x0) = crate::sequence::calc_sequence_from_phase(xs, xm);
                 let _ = write!(
                     s,
                     " c0=0 c1=0 r0={} r1={} x0={} x1={}",
-                    num((rs + 2.0 * rm) / 0.001),
-                    num((rs - rm) / 0.001),
-                    num((xs + 2.0 * xm) / 0.001),
-                    num((xs - xm) / 0.001)
+                    num(r0 / 0.001),
+                    num(r1 / 0.001),
+                    num(x0 / 0.001),
+                    num(x1 / 0.001)
                 );
             }
             s.push_str(&self.extras_tail("line", &sw.name, &extras));
@@ -1683,13 +1824,8 @@ impl DssWriter {
             return Some(w.v_ref / 1e3);
         }
         let bus = w.bus.to_ascii_lowercase();
-        let scale =
-            if winding_is_line_to_neutral(t.phases, w, |b| self.grounded.get(b).map(Vec::as_slice))
-            {
-                1.0
-            } else {
-                3f64.sqrt()
-            };
+        let line_to_neutral =
+            winding_is_line_to_neutral(t.phases, w, |b| self.grounded.get(b).map(Vec::as_slice));
         let Some(v_pn) = self.kv_estimate.get(&bus).copied() else {
             self.warn(
                 &C::EMIT_DSS_VALUE_DEFAULTED,
@@ -1703,7 +1839,11 @@ impl DssWriter {
             );
             return None;
         };
-        let kv = v_pn * scale / 1e3;
+        let kv = if line_to_neutral {
+            v_pn
+        } else {
+            crate::electrical::calc_wye_line_voltage(v_pn)
+        } / 1e3;
         self.warn(
             &C::EMIT_DSS_FIELD_DROPPED,
             format!(
@@ -1769,12 +1909,7 @@ impl DssWriter {
         for load in net.loads() {
             for mut part in self.load_parts(load) {
                 if let Cow::Owned(ref mut part) = part {
-                    let base = part.name.clone();
-                    let mut suffix = 2;
-                    while !names.insert(part.name.to_ascii_lowercase()) {
-                        part.name = format!("{base}_{suffix}");
-                        suffix += 1;
-                    }
+                    reserve_part_name(&mut names, &mut part.name);
                 }
                 self.write_load(&part);
             }
@@ -1793,8 +1928,16 @@ impl DssWriter {
             return;
         }
         self.check_name("load", &l.name);
-        let phases =
-            self.element_phases(&l.extras, &l.terminal_map, l.configuration, "load", &l.name);
+        let phases = if l.configuration == Configuration::Delta
+            && l.terminal_map.len() == 3
+            && matches!(l.p_nom.len(), 2 | 3)
+            && l.p_nom.len() == l.q_nom.len()
+            && extras_usize(&l.extras, "phases").is_none()
+        {
+            l.p_nom.len()
+        } else {
+            self.element_phases(&l.extras, &l.terminal_map, l.configuration, "load", &l.name)
+        };
         let conn = self.element_conn(&l.extras, l.configuration, &l.bus, &l.terminal_map);
         // The reader's nconds: a 3 phase delta has no neutral conductor,
         // every other connection carries phases + 1.
@@ -1981,7 +2124,7 @@ impl DssWriter {
             // OpenDSS convention: line to line for 2 and 3 phase, line to
             // neutral for single phase.
             let v = if ctx.phases >= 2 || ctx.configuration == Configuration::Delta {
-                vln * 3f64.sqrt()
+                crate::electrical::calc_wye_line_voltage(vln)
             } else {
                 vln
             };
@@ -2017,7 +2160,7 @@ impl DssWriter {
             ));
         }
         let v = if phases >= 2 && configuration == Configuration::Wye {
-            v_phase * 3f64.sqrt()
+            crate::electrical::calc_wye_line_voltage(v_phase)
         } else {
             v_phase
         };
@@ -2325,8 +2468,121 @@ impl DssWriter {
         self.out.push('\n');
     }
 
-    fn generators(&mut self, net: &MulticonductorNetwork) {
+    /// A generator with unequal phase powers splits into one single phase
+    /// generator per branch, as [`Self::load_parts`] does for loads. OpenDSS
+    /// spreads a multi phase generator equally over its phases.
+    fn generator_parts<'g>(&mut self, g: &'g DistGenerator) -> Vec<Cow<'g, DistGenerator>> {
+        let phase_values = [
+            Some(g.p_nom.as_slice()),
+            Some(g.q_nom.as_slice()),
+            g.q_min.as_deref(),
+            g.q_max.as_deref(),
+        ];
+        if !phase_values.into_iter().flatten().any(loads::nonuniform) {
+            return vec![Cow::Borrowed(g)];
+        }
+        let n = g.p_nom.len();
+        let return_index = (g.configuration != Configuration::Delta)
+            .then(|| self.return_terminal_index(&g.bus, &g.terminal_map))
+            .flatten();
+        let maps = phase_values
+            .into_iter()
+            .flatten()
+            .all(|xs| xs.len() == n)
+            .then(|| loads::phase_branch_maps(g.configuration, &g.terminal_map, n, return_index))
+            .flatten();
+        let Some(maps) = maps else {
+            self.warn(
+                &C::EMIT_DSS_VALUE_COLLAPSED,
+                format!(
+                    "generator {}: unequal phase powers do not align with its terminal map; \
+                     written as one balanced generator",
+                    g.name
+                ),
+            );
+            return vec![Cow::Borrowed(g)];
+        };
+        let pick = |xs: &Option<Vec<f64>>, i: usize| {
+            xs.as_ref().map(|xs| {
+                if xs.len() == n {
+                    vec![xs[i]]
+                } else {
+                    xs.clone()
+                }
+            })
+        };
+        // The stated `kv` is the generator's only stated voltage. On the
+        // whole generator it is line to line; a wye part is single phase, so
+        // it takes the line to neutral value, and a delta part keeps it.
+        let part_kv = extras_f64(&g.extras, "kv").map(|kv| {
+            if g.configuration == Configuration::Delta {
+                kv
+            } else {
+                crate::electrical::calc_wye_phase_voltage(kv)
+            }
+        });
+        maps.into_iter()
+            .enumerate()
+            .map(|(i, map)| {
+                let mut part = g.clone();
+                part.name = format!("{}_{}", g.name, map[0]);
+                part.terminal_map = map;
+                part.p_nom = vec![g.p_nom[i]];
+                part.q_nom = vec![g.q_nom[i]];
+                part.p_min = pick(&g.p_min, i);
+                part.p_max = pick(&g.p_max, i);
+                part.q_min = pick(&g.q_min, i);
+                part.q_max = pick(&g.q_max, i);
+                part.cost = pick(&g.cost, i);
+                part.s_max = pick(&g.s_max, i);
+                part.i_max = pick(&g.i_max, i);
+                // Whole-bank voltage and power-factor spellings must not override
+                // the selected branch's typed values.
+                for key in ["conn", "kv", "pf"] {
+                    part.extras.remove(key);
+                }
+                if let Some(kv) = part_kv {
+                    part.extras.insert("kv".into(), kv.into());
+                }
+                part.extras.insert("phases".into(), 1.into());
+                Cow::Owned(part)
+            })
+            .collect()
+    }
+
+    /// Every generator record, after [`Self::generator_parts`] split and
+    /// deduplicated the native names.
+    fn generator_records<'n>(
+        &mut self,
+        net: &'n MulticonductorNetwork,
+    ) -> Vec<Cow<'n, DistGenerator>> {
+        // A fixed dispatch inverter is written as a `Generator` too, so a
+        // part must not take its name.
+        let mut names: BTreeSet<_> = net
+            .generators()
+            .iter()
+            .map(|g| g.name.to_ascii_lowercase())
+            .chain(
+                net.ibrs()
+                    .iter()
+                    .filter(|ibr| ibr_is_fixed_dispatch(ibr))
+                    .map(|ibr| ibr.name.to_ascii_lowercase()),
+            )
+            .collect();
+        let mut records = Vec::new();
         for g in net.generators() {
+            for mut part in self.generator_parts(g) {
+                if let Cow::Owned(ref mut part) = part {
+                    reserve_part_name(&mut names, &mut part.name);
+                }
+                records.push(part);
+            }
+        }
+        records
+    }
+
+    fn generators(&mut self, net: &MulticonductorNetwork) {
+        for g in self.generator_records(net) {
             self.check_name("generator", &g.name);
             let node_map = self.return_last("generator", &g.name, &g.bus, &g.terminal_map);
             let phases = extras_usize(&g.extras, "phases")
@@ -2461,7 +2717,7 @@ impl DssWriter {
     fn write_fixed_ibr_generator(&mut self, ibr: &DistIbr) {
         let node_map = self.return_last("ibr", &ibr.name, &ibr.bus, &ibr.terminal_map);
         let phases = ibr_phases(ibr);
-        let configuration = ibr_configuration(ibr);
+        let configuration = ibr.topology.configuration();
         let conn = self.element_conn(&ibr.extras, configuration, &ibr.bus, &ibr.terminal_map);
         let kv = self.ibr_kv(ibr, phases, configuration, "generator");
         let kw = ibr
@@ -2493,7 +2749,7 @@ impl DssWriter {
     fn write_pvsystem(&mut self, ibr: &DistIbr, net: &MulticonductorNetwork) {
         let node_map = self.return_last("ibr", &ibr.name, &ibr.bus, &ibr.terminal_map);
         let phases = ibr_phases(ibr);
-        let configuration = ibr_configuration(ibr);
+        let configuration = ibr.topology.configuration();
         let conn = self.element_conn(&ibr.extras, configuration, &ibr.bus, &ibr.terminal_map);
         let kv = self.ibr_kv(ibr, phases, configuration, "pvsystem");
         let kva = ibr.s_max.iter().sum::<f64>() / 1e3;
@@ -2551,10 +2807,10 @@ impl DssWriter {
             return;
         };
         let phases = ibr_phases(ibr);
-        let configuration = ibr_configuration(ibr);
+        let configuration = ibr.topology.configuration();
         let kv = self.ibr_kv(ibr, phases, configuration, "pvsystem");
         let base_v = if phases >= 2 && configuration != Configuration::Delta {
-            kv * 1e3 / 3f64.sqrt()
+            crate::electrical::calc_wye_phase_voltage(kv * 1e3)
         } else {
             kv * 1e3
         };
@@ -2872,14 +3128,6 @@ fn ibr_phases(ibr: &DistIbr) -> usize {
     }
 }
 
-fn ibr_configuration(ibr: &DistIbr) -> Configuration {
-    match ibr.topology {
-        IbrTopology::SinglePhase => Configuration::SinglePhase,
-        IbrTopology::ThreeLeg => Configuration::Delta,
-        IbrTopology::FourLeg => Configuration::Wye,
-    }
-}
-
 fn reactive_reference(reference: ReactivePowerReference) -> &'static str {
     match reference {
         ReactivePowerReference::VarMax => "VARMAX",
@@ -3073,11 +3321,7 @@ fn shunt_kvar(
     b_phase: f64,
     kv: f64,
 ) -> f64 {
-    let v_ref = if conn_delta || !matches!(phases, 2 | 3) {
-        kv * 1e3
-    } else {
-        kv * 1e3 / 3f64.sqrt()
-    };
+    let v_ref = super::read::bank_coil_voltage(kv, phases, conn_delta);
     if let Some(saved) = extras_f64(&sh.extras, "kvar")
         && super::read::kvar_shunt_matrix(
             &sh.terminal_map,
@@ -3094,17 +3338,15 @@ fn shunt_kvar(
         // entry. An edit to typed B must not be overwritten by stale metadata.
         return saved;
     }
-    if conn_delta {
-        let b_branch = delta_branch_abs(&sh.b, edges).unwrap_or(b_phase.abs());
-        b_branch * (kv * 1e3) * (kv * 1e3) * edges.len() as f64 / 1e3
+    let (b_coil, coils) = if conn_delta {
+        (
+            delta_branch_abs(&sh.b, edges).unwrap_or(b_phase.abs()),
+            edges.len(),
+        )
     } else {
-        let v_phase = if matches!(phases, 2 | 3) {
-            kv * 1e3 / 3f64.sqrt()
-        } else {
-            kv * 1e3
-        };
-        b_phase.abs() * v_phase * v_phase * phases as f64 / 1e3
-    }
+        (b_phase.abs(), phases)
+    };
+    crate::electrical::calc_rated_power(b_coil, v_ref) * coils as f64 / 1e3
 }
 
 fn load_voltage_bounds(model: &DistLoadVoltageModel, extras: &mut Extras) -> Option<f64> {
@@ -3147,6 +3389,42 @@ mod tests {
         IbrTopology, ReactivePowerReference, ReactivePowerUnit, VoltVarControl, VoltageSource,
     };
     use crate::testkit::parse_dss_str;
+
+    #[test]
+    fn element_phases_rejects_unbounded_stashed_counts() {
+        let network = MulticonductorNetwork::new();
+        let mut writer = DssWriter {
+            out: String::new(),
+            sidecars: Vec::new(),
+            warnings: crate::diagnostics::Diagnostics::new(),
+            options: DssEmitOptions::default(),
+            grounded: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            kv_estimate: estimate_bus_kv(&network),
+            terminal_kv: terminal_voltage::estimate(&network),
+            native_source_line: None,
+            shape_names: BTreeSet::new(),
+            native_source_code: None,
+        };
+        let extras = Extras::from([("phases".to_owned(), usize::MAX.into())]);
+        let terminal_map = vec!["1".to_owned(), "2".to_owned(), "0".to_owned()];
+
+        let phases = writer.element_phases(
+            &extras,
+            &terminal_map,
+            Configuration::Wye,
+            "load",
+            "malformed",
+        );
+
+        assert_eq!(phases, 2);
+        assert_eq!(nconds_for("wye", phases), 3);
+        assert!(writer.warnings.records().iter().any(|finding| {
+            finding.code() == C::EMIT_DSS_VALUE_DEFAULTED.code
+                && finding.message().contains("recorded phases=")
+                && finding.message().contains("emitted phases=2")
+        }));
+    }
 
     #[test]
     #[ignore = "writes diagnostic native replay files; requires pinned external four-wire inputs"]
@@ -3426,7 +3704,16 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_delta_keeps_three_phases_loudly() {
+    fn named_conductors_do_not_short_to_an_existing_numeric_node() {
+        let bus = bus("lv", &["1", "phase", "2", "n"], &[]);
+        let mut nodes = BusNodes::new(&bus);
+        assert_eq!(nodes.assign("phase", 2).number, 3);
+        assert_eq!(nodes.assign("n", 4).number, 4);
+        assert_eq!(nodes.assign("phase", 1).number, 3);
+    }
+
+    #[test]
+    fn delta_uses_the_number_of_power_channels() {
         let (b, vs) = three_phase_source(2400.0);
         let net = MulticonductorNetwork::from_tables(MulticonductorNetworkTables {
             base_frequency: 60.0,
@@ -3439,7 +3726,7 @@ mod tests {
         let line = out.text.lines().find(|l| l.contains("Load.ld")).unwrap();
         assert!(line.contains("phases=3 conn=delta"), "{line}");
         assert!(
-            out.render_diagnostics()
+            !out.render_diagnostics()
                 .iter()
                 .any(|w| w.contains("2 or 3 phase")),
             "{:?}",
@@ -4398,7 +4685,7 @@ mod tests {
         });
         let out = emit_dss_text(&net);
         let kv = 2400.0 * 3f64.sqrt() / 1e3;
-        let v_phase = kv * 1e3 / 3f64.sqrt();
+        let v_phase = crate::electrical::calc_wye_phase_voltage(kv * 1e3);
         let expected = b_phase * v_phase * v_phase * 2.0 / 1e3;
         let line = out
             .text
@@ -4442,7 +4729,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no reactor emitted in:\n{}", out.text));
         assert!(!out.text.contains("Capacitor.rx"), "{}", out.text);
         let kv = 2400.0 * 3f64.sqrt() / 1e3;
-        let v_phase = kv * 1e3 / 3f64.sqrt();
+        let v_phase = crate::electrical::calc_wye_phase_voltage(kv * 1e3);
         let expected = b_phase.abs() * v_phase * v_phase * 3.0 / 1e3;
         assert!(line.contains(&format!("kvar={}", num(expected))), "{line}");
     }
@@ -5073,6 +5360,94 @@ mod tests {
             .unwrap();
         assert!(line.contains("phases=2 conn=delta"), "{line}");
         assert_eq!(line.matches("phases=").count(), 1, "{line}");
+    }
+
+    #[test]
+    fn an_unbalanced_generator_splits_into_one_generator_per_phase() {
+        // A dss Generator divides kw evenly across its phases, so one
+        // balanced object keeps the total and loses the profile.
+        let (b, vs) = three_phase_source(2400.0);
+        let mut unbalanced = DistGenerator::new(
+            "g1",
+            "sb",
+            strings(&["1", "2", "3", "4"]),
+            Configuration::Wye,
+            vec![0.0, 4e3, 0.0],
+            vec![0.0, 0.0, 300.0],
+        );
+        unbalanced.q_min = Some(vec![-5e3; 3]);
+        unbalanced.q_max = Some(vec![5e3; 3]);
+        unbalanced.extras.insert("kv".into(), 4.16.into());
+        let balanced = DistGenerator::new(
+            "g2",
+            "sb",
+            strings(&["1", "2", "3", "4"]),
+            Configuration::Wye,
+            vec![1e3; 3],
+            vec![0.0; 3],
+        );
+        // Unequal powers that do not fit the terminal map stay one balanced
+        // generator and say so.
+        let misaligned = DistGenerator::new(
+            "g3",
+            "sb",
+            strings(&["1", "2", "4"]),
+            Configuration::Wye,
+            vec![1e3, 2e3],
+            vec![0.0],
+        );
+        let net = MulticonductorNetwork::from_tables(MulticonductorNetworkTables {
+            base_frequency: 60.0,
+            buses: vec![b],
+            sources: vec![vs],
+            generators: vec![unbalanced, balanced, misaligned],
+            ..MulticonductorNetworkTables::default()
+        });
+        let out = emit_dss_text(&net);
+        let gens: Vec<&str> = out
+            .text
+            .lines()
+            .filter(|l| l.contains("New Generator."))
+            .collect();
+        assert_eq!(gens.len(), 5, "{}", out.text);
+        for (name, node, kw, kvar) in [
+            ("g1_1", "sb.1.0", "0", "0"),
+            ("g1_2", "sb.2.0", "4", "0"),
+            ("g1_3", "sb.3.0", "0", "0.3"),
+        ] {
+            let line = gens
+                .iter()
+                .find(|l| l.contains(&format!("New Generator.{name} ")))
+                .unwrap_or_else(|| panic!("no {name}: {}", out.text));
+            assert!(line.contains(&format!("bus1={node} phases=1 ")), "{line}");
+            assert!(line.contains(&format!("kw={kw} kvar={kvar} ")), "{line}");
+            assert!(line.contains("maxkvar=5 minkvar=-5"), "{line}");
+            // The stated 4.16 kV is line to line; each single phase part
+            // states the line to neutral value, not a bus estimate.
+            let kv: f64 = line
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("kv="))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| panic!("no kv: {line}"));
+            assert!((kv - 4.16 / 3f64.sqrt()).abs() < 1e-6, "{line}");
+            assert!(!line.contains("kv=4.16"), "{line}");
+        }
+        assert_eq!(
+            gens.iter()
+                .filter(|l| l.contains("New Generator.g2 "))
+                .count(),
+            1,
+            "a balanced generator stays one object: {}",
+            out.text
+        );
+        assert!(gens.iter().any(|l| l.contains("New Generator.g3 ")));
+        assert!(
+            out.render_diagnostics()
+                .iter()
+                .any(|w| w.contains("generator g3: unequal phase powers")),
+            "{:?}",
+            out.render_diagnostics()
+        );
     }
 
     #[test]

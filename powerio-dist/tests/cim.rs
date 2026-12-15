@@ -6,7 +6,10 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use powerio_dist::{Configuration, DiagnosticSeverity, DistTargetFormat, DistWindingConn};
+use powerio_dist::{
+    Configuration, DiagnosticSeverity, DistBus, DistShunt, DistTargetFormat, DistWindingConn,
+    MulticonductorNetwork,
+};
 
 mod helpers;
 use helpers::{emit_value, parse_file, parse_str};
@@ -1180,6 +1183,24 @@ fn transformer_reactance_and_taps_come_from_their_own_records() {
     assert!(close(tb.xsc_pct[0], 15.550_418 / z_base * 100.0));
     assert!(close(ta.windings[0].tap, 1.025));
     assert!(close(tb.windings[0].tap, 1.0));
+
+    // A step of a whole rated voltage or more is not a percent step (the
+    // MG-RAVENS IEEE 13 example states 106.875): no tap is guessed from it.
+    let volts = text.replacen(
+        "<cim:RatioTapChanger.stepVoltageIncrement>0.625<",
+        "<cim:RatioTapChanger.stepVoltageIncrement>106.875<",
+        1,
+    );
+    let net = parse_str(&volts, "cim-dist").unwrap();
+    let ta = net.transformers().iter().find(|t| t.name == "ta").unwrap();
+    assert!(close(ta.windings[0].tap, 1.0));
+    assert!(
+        findings(&net.warnings, "READ.CIM_DIST.VALUE_DEFAULTED")
+            .iter()
+            .any(|f| f.contains("stepVoltageIncrement 106.875")),
+        "{:#?}",
+        net.warnings
+    );
 }
 
 #[test]
@@ -1665,6 +1686,58 @@ fn a_tank_without_catalog_data_is_dropped() {
     );
 }
 
+/// The MG-RAVENS IEEE 13 example misspells the end's tank association,
+/// states no end terminal, and links the tank's catalog directly: each is
+/// named where the record is dropped, and nothing is guessed.
+#[test]
+fn a_misspelt_tank_end_is_named_where_it_is_dropped() {
+    let text = center_tap(CT5_R, [0.09, 0.0, 0.0])
+        .replace(
+            r##"<cim:Asset.PowerSystemResources rdf:resource="#_ct"/>"##,
+            "",
+        )
+        .replace(
+            "<cim:TransformerTankEnd.TransformerTank ",
+            "<cim:TranformerTankEnd.TransformerTank ",
+        )
+        .replace(
+            r##"<cim:TransformerEnd.Terminal rdf:resource="#_ct_t1"/>"##,
+            "",
+        );
+    let text = text.replacen(
+        r#"<cim:TransformerTank rdf:ID="_ct">"#,
+        r##"<cim:TransformerTank rdf:ID="_ct"><cim:TransformerTank.TransformerTankInfo rdf:resource="#_info"/>"##,
+        1,
+    );
+    let net = parse_str(&feeder(&text), "cim-dist").unwrap();
+    assert_eq!(net.transformers().as_slice(), []);
+    let dropped = findings(&net.warnings, "READ.CIM_DIST.RECORD_DROPPED");
+    assert!(
+        dropped.iter().any(|f| f.contains("TransformerTank ct")
+            && f.contains("`TransformerTank.TransformerTankInfo`")),
+        "{dropped:#?}"
+    );
+    let end = |n: u8| {
+        dropped
+            .iter()
+            .find(|f| f.contains(&format!("ct_e{n}")))
+            .map(|f| (*f).clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        end(1).contains("`TranformerTankEnd.TransformerTank`"),
+        "{dropped:#?}"
+    );
+    assert!(
+        end(1).contains("no TransformerEnd.Terminal"),
+        "{dropped:#?}"
+    );
+    assert!(
+        !end(2).contains("no TransformerEnd.Terminal"),
+        "{dropped:#?}"
+    );
+}
+
 /// One `Asset` lists many tanks, in one document or extended from another:
 /// every listed tank resolves its catalog entry, and the repeated role is
 /// not a conflict.
@@ -2121,7 +2194,7 @@ fn a_cim16_feeder_maps_text_enumerations_ratings_and_defaults() {
     }
 
     // The segment: its sequence impedance as a line code, and the ampacity
-    // of its wire catalog entry.
+    // of its conductor specification.
     let line = &net.lines()[0];
     assert_eq!(line.linecode, "LV_cable_4x70");
     assert_eq!(line.i_max, Some(vec![140.0; 3]));
@@ -2473,4 +2546,108 @@ fn a_cim16_layout_locates_buses_and_routes_segments() {
             net.warnings
         );
     }
+}
+
+#[test]
+fn cim_drops_a_zero_sequence_only_coupled_shunt() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "zero_seq_only",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![vec![-5.1667; 3]; 3],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::CimDist);
+    assert!(
+        findings(&out.warnings, "EMIT.CIM_DIST.RECORD_DROPPED")
+            .iter()
+            .any(|finding| finding.contains("zero_seq_only")
+                && finding.contains("zero-sequence-only")
+                && finding.contains("positive sequence")),
+        "{:#?}",
+        out.warnings
+    );
+    assert!(!out.text.contains("zero_seq_only"), "{}", out.text);
+    assert!(!out.text.contains("LinearShuntCompensatorPhase"));
+}
+
+#[test]
+fn cim_writes_coupled_shunts_with_their_positive_sequence_equivalent() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    net.shunts_mut().push(DistShunt::new(
+        "coupled",
+        "bus",
+        terminals,
+        vec![
+            vec![4.0, 1.0, 1.0],
+            vec![1.0, 4.0, 1.0],
+            vec![1.0, 1.0, 4.0],
+        ],
+        vec![
+            vec![2.0, 0.5, 0.5],
+            vec![0.5, 2.0, 0.5],
+            vec![0.5, 0.5, 2.0],
+        ],
+    ));
+
+    let out = emit_value(&net, DistTargetFormat::CimDist);
+    assert!(
+        findings(&out.warnings, "EMIT.CIM_DIST.VALUE_COLLAPSED")
+            .iter()
+            .any(|finding| finding.contains("positive-sequence equivalents")),
+        "{:#?}",
+        out.warnings
+    );
+    let back = parse_str(&out.text, "cim-dist").unwrap();
+    assert_eq!(back.shunts().len(), 1);
+    let shunt = &back.shunts()[0];
+    for (i, g_row) in shunt.g.iter().enumerate() {
+        let b_row = &shunt.b[i];
+        assert!(close(g_row[i], 3.0));
+        assert!(close(b_row[i], 1.5));
+        for (j, (g, b)) in g_row.iter().zip(b_row).enumerate() {
+            if i != j {
+                assert_eq!(*g, 0.0);
+                assert_eq!(*b, 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn cim_drops_a_coupled_delta_shunt_without_a_balanced_delta_representation() {
+    let mut net = MulticonductorNetwork::new();
+    let terminals = vec!["1".into(), "2".into(), "3".into()];
+    net.buses_mut().push(DistBus::new("bus", terminals.clone()));
+    let mut shunt = DistShunt::new(
+        "unrepresentable_delta",
+        "bus",
+        terminals,
+        vec![vec![0.0; 3]; 3],
+        vec![
+            vec![2.0, -0.5, -0.5],
+            vec![-0.5, 2.0, -0.5],
+            vec![-0.5, -0.5, 2.0],
+        ],
+    );
+    shunt.extras.insert("conn".into(), "delta".into());
+    net.shunts_mut().push(shunt);
+
+    let out = emit_value(&net, DistTargetFormat::CimDist);
+    assert!(
+        findings(&out.warnings, "EMIT.CIM_DIST.RECORD_DROPPED")
+            .iter()
+            .any(|finding| {
+                finding.contains("unrepresentable_delta") && finding.contains("coupled delta")
+            }),
+        "{:#?}",
+        out.warnings
+    );
+    assert!(!out.text.contains("unrepresentable_delta"), "{}", out.text);
 }

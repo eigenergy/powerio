@@ -9,7 +9,7 @@ const SCALE: &str = "mpc.bus(:, [3 4]) = mpc.bus(:, [3 4]) / 1e3;";
 fn parse(source: &str) -> (BalancedNetwork, Diagnostics) {
     let mut warnings = Diagnostics::new();
     warnings.locate_in(powerio_core::SourceId::new("/input").unwrap(), 0);
-    let net = super::parse_matpower_source(source, None, &mut warnings).unwrap();
+    let net = super::parse_matpower_source(source, None, false, &mut warnings).unwrap();
     (net, warnings)
 }
 

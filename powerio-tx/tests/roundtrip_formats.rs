@@ -107,9 +107,9 @@ struct BranchValue {
     r: i64,
     x: i64,
     b: Option<i64>,
-    rate_a: i64,
-    rate_b: i64,
-    rate_c: i64,
+    rate_a: Option<i64>,
+    rate_b: Option<i64>,
+    rate_c: Option<i64>,
     tap: i64,
     shift: i64,
     in_service: bool,
@@ -220,10 +220,26 @@ fn branch_values(net: &BalancedNetwork, target: TargetFormat) -> Vec<BranchValue
                 x: round_value(branch.x),
                 b: (!(target == TargetFormat::Pslf && branch.is_transformer()))
                     .then_some(round_value(branch.calc_total_charging_b())),
-                rate_a: round_value(branch.rate_a),
-                rate_b: round_value(branch.rate_b),
-                rate_c: round_value(branch.rate_c),
-                tap: round_value(branch.tap),
+                rate_a: branch
+                    .rate_a
+                    .is_finite()
+                    .then_some(branch.rate_a)
+                    .map(round_value),
+                rate_b: branch
+                    .rate_b
+                    .is_finite()
+                    .then_some(branch.rate_b)
+                    .map(round_value),
+                rate_c: branch
+                    .rate_c
+                    .is_finite()
+                    .then_some(branch.rate_c)
+                    .map(round_value),
+                tap: round_value(if psse_line_record(branch, target) {
+                    branch.calc_effective_tap()
+                } else {
+                    branch.tap
+                }),
                 shift: round_value(branch.shift),
                 in_service: branch.in_service,
                 angmin: round_value(branch.angmin),
@@ -233,6 +249,23 @@ fn branch_values(net: &BalancedNetwork, target: TargetFormat) -> Vec<BranchValue
         .collect();
     branches.sort_by_key(|b| (b.from, b.to, b.occurrence));
     branches
+}
+
+/// Whether PSS/E output states `branch` as a BRANCH record although its tap
+/// field makes it a transformer: a unit ratio, no shift, no tap control, and
+/// charging at the to end (#940). It reads back as a line, tap 0, which is
+/// the same ratio; `EMIT.PSSE.ELEMENT_RELABELED` reports the relabel. Such a
+/// branch reads back with its charging, so the read side satisfies the test
+/// too.
+// Exactly one, as the writer tests it.
+#[allow(clippy::float_cmp)]
+fn psse_line_record(branch: &powerio_tx::Branch, target: TargetFormat) -> bool {
+    let charging = branch.calc_terminal_charging();
+    matches!(target, TargetFormat::Psse { .. } | TargetFormat::PsseRawx)
+        && branch.calc_effective_tap() == 1.0
+        && branch.shift == 0.0
+        && branch.control.is_none()
+        && (charging.g_to.abs() > f64::EPSILON || charging.b_to.abs() > f64::EPSILON)
 }
 
 fn generator_values(net: &BalancedNetwork, target: TargetFormat) -> Vec<GeneratorValue> {

@@ -44,6 +44,11 @@ From the [IEEE PES PGLib-OPF benchmark library](https://github.com/power-grid-li
 v23.07. MIT license, (c) 2017 IEEE PES Power Grid Benchmarks. Original
 headers retained.
 
+## `pglib-hvdc/`
+
+One byte-exact PGLib-HVDC case5 fixture (CC BY 4.0), with the pinned revision,
+attribution and upstream license in `pglib-hvdc/README.md` and `LICENSE`.
+
 ## `powerworld/`
 
 ACTIVSg200 exports from the TAMU Electric Grid Test Case Repository;
@@ -94,8 +99,8 @@ Core revision 32 cases whose source paths, license, and digests are listed in
 are renderings of the MATPOWER cases above (plus a small dcline case) in
 egret's ModelData schema.
 
-Everything else in this tree (`capi_matrix/`, `angle_bounds_clamp.m`, and the
-other unlisted fixtures) is original to this
+Everything else in this tree (`capi_matrix/`, `angle_bounds_clamp.m`,
+`case4par.m`, the element map case, and the other unlisted fixtures) is original to this
 repository under its code license.
 
 ## `large/` (not committed)

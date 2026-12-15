@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::electrical_projection::generated_source_identity;
+
 use num_complex::Complex64;
 use powerio_dist::{DistLine, MulticonductorNetwork};
 
@@ -421,6 +423,142 @@ fn electrical_node(net: &MulticonductorNetwork, bus: &str, terminal: &str) -> No
     node(&bus.id, &terminal)
 }
 
+// Resolve a compiler-generated ideal-source helper back to its unique
+// phase-A parent. OpenDSS may put the helper on a private bus with local node 1
+// or preserve the parent's phase node 2/3; the phasor offset proves the mapping.
+fn split_ideal_source_parent<'a>(
+    net: &'a MulticonductorNetwork,
+    source: &powerio_dist::VoltageSource,
+    terminal: &str,
+) -> Option<(&'a powerio_dist::VoltageSource, String)> {
+    if !source.name.starts_with("_pio_ideal_")
+        || source.terminal_map.len() != 1
+        || source.terminal_map[0] != terminal
+        || !matches!(terminal.parse::<u32>().ok(), Some(1..=3))
+        || source.v_magnitude.len() != 1
+        || source.v_angle.len() != 1
+        || !source.v_magnitude[0].is_finite()
+        || source.v_magnitude[0] <= 0.0
+        || !source.v_angle[0].is_finite()
+    {
+        return None;
+    }
+    let earth_referenced = |candidate: &powerio_dist::VoltageSource| {
+        candidate
+            .reference_terminal
+            .as_ref()
+            .is_none_or(|reference| {
+                net.bus(&candidate.bus)
+                    .is_some_and(|bus| bus.grounded.iter().any(|ground| ground == reference))
+            })
+    };
+    if !earth_referenced(source) {
+        return None;
+    }
+    let candidates: Vec<_> = net
+        .sources()
+        .iter()
+        .filter(|candidate| {
+            !candidate.name.starts_with("_pio_ideal_")
+                && candidate.terminal_map.len() == 1
+                && candidate.terminal_map[0].parse::<u32>().ok() == Some(1)
+                && candidate.v_magnitude.len() == 1
+                && candidate.v_angle.len() == 1
+                && candidate.v_magnitude[0].is_finite()
+                && candidate.v_magnitude[0] > 0.0
+                && candidate.v_angle[0].is_finite()
+                && earth_referenced(candidate)
+        })
+        .collect();
+    let [candidate] = candidates.as_slice() else {
+        return None;
+    };
+    let base = Complex64::from_polar(candidate.v_magnitude[0], candidate.v_angle[0]);
+    let phase = Complex64::from_polar(source.v_magnitude[0], source.v_angle[0]);
+    let tolerance = 1e-9 * base.norm().max(phase.norm()).max(1.0);
+    let (parent_terminal, _) = [
+        ("2", -std::f64::consts::TAU / 3.0),
+        ("3", std::f64::consts::TAU / 3.0),
+    ]
+    .into_iter()
+    .find(|(_, offset)| (phase - base * Complex64::from_polar(1.0, *offset)).norm() <= tolerance)?;
+    // A private helper bus numbers its only phase as 1; older split
+    // representations may retain the parent's phase terminal directly.
+    if terminal != "1" && terminal != parent_terminal {
+        return None;
+    }
+    Some((*candidate, parent_terminal.to_owned()))
+}
+
+fn has_split_ideal_children(
+    net: &MulticonductorNetwork,
+    primary: &powerio_dist::VoltageSource,
+) -> bool {
+    net.sources().iter().any(|candidate| {
+        candidate.name.starts_with("_pio_ideal_")
+            && candidate
+                .terminal_map
+                .first()
+                .and_then(|terminal| split_ideal_source_parent(net, candidate, terminal))
+                .is_some_and(|(parent, _)| {
+                    parent.name.eq_ignore_ascii_case(&primary.name)
+                        && parent.bus.eq_ignore_ascii_case(&primary.bus)
+                        && parent.terminal_map == primary.terminal_map
+                })
+    })
+}
+
+fn source_node(
+    net: &MulticonductorNetwork,
+    source: &powerio_dist::VoltageSource,
+    terminal: &str,
+) -> Node {
+    let electrical = electrical_node(net, &source.bus, terminal);
+    if electrical.0.is_empty() {
+        return electrical;
+    }
+    let generated_identity = generated_source_identity(&source.bus);
+    // Three-terminal generated sources and one-terminal parents that own
+    // split ideal-source children share one identity across RAVENS/OpenDSS.
+    // A standalone one-phase primary stays physical so impedance corruption
+    // cannot be hidden by normalization.
+    let split_ideal = source.bus.to_ascii_lowercase().starts_with("_pio_ideal_")
+        || generated_identity.as_deref().is_some_and(|identity| {
+            identity.starts_with("_pio_ideal_")
+                || source.name.to_ascii_lowercase().starts_with("_pio_ideal_")
+        });
+    // MG-RAVENS keeps its importer-owned EMF bus when CIM expands a
+    // three-phase EnergySource into one source record per phase. Its reserved
+    // namespace is sufficient provenance; OpenDSS one-phase primaries still
+    // require three terminals or matching split-ideal children.
+    let generated_ravens = source.bus.to_ascii_lowercase().starts_with("_pio_ravens_");
+    let generated_primary = generated_identity.is_some()
+        && (generated_ravens
+            || source.terminal_map.len() == 3
+            || has_split_ideal_children(net, source));
+    let generated = split_ideal || generated_primary;
+    if generated {
+        let split_parent = split_ideal_source_parent(net, source, terminal);
+        let identity = split_parent.as_ref().map_or_else(
+            || {
+                generated_identity
+                    .clone()
+                    .unwrap_or_else(|| source.name.to_ascii_lowercase())
+            },
+            |(parent, _)| {
+                generated_source_identity(&parent.bus)
+                    .unwrap_or_else(|| parent.name.to_ascii_lowercase())
+            },
+        );
+        let mapped_terminal = split_parent
+            .as_ref()
+            .map_or(electrical.1.as_str(), |(_, terminal)| terminal.as_str());
+        node(&format!("_pio_source_emf_{identity}"), mapped_terminal)
+    } else {
+        electrical
+    }
+}
+
 fn constraints(net: &MulticonductorNetwork) -> BTreeMap<(Node, Node), Complex64> {
     let mut result = BTreeMap::new();
     for source in net.sources() {
@@ -428,7 +566,7 @@ fn constraints(net: &MulticonductorNetwork) -> BTreeMap<(Node, Node), Complex64>
         assert_eq!(source.terminal_map.len(), source.v_angle.len());
         let reference = source.reference_terminal.as_ref().map_or_else(
             || (String::new(), "earth".into()),
-            |t| electrical_node(net, &source.bus, t),
+            |t| source_node(net, source, t),
         );
         for ((terminal, &magnitude), &angle) in source
             .terminal_map
@@ -436,7 +574,7 @@ fn constraints(net: &MulticonductorNetwork) -> BTreeMap<(Node, Node), Complex64>
             .zip(&source.v_magnitude)
             .zip(&source.v_angle)
         {
-            let phase = electrical_node(net, &source.bus, terminal);
+            let phase = source_node(net, source, terminal);
             let emf = Complex64::from_polar(magnitude, angle);
             if phase == reference {
                 assert_eq!(
@@ -461,22 +599,38 @@ fn constraints(net: &MulticonductorNetwork) -> BTreeMap<(Node, Node), Complex64>
     result
 }
 
-pub fn assert_source_constraints(a: &MulticonductorNetwork, b: &MulticonductorNetwork, what: &str) {
+pub fn source_constraint_differences(
+    a: &MulticonductorNetwork,
+    b: &MulticonductorNetwork,
+    what: &str,
+) -> Vec<String> {
     let a = constraints(a);
     let b = constraints(b);
-    assert_eq!(
-        a.keys().collect::<Vec<_>>(),
-        b.keys().collect::<Vec<_>>(),
-        "{what}: source terminal constraints"
-    );
-    for (key, emf) in a {
-        assert!(
-            (emf - b[&key]).norm() <= 1e-9 * emf.norm().max(1.0),
-            "{what}: source phasor at {key:?}: expected {emf:?}, actual {:?}, error {}",
-            b[&key],
-            (emf - b[&key]).norm()
-        );
+    let mut differences = Vec::new();
+    if a.keys().ne(b.keys()) {
+        differences.push(format!(
+            "{what}: source terminal constraints: expected {:?}, actual {:?}",
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+        ));
     }
+    for (key, emf) in a {
+        if let Some(actual) = b.get(&key) {
+            let error = (emf - actual).norm();
+            if !error.is_finite() || error > 1e-9 * emf.norm().max(1.0) {
+                differences.push(format!(
+                    "{what}: source phasor at {key:?}: expected {emf:?}, actual {actual:?}, error {error}"
+                ));
+            }
+        }
+    }
+    differences
+}
+
+#[allow(dead_code)] // The CLI matrix records differences without aborting its report.
+pub fn assert_source_constraints(a: &MulticonductorNetwork, b: &MulticonductorNetwork, what: &str) {
+    let differences = source_constraint_differences(a, b, what);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 /// Eliminate a transformer leakage/cancelling-line pair only after proving its
@@ -585,4 +739,264 @@ pub fn contract_transformer_pairs(network: &MulticonductorNetwork) -> Multicondu
         });
     }
     net
+}
+
+#[cfg(test)]
+mod source_node_tests {
+    use super::*;
+    use powerio_dist::{DistBus, VoltageSource};
+
+    fn split_source_network(angle: f64) -> MulticonductorNetwork {
+        let mut net = MulticonductorNetwork::default();
+        net.buses_mut()
+            .push(DistBus::new("sourcebus", vec!["1".into()]));
+        let mut emf = DistBus::new(
+            "_pio_vsource__pio_ideal_1_emf",
+            vec!["2".into(), "0".into()],
+        );
+        emf.grounded.push("0".into());
+        net.buses_mut().push(emf);
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            "sourcebus",
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_1",
+            "_pio_vsource__pio_ideal_1_emf",
+            vec!["2".into()],
+            vec![230.0],
+            vec![angle],
+        ));
+        net
+    }
+
+    #[test]
+    fn three_phase_generated_sources_share_identity_across_importer_prefixes() {
+        let phases = vec!["1".into(), "2".into(), "3".into()];
+        let mut ravens = MulticonductorNetwork::default();
+        ravens
+            .buses_mut()
+            .push(DistBus::new("_pio_ravens_source_emf", phases.clone()));
+        ravens.sources_mut().push(VoltageSource::new(
+            "source",
+            "_pio_ravens_source_emf",
+            phases,
+            vec![230.0; 3],
+            vec![
+                0.0,
+                -std::f64::consts::TAU / 3.0,
+                std::f64::consts::TAU / 3.0,
+            ],
+        ));
+
+        // OpenDSS splits the balanced source into a phase-A parent plus
+        // phase-B/C ideal-source helpers on their own generated buses. The
+        // parent can also carry a numeric collision suffix.
+        let mut dss = MulticonductorNetwork::default();
+        dss.buses_mut()
+            .push(DistBus::new("_pio_vsource_source_emf_1", vec!["1".into()]));
+        dss.sources_mut().push(VoltageSource::new(
+            "source",
+            "_pio_vsource_source_emf_1",
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        for (name, bus, angle) in [
+            (
+                "_pio_ideal_1",
+                "_pio_vsource__pio_ideal_1_emf",
+                -std::f64::consts::TAU / 3.0,
+            ),
+            (
+                "_pio_ideal_2",
+                "_pio_vsource__pio_ideal_2_emf",
+                std::f64::consts::TAU / 3.0,
+            ),
+        ] {
+            let mut helper_bus = DistBus::new(bus, vec!["1".into(), "0".into()]);
+            helper_bus.grounded.push("0".into());
+            dss.buses_mut().push(helper_bus);
+            dss.sources_mut().push(VoltageSource::new(
+                name,
+                bus,
+                vec!["1".into()],
+                vec![230.0],
+                vec![angle],
+            ));
+        }
+
+        let expected = node("_pio_source_emf_source", "1");
+        assert_eq!(source_node(&ravens, &ravens.sources()[0], "1"), expected);
+        assert_eq!(source_node(&dss, &dss.sources()[0], "1"), expected);
+        assert_eq!(
+            source_node(&dss, &dss.sources()[1], "1"),
+            node("_pio_source_emf_source", "2")
+        );
+        assert_eq!(
+            source_node(&dss, &dss.sources()[2], "1"),
+            node("_pio_source_emf_source", "3")
+        );
+    }
+
+    #[test]
+    fn split_ideal_phases_on_shared_vsource_bus_share_parent_identity() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "_pio_vsource_source_emf";
+        let mut source_bus =
+            DistBus::new(bus, vec!["1".into(), "2".into(), "3".into(), "0".into()]);
+        source_bus.grounded.push("0".into());
+        net.buses_mut().push(source_bus);
+
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            bus,
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_1",
+            bus,
+            vec!["2".into()],
+            vec![230.0],
+            vec![-std::f64::consts::TAU / 3.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_2",
+            bus,
+            vec!["3".into()],
+            vec![230.0],
+            vec![std::f64::consts::TAU / 3.0],
+        ));
+
+        let identity = "_pio_source_emf_source";
+        assert_eq!(
+            source_node(&net, &net.sources()[0], "1"),
+            node(identity, "1")
+        );
+        assert_eq!(
+            source_node(&net, &net.sources()[1], "2"),
+            node(identity, "2")
+        );
+        assert_eq!(
+            source_node(&net, &net.sources()[2], "3"),
+            node(identity, "3")
+        );
+    }
+
+    #[test]
+    fn ideal_named_sources_on_ordinary_bus_keep_physical_identity() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "sourcebus";
+        let mut source_bus =
+            DistBus::new(bus, vec!["1".into(), "2".into(), "3".into(), "0".into()]);
+        source_bus.grounded.push("0".into());
+        net.buses_mut().push(source_bus);
+
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            bus,
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_1",
+            bus,
+            vec!["2".into()],
+            vec![230.0],
+            vec![-std::f64::consts::TAU / 3.0],
+        ));
+        net.sources_mut().push(VoltageSource::new(
+            "_pio_ideal_2",
+            bus,
+            vec!["3".into()],
+            vec![230.0],
+            vec![std::f64::consts::TAU / 3.0],
+        ));
+
+        assert_eq!(source_node(&net, &net.sources()[0], "1"), node(bus, "1"));
+        assert_eq!(source_node(&net, &net.sources()[1], "2"), node(bus, "2"));
+        assert_eq!(source_node(&net, &net.sources()[2], "3"), node(bus, "3"));
+    }
+
+    #[test]
+    fn ravens_emf_bus_keeps_identity_when_cim_splits_phases_into_sources() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "_pio_ravens_source_emf";
+        net.buses_mut()
+            .push(DistBus::new(bus, vec!["1".into(), "2".into(), "3".into()]));
+        for (name, terminal, angle) in [
+            ("source_A", "1", 0.0),
+            ("source_B", "2", -std::f64::consts::TAU / 3.0),
+            ("source_C", "3", std::f64::consts::TAU / 3.0),
+        ] {
+            net.sources_mut().push(VoltageSource::new(
+                name,
+                bus,
+                vec![terminal.into()],
+                vec![230.0],
+                vec![angle],
+            ));
+        }
+        for (source, terminal) in net.sources().iter().zip(["1", "2", "3"]) {
+            assert_eq!(
+                source_node(&net, source, terminal),
+                node("_pio_source_emf_source", terminal)
+            );
+        }
+    }
+
+    #[test]
+    fn primary_generated_source_keeps_its_electrical_bus_identity() {
+        let mut net = MulticonductorNetwork::default();
+        let bus = "_pio_vsource_source_emf";
+        net.buses_mut().push(DistBus::new(bus, vec!["1".into()]));
+        net.sources_mut().push(VoltageSource::new(
+            "source",
+            bus,
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        assert_eq!(source_node(&net, &net.sources()[0], "1"), node(bus, "1"));
+    }
+
+    #[test]
+    fn split_ideal_phase_uses_parent_source_identity_when_phasor_matches() {
+        let net = split_source_network(-std::f64::consts::TAU / 3.0);
+        assert_eq!(
+            source_node(&net, &net.sources()[1], "2"),
+            node("_pio_source_emf_source", "2")
+        );
+    }
+
+    #[test]
+    fn split_ideal_phase_keeps_synthetic_identity_when_phasor_is_unrelated() {
+        let net = split_source_network(0.0);
+        assert_eq!(
+            source_node(&net, &net.sources()[1], "2"),
+            node("_pio_source_emf__pio_ideal_1", "2")
+        );
+    }
+
+    #[test]
+    fn split_ideal_phase_does_not_guess_between_multiple_parent_sources() {
+        let mut net = split_source_network(-std::f64::consts::TAU / 3.0);
+        net.sources_mut().push(VoltageSource::new(
+            "other",
+            "sourcebus",
+            vec!["1".into()],
+            vec![230.0],
+            vec![0.0],
+        ));
+        assert_eq!(
+            source_node(&net, &net.sources()[1], "2"),
+            node("_pio_source_emf__pio_ideal_1", "2")
+        );
+    }
 }

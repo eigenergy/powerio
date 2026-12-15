@@ -1,238 +1,276 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
-<svg width="785pt" height="467pt"
- viewBox="0.00 0.00 784.50 467.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
-<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 463)">
+<svg width="956pt" height="548pt"
+ viewBox="0.00 0.00 956.00 548.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 544)">
 <title>powerio_architecture</title>
-<polygon fill="#f4f6f8" stroke="transparent" points="-4,4 -4,-463 780.5,-463 780.5,4 -4,4"/>
+<polygon fill="#f4f6f8" stroke="none" points="-4,4 -4,-544 952,-544 952,4 -4,4"/>
 <g id="clust1" class="cluster">
 <title>cluster_consumers</title>
-<polygon fill="#f4f6f8" stroke="#a0aec0" points="8,-63 8,-142 312,-142 312,-63 8,-63"/>
-<text text-anchor="middle" x="160" y="-70" font-family="Helvetica,sans-Serif" font-size="10.00" fill="#4a5568">representative consumers</text>
+<polygon fill="#f4f6f8" stroke="#a0aec0" points="8,-63 8,-142.25 286,-142.25 286,-63 8,-63"/>
+<text xml:space="preserve" text-anchor="middle" x="147" y="-68.75" font-family="Helvetica,sans-Serif" font-size="10.00" fill="#4a5568">representative consumers</text>
 </g>
 <g id="node1" class="node">
 <title>solvers</title>
-<path fill="#ffffff" stroke="#4a5568" d="M172.5,-134C172.5,-134 27.5,-134 27.5,-134 21.5,-134 15.5,-128 15.5,-122 15.5,-122 15.5,-102 15.5,-102 15.5,-96 21.5,-90 27.5,-90 27.5,-90 172.5,-90 172.5,-90 178.5,-90 184.5,-96 184.5,-102 184.5,-102 184.5,-122 184.5,-122 184.5,-128 178.5,-134 172.5,-134"/>
-<text text-anchor="middle" x="100" y="-121.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">solvers</text>
-<text text-anchor="middle" x="100" y="-109.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">(Tellegen, ExaModelsPower,</text>
-<text text-anchor="middle" x="100" y="-97.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">BMOPFTools)</text>
+<path fill="#ffffff" stroke="#4a5568" d="M156.25,-134.25C156.25,-134.25 27.75,-134.25 27.75,-134.25 21.75,-134.25 15.75,-128.25 15.75,-122.25 15.75,-122.25 15.75,-102.25 15.75,-102.25 15.75,-96.25 21.75,-90.25 27.75,-90.25 27.75,-90.25 156.25,-90.25 156.25,-90.25 162.25,-90.25 168.25,-96.25 168.25,-102.25 168.25,-102.25 168.25,-122.25 168.25,-122.25 168.25,-128.25 162.25,-134.25 156.25,-134.25"/>
+<text xml:space="preserve" text-anchor="middle" x="92" y="-119.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">solvers</text>
+<text xml:space="preserve" text-anchor="middle" x="92" y="-107.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">(Tellegen, ExaModelsPower,</text>
+<text xml:space="preserve" text-anchor="middle" x="92" y="-95.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">BMOPFTools)</text>
 </g>
-<g id="node9" class="node">
+<g id="node10" class="node">
 <title>powerio&#45;prob</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M383.5,-297C383.5,-297 226.5,-297 226.5,-297 220.5,-297 214.5,-291 214.5,-285 214.5,-285 214.5,-265 214.5,-265 214.5,-259 220.5,-253 226.5,-253 226.5,-253 383.5,-253 383.5,-253 389.5,-253 395.5,-259 395.5,-265 395.5,-265 395.5,-285 395.5,-285 395.5,-291 389.5,-297 383.5,-297"/>
-<text text-anchor="middle" x="305" y="-284.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;prob</text>
-<text text-anchor="middle" x="305" y="-272.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">operating points, 7 instances,</text>
-<text text-anchor="middle" x="305" y="-260.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">8 solutions</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M315.75,-297C315.75,-297 184.25,-297 184.25,-297 178.25,-297 172.25,-291 172.25,-285 172.25,-285 172.25,-265 172.25,-265 172.25,-259 178.25,-253 184.25,-253 184.25,-253 315.75,-253 315.75,-253 321.75,-253 327.75,-259 327.75,-265 327.75,-265 327.75,-285 327.75,-285 327.75,-291 321.75,-297 315.75,-297"/>
+<text xml:space="preserve" text-anchor="middle" x="250" y="-282.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;prob</text>
+<text xml:space="preserve" text-anchor="middle" x="250" y="-270.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">operating points, 7 instances,</text>
+<text xml:space="preserve" text-anchor="middle" x="250" y="-258.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">8 solutions</text>
 </g>
-<g id="edge23" class="edge">
+<g id="edge30" class="edge">
 <title>solvers&#45;&gt;powerio&#45;prob</title>
-<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M98.68,-134.32C98.44,-157.33 101.72,-193.66 122,-216 143.33,-239.49 174.1,-253.53 204.34,-261.9"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="203.57,-265.32 214.13,-264.42 205.32,-258.54 203.57,-265.32"/>
-<text text-anchor="middle" x="166" y="-195.8" font-family="Helvetica,sans-Serif" font-size="9.00" fill="#2d3748">consume instances</text>
+<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M112.98,-134.6C140.72,-162.82 189.73,-212.69 221,-244.5"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="218.37,-246.81 227.87,-251.49 223.36,-241.9 218.37,-246.81"/>
+<text xml:space="preserve" text-anchor="middle" x="231.22" y="-194.32" font-family="Helvetica,sans-Serif" font-size="9.00" fill="#2d3748">consume instances</text>
 </g>
 <g id="node2" class="node">
 <title>gridfm_ml</title>
-<path fill="#ffffff" stroke="#4a5568" d="M291.5,-130C291.5,-130 214.5,-130 214.5,-130 208.5,-130 202.5,-124 202.5,-118 202.5,-118 202.5,-106 202.5,-106 202.5,-100 208.5,-94 214.5,-94 214.5,-94 291.5,-94 291.5,-94 297.5,-94 303.5,-100 303.5,-106 303.5,-106 303.5,-118 303.5,-118 303.5,-124 297.5,-130 291.5,-130"/>
-<text text-anchor="middle" x="253" y="-109.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">GridFM pipeline</text>
+<path fill="#ffffff" stroke="#4a5568" d="M265.88,-130.25C265.88,-130.25 198.12,-130.25 198.12,-130.25 192.12,-130.25 186.12,-124.25 186.12,-118.25 186.12,-118.25 186.12,-106.25 186.12,-106.25 186.12,-100.25 192.12,-94.25 198.12,-94.25 198.12,-94.25 265.88,-94.25 265.88,-94.25 271.88,-94.25 277.88,-100.25 277.88,-106.25 277.88,-106.25 277.88,-118.25 277.88,-118.25 277.88,-124.25 271.88,-130.25 265.88,-130.25"/>
+<text xml:space="preserve" text-anchor="middle" x="232" y="-107.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">GridFM pipeline</text>
 </g>
 <g id="node8" class="node">
 <title>powerio&#45;matrix</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M379.5,-216C379.5,-216 230.5,-216 230.5,-216 224.5,-216 218.5,-210 218.5,-204 218.5,-204 218.5,-192 218.5,-192 218.5,-186 224.5,-180 230.5,-180 230.5,-180 379.5,-180 379.5,-180 385.5,-180 391.5,-186 391.5,-192 391.5,-192 391.5,-204 391.5,-204 391.5,-210 385.5,-216 379.5,-216"/>
-<text text-anchor="middle" x="305" y="-201.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;matrix</text>
-<text text-anchor="middle" x="305" y="-189.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">sparse matrices, graph data</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M454.75,-216C454.75,-216 329.25,-216 329.25,-216 323.25,-216 317.25,-210 317.25,-204 317.25,-204 317.25,-192 317.25,-192 317.25,-186 323.25,-180 329.25,-180 329.25,-180 454.75,-180 454.75,-180 460.75,-180 466.75,-186 466.75,-192 466.75,-192 466.75,-204 466.75,-204 466.75,-210 460.75,-216 454.75,-216"/>
+<text xml:space="preserve" text-anchor="middle" x="392" y="-199.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;matrix</text>
+<text xml:space="preserve" text-anchor="middle" x="392" y="-187.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">sparse matrices, graph data</text>
 </g>
-<g id="edge24" class="edge">
+<g id="edge31" class="edge">
 <title>gridfm_ml&#45;&gt;powerio&#45;matrix</title>
-<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M242.71,-130.27C238.28,-140.11 235.28,-152.36 241,-162 243.64,-166.45 247.06,-170.37 250.95,-173.81"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="248.85,-176.61 258.93,-179.87 253.08,-171.04 248.85,-176.61"/>
-<text text-anchor="middle" x="279.5" y="-154.8" font-family="Helvetica,sans-Serif" font-size="9.00" fill="#2d3748">Parquet datasets</text>
+<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M260.78,-130.56C277.09,-140.16 297.97,-152.13 317,-162 325.25,-166.28 334.12,-170.63 342.77,-174.75"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="341.25,-177.9 351.79,-178.99 344.23,-171.57 341.25,-177.9"/>
+<text xml:space="preserve" text-anchor="middle" x="351.5" y="-153.45" font-family="Helvetica,sans-Serif" font-size="9.00" fill="#2d3748">Parquet datasets</text>
 </g>
 <g id="node3" class="node">
 <title>powerio&#45;cli</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M300,-36C300,-36 248,-36 248,-36 242,-36 236,-30 236,-24 236,-24 236,-12 236,-12 236,-6 242,0 248,0 248,0 300,0 300,0 306,0 312,-6 312,-12 312,-12 312,-24 312,-24 312,-30 306,-36 300,-36"/>
-<text text-anchor="middle" x="274" y="-21.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;cli</text>
-<text text-anchor="middle" x="274" y="-9.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">CLI + TUI</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M522.88,-36C522.88,-36 479.12,-36 479.12,-36 473.12,-36 467.12,-30 467.12,-24 467.12,-24 467.12,-12 467.12,-12 467.12,-6 473.12,0 479.12,0 479.12,0 522.88,0 522.88,0 528.88,0 534.88,-6 534.88,-12 534.88,-12 534.88,-24 534.88,-24 534.88,-30 528.88,-36 522.88,-36"/>
+<text xml:space="preserve" text-anchor="middle" x="501" y="-19.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;cli</text>
+<text xml:space="preserve" text-anchor="middle" x="501" y="-7.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">CLI + TUI</text>
 </g>
 <g id="node7" class="node">
 <title>powerio</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M570.5,-134C570.5,-134 391.5,-134 391.5,-134 385.5,-134 379.5,-128 379.5,-122 379.5,-122 379.5,-102 379.5,-102 379.5,-96 385.5,-90 391.5,-90 391.5,-90 570.5,-90 570.5,-90 576.5,-90 582.5,-96 582.5,-102 582.5,-102 582.5,-122 582.5,-122 582.5,-128 576.5,-134 570.5,-134"/>
-<text text-anchor="middle" x="481" y="-121.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio (facade)</text>
-<text text-anchor="middle" x="481" y="-109.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">parse, emit, serialize, deserialize,</text>
-<text text-anchor="middle" x="481" y="-97.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">PioValue</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M759.12,-134.25C759.12,-134.25 608.88,-134.25 608.88,-134.25 602.88,-134.25 596.88,-128.25 596.88,-122.25 596.88,-122.25 596.88,-102.25 596.88,-102.25 596.88,-96.25 602.88,-90.25 608.88,-90.25 608.88,-90.25 759.12,-90.25 759.12,-90.25 765.12,-90.25 771.12,-96.25 771.12,-102.25 771.12,-102.25 771.12,-122.25 771.12,-122.25 771.12,-128.25 765.12,-134.25 759.12,-134.25"/>
+<text xml:space="preserve" text-anchor="middle" x="684" y="-119.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio (facade)</text>
+<text xml:space="preserve" text-anchor="middle" x="684" y="-107.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">parse, emit, serialize, deserialize,</text>
+<text xml:space="preserve" text-anchor="middle" x="684" y="-95.8" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">PioValue</text>
 </g>
-<g id="edge19" class="edge">
+<g id="edge26" class="edge">
 <title>powerio&#45;cli&#45;&gt;powerio</title>
-<path fill="none" stroke="#4a5568" d="M312.45,-36.09C343.9,-50.07 388.82,-70.03 424.38,-85.83"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="423.11,-89.1 433.67,-89.96 425.95,-82.71 423.11,-89.1"/>
+<path fill="none" stroke="#4a5568" d="M534.99,-36.14C562.02,-49.76 600.29,-69.05 631.29,-84.68"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="629.64,-87.76 640.14,-89.14 632.79,-81.51 629.64,-87.76"/>
 </g>
 <g id="node4" class="node">
 <title>powerio&#45;capi</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M458,-36C458,-36 342,-36 342,-36 336,-36 330,-30 330,-24 330,-24 330,-12 330,-12 330,-6 336,0 342,0 342,0 458,0 458,0 464,0 470,-6 470,-12 470,-12 470,-24 470,-24 470,-30 464,-36 458,-36"/>
-<text text-anchor="middle" x="400" y="-21.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;capi</text>
-<text text-anchor="middle" x="400" y="-9.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">C ABI 7 (Julia, C, C++)</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M659.38,-36C659.38,-36 564.62,-36 564.62,-36 558.62,-36 552.62,-30 552.62,-24 552.62,-24 552.62,-12 552.62,-12 552.62,-6 558.62,0 564.62,0 564.62,0 659.38,0 659.38,0 665.38,0 671.38,-6 671.38,-12 671.38,-12 671.38,-24 671.38,-24 671.38,-30 665.38,-36 659.38,-36"/>
+<text xml:space="preserve" text-anchor="middle" x="612" y="-19.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;capi</text>
+<text xml:space="preserve" text-anchor="middle" x="612" y="-7.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">C ABI (Julia, C, C++)</text>
 </g>
-<g id="edge20" class="edge">
+<g id="edge27" class="edge">
 <title>powerio&#45;capi&#45;&gt;powerio</title>
-<path fill="none" stroke="#4a5568" d="M415.24,-36.3C426.63,-49.25 442.47,-67.24 455.75,-82.32"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="453.19,-84.7 462.42,-89.9 458.44,-80.08 453.19,-84.7"/>
+<path fill="none" stroke="#4a5568" d="M625.54,-36.35C635.33,-48.89 648.79,-66.14 660.33,-80.93"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="657.38,-82.83 666.29,-88.56 662.9,-78.52 657.38,-82.83"/>
 </g>
 <g id="node5" class="node">
 <title>powerio&#45;py</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M621.5,-36C621.5,-36 500.5,-36 500.5,-36 494.5,-36 488.5,-30 488.5,-24 488.5,-24 488.5,-12 488.5,-12 488.5,-6 494.5,0 500.5,0 500.5,0 621.5,0 621.5,0 627.5,0 633.5,-6 633.5,-12 633.5,-12 633.5,-24 633.5,-24 633.5,-30 627.5,-36 621.5,-36"/>
-<text text-anchor="middle" x="561" y="-21.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;py</text>
-<text text-anchor="middle" x="561" y="-9.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">Python package + MCP</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M808.38,-36C808.38,-36 701.62,-36 701.62,-36 695.62,-36 689.62,-30 689.62,-24 689.62,-24 689.62,-12 689.62,-12 689.62,-6 695.62,0 701.62,0 701.62,0 808.38,0 808.38,0 814.38,0 820.38,-6 820.38,-12 820.38,-12 820.38,-24 820.38,-24 820.38,-30 814.38,-36 808.38,-36"/>
+<text xml:space="preserve" text-anchor="middle" x="755" y="-19.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;py</text>
+<text xml:space="preserve" text-anchor="middle" x="755" y="-7.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">Python package + MCP</text>
 </g>
-<g id="edge21" class="edge">
+<g id="edge28" class="edge">
 <title>powerio&#45;py&#45;&gt;powerio</title>
-<path fill="none" stroke="#4a5568" d="M545.95,-36.3C534.7,-49.25 519.06,-67.24 505.94,-82.32"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="503.27,-80.05 499.35,-89.9 508.55,-84.65 503.27,-80.05"/>
+<path fill="none" stroke="#4a5568" d="M741.65,-36.35C732,-48.89 718.72,-66.14 707.34,-80.93"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="704.79,-78.5 701.47,-88.55 710.34,-82.76 704.79,-78.5"/>
 </g>
 <g id="node6" class="node">
 <title>powerio&#45;wasm</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M764.5,-36C764.5,-36 663.5,-36 663.5,-36 657.5,-36 651.5,-30 651.5,-24 651.5,-24 651.5,-12 651.5,-12 651.5,-6 657.5,0 663.5,0 663.5,0 764.5,0 764.5,0 770.5,0 776.5,-6 776.5,-12 776.5,-12 776.5,-24 776.5,-24 776.5,-30 770.5,-36 764.5,-36"/>
-<text text-anchor="middle" x="714" y="-21.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;wasm</text>
-<text text-anchor="middle" x="714" y="-9.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">browser conversion</text>
+<path fill="#f4f6f8" stroke="#4a5568" d="M935.88,-36C935.88,-36 850.12,-36 850.12,-36 844.12,-36 838.12,-30 838.12,-24 838.12,-24 838.12,-12 838.12,-12 838.12,-6 844.12,0 850.12,0 850.12,0 935.88,0 935.88,0 941.88,0 947.88,-6 947.88,-12 947.88,-12 947.88,-24 947.88,-24 947.88,-30 941.88,-36 935.88,-36"/>
+<text xml:space="preserve" text-anchor="middle" x="893" y="-19.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;wasm</text>
+<text xml:space="preserve" text-anchor="middle" x="893" y="-7.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">browser conversion</text>
 </g>
-<g id="edge22" class="edge">
+<g id="edge29" class="edge">
 <title>powerio&#45;wasm&#45;&gt;powerio</title>
-<path fill="none" stroke="#4a5568" d="M670.72,-36.09C635.02,-50.18 583.9,-70.37 543.71,-86.24"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="542.29,-83.04 534.27,-89.96 544.86,-89.55 542.29,-83.04"/>
-</g>
-<g id="edge18" class="edge">
-<title>powerio&#45;&gt;powerio&#45;matrix</title>
-<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M379.39,-133.09C365.88,-138.08 352.68,-144.28 341,-152 333.32,-157.07 326.51,-164.31 320.94,-171.51"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="317.98,-169.63 314.99,-179.79 323.66,-173.71 317.98,-169.63"/>
-<text text-anchor="middle" x="373.5" y="-154.8" font-family="Helvetica,sans-Serif" font-size="9.00" fill="#2d3748">matrix feature</text>
-</g>
-<g id="edge17" class="edge">
-<title>powerio&#45;&gt;powerio&#45;prob</title>
-<path fill="none" stroke="#4a5568" d="M462.58,-134.24C457.75,-139.94 452.61,-146.15 448,-152 426.14,-179.71 427.05,-192.19 401,-216 387.9,-227.97 371.97,-238.77 356.87,-247.71"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="355.03,-244.73 348.11,-252.75 358.52,-250.8 355.03,-244.73"/>
-</g>
-<g id="node10" class="node">
-<title>powerio&#45;tx</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M399.5,-378C399.5,-378 298.5,-378 298.5,-378 292.5,-378 286.5,-372 286.5,-366 286.5,-366 286.5,-346 286.5,-346 286.5,-340 292.5,-334 298.5,-334 298.5,-334 399.5,-334 399.5,-334 405.5,-334 411.5,-340 411.5,-346 411.5,-346 411.5,-366 411.5,-366 411.5,-372 405.5,-378 399.5,-378"/>
-<text text-anchor="middle" x="349" y="-365.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;tx</text>
-<text text-anchor="middle" x="349" y="-353.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">BalancedNetwork</text>
-<text text-anchor="middle" x="349" y="-341.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">+ balanced formats</text>
-</g>
-<g id="edge15" class="edge">
-<title>powerio&#45;&gt;powerio&#45;tx</title>
-<path fill="none" stroke="#4a5568" d="M475.13,-134.11C464.64,-169.67 440.41,-242.93 405,-297 398.11,-307.52 389.16,-317.8 380.44,-326.71"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="377.87,-324.33 373.23,-333.85 382.8,-329.31 377.87,-324.33"/>
-</g>
-<g id="node11" class="node">
-<title>powerio&#45;dist</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M576.5,-378C576.5,-378 441.5,-378 441.5,-378 435.5,-378 429.5,-372 429.5,-366 429.5,-366 429.5,-346 429.5,-346 429.5,-340 435.5,-334 441.5,-334 441.5,-334 576.5,-334 576.5,-334 582.5,-334 588.5,-340 588.5,-346 588.5,-346 588.5,-366 588.5,-366 588.5,-372 582.5,-378 576.5,-378"/>
-<text text-anchor="middle" x="509" y="-365.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;dist</text>
-<text text-anchor="middle" x="509" y="-353.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">MulticonductorNetwork</text>
-<text text-anchor="middle" x="509" y="-341.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">+ OpenDSS, PMD, BMOPF</text>
-</g>
-<g id="edge16" class="edge">
-<title>powerio&#45;&gt;powerio&#45;dist</title>
-<path fill="none" stroke="#4a5568" d="M483.44,-134.05C488.37,-176.69 499.56,-273.45 505.36,-323.58"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="501.92,-324.29 506.55,-333.82 508.88,-323.49 501.92,-324.29"/>
-</g>
-<g id="node12" class="node">
-<title>powerio&#45;core</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M528,-459C528,-459 370,-459 370,-459 364,-459 358,-453 358,-447 358,-447 358,-427 358,-427 358,-421 364,-415 370,-415 370,-415 528,-415 528,-415 534,-415 540,-421 540,-427 540,-427 540,-447 540,-447 540,-453 534,-459 528,-459"/>
-<text text-anchor="middle" x="449" y="-446.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;core</text>
-<text text-anchor="middle" x="449" y="-434.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">Source, Diagnostic, Error,</text>
-<text text-anchor="middle" x="449" y="-422.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">PioModule&lt;T&gt;, series, output</text>
-</g>
-<g id="edge13" class="edge">
-<title>powerio&#45;&gt;powerio&#45;core</title>
-<path fill="none" stroke="#4a5568" d="M582.68,-125.4C659.58,-137.72 752,-160.18 752,-197 752,-197 752,-197 752,-357 752,-399.6 638.46,-419.65 550.38,-428.79"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="549.92,-425.32 540.32,-429.8 550.62,-432.28 549.92,-425.32"/>
-</g>
-<g id="node13" class="node">
-<title>powerio&#45;tnd</title>
-<path fill="#f4f6f8" stroke="#4a5568" d="M712,-297C712,-297 540,-297 540,-297 534,-297 528,-291 528,-285 528,-285 528,-265 528,-265 528,-259 534,-253 540,-253 540,-253 712,-253 712,-253 718,-253 724,-259 724,-265 724,-265 724,-285 724,-285 724,-291 718,-297 712,-297"/>
-<text text-anchor="middle" x="626" y="-284.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;tnd</text>
-<text text-anchor="middle" x="626" y="-272.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">IntegratedNetwork + transforms</text>
-<text text-anchor="middle" x="626" y="-260.2" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">SINCAL adapters</text>
-</g>
-<g id="edge14" class="edge">
-<title>powerio&#45;&gt;powerio&#45;tnd</title>
-<path fill="none" stroke="#4a5568" d="M499.96,-134.05C525.57,-162.49 571.34,-213.31 600.11,-245.26"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="597.75,-247.86 607.04,-252.95 602.95,-243.17 597.75,-247.86"/>
-</g>
-<g id="edge12" class="edge">
-<title>powerio&#45;matrix&#45;&gt;powerio&#45;prob</title>
-<path fill="none" stroke="#4a5568" d="M305,-216.02C305,-223.85 305,-233.39 305,-242.46"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="301.5,-242.76 305,-252.76 308.5,-242.76 301.5,-242.76"/>
-</g>
-<g id="edge10" class="edge">
-<title>powerio&#45;matrix&#45;&gt;powerio&#45;tx</title>
-<path fill="none" stroke="#4a5568" d="M250.39,-216.09C233.11,-224.36 215.94,-236.25 206,-253 196.02,-269.82 195.08,-280.78 206,-297 222.06,-320.85 249.79,-334.89 276.58,-343.16"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="275.8,-346.58 286.38,-345.96 277.72,-339.85 275.8,-346.58"/>
-</g>
-<g id="edge11" class="edge">
-<title>powerio&#45;matrix&#45;&gt;powerio&#45;dist</title>
-<path fill="none" stroke="#4a5568" d="M342.59,-216.15C362.01,-225.78 385.63,-238.71 405,-253 434.37,-274.66 463.67,-304.3 483.65,-326.05"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="481.26,-328.63 490.57,-333.68 486.44,-323.92 481.26,-328.63"/>
-</g>
-<g id="edge9" class="edge">
-<title>powerio&#45;matrix&#45;&gt;powerio&#45;core</title>
-<path fill="none" stroke="#4a5568" d="M235.52,-216.04C218.25,-224.07 202.31,-235.83 194,-253 185.48,-270.6 187.05,-278.72 194,-297 216,-354.88 235.14,-370.29 291,-397 308.77,-405.5 328.58,-412.26 348,-417.6"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="347.24,-421.02 357.8,-420.19 349.03,-414.25 347.24,-421.02"/>
-</g>
-<g id="edge7" class="edge">
-<title>powerio&#45;prob&#45;&gt;powerio&#45;tx</title>
-<path fill="none" stroke="#4a5568" d="M316.79,-297.17C321.53,-305.67 327.07,-315.63 332.21,-324.86"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="329.25,-326.74 337.18,-333.77 335.37,-323.33 329.25,-326.74"/>
-</g>
-<g id="edge8" class="edge">
-<title>powerio&#45;prob&#45;&gt;powerio&#45;dist</title>
-<path fill="none" stroke="#4a5568" d="M359.4,-297.07C385.8,-307.29 417.67,-319.63 445.21,-330.3"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="444.16,-333.64 454.75,-333.99 446.69,-327.12 444.16,-333.64"/>
-</g>
-<g id="edge6" class="edge">
-<title>powerio&#45;prob&#45;&gt;powerio&#45;core</title>
-<path fill="none" stroke="#4a5568" d="M289.76,-297.4C276.12,-319.44 260.71,-353.88 278,-378 294.51,-401.03 320.68,-415.03 347.63,-423.5"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="347,-426.96 357.58,-426.38 348.95,-420.24 347,-426.96"/>
-</g>
-<g id="edge1" class="edge">
-<title>powerio&#45;tx&#45;&gt;powerio&#45;core</title>
-<path fill="none" stroke="#4a5568" d="M375.8,-378.17C387.57,-387.47 401.54,-398.51 414.11,-408.44"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="412.11,-411.32 422.13,-414.77 416.45,-405.83 412.11,-411.32"/>
-</g>
-<g id="edge4" class="edge">
-<title>powerio&#45;dist&#45;&gt;powerio&#45;core</title>
-<path fill="none" stroke="#4a5568" d="M492.92,-378.17C486.26,-386.94 478.43,-397.25 471.24,-406.72"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="468.38,-404.69 465.12,-414.77 473.96,-408.92 468.38,-404.69"/>
-</g>
-<g id="edge2" class="edge">
-<title>powerio&#45;tnd&#45;&gt;powerio&#45;tx</title>
-<path fill="none" stroke="#4a5568" d="M550.99,-297.07C514.59,-307.33 470,-319.95 421.56,-333.85"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="420.47,-330.52 411.82,-336.65 422.4,-337.25 420.47,-330.52"/>
-</g>
-<g id="edge3" class="edge">
-<title>powerio&#45;tnd&#45;&gt;powerio&#45;dist</title>
-<path fill="none" stroke="#4a5568" d="M594.65,-297.17C580.61,-306.65 563.9,-317.93 548.98,-328"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="546.77,-325.27 540.44,-333.77 550.69,-331.08 546.77,-325.27"/>
-</g>
-<g id="edge5" class="edge">
-<title>powerio&#45;tnd&#45;&gt;powerio&#45;core</title>
-<path fill="none" stroke="#4a5568" d="M625.56,-297.39C623.99,-320.06 618.17,-355.63 598,-378 584.86,-392.57 567.62,-403.52 549.54,-411.73"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="547.86,-408.64 540.03,-415.78 550.6,-415.08 547.86,-408.64"/>
-</g>
-<g id="node14" class="node">
-<title>powerio&#45;synth</title>
-<rect x="402" y="-209" width="190" height="40" rx="6" fill="#f4f6f8" stroke="#4a5568"/>
-<text text-anchor="middle" x="497" y="-198" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;synth</text>
-<text text-anchor="middle" x="497" y="-185" font-family="Helvetica,sans-Serif" font-size="10.00" fill="#1a202c">deterministic topology fixtures</text>
-<g id="edge26" class="edge">
-<title>powerio&#45;matrix&#45;&gt;powerio&#45;synth</title>
-<path fill="none" stroke="#4a5568" d="M391 -198 C395 -198 398 -197 402 -196"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="402 -196 394 -192 394 -200 402 -196"/>
-</g>
+<path fill="none" stroke="#4a5568" d="M853.69,-36.35C822.48,-50.13 778.35,-69.6 742.92,-85.24"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="741.82,-81.9 734.09,-89.14 744.65,-88.31 741.82,-81.9"/>
 </g>
 <g id="edge25" class="edge">
+<title>powerio&#45;&gt;powerio&#45;matrix</title>
+<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M596.6,-119.33C533.19,-125.06 453.79,-135.33 425.5,-152.25 418.06,-156.7 411.73,-163.5 406.64,-170.46"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="403.87,-168.31 401.32,-178.59 409.72,-172.14 403.87,-168.31"/>
+<text xml:space="preserve" text-anchor="middle" x="453.25" y="-153.45" font-family="Helvetica,sans-Serif" font-size="9.00" fill="#2d3748">matrix feature</text>
+</g>
+<g id="edge24" class="edge">
+<title>powerio&#45;&gt;powerio&#45;prob</title>
+<path fill="none" stroke="#4a5568" d="M596.64,-119.71C500.16,-128.39 352.54,-146.71 308,-180 286.91,-195.76 271.75,-221.66 262.24,-242.29"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="259.04,-240.86 258.26,-251.42 265.46,-243.65 259.04,-240.86"/>
+</g>
+<g id="node11" class="node">
+<title>powerio&#45;tx</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M664.12,-378C664.12,-378 579.88,-378 579.88,-378 573.88,-378 567.88,-372 567.88,-366 567.88,-366 567.88,-346 567.88,-346 567.88,-340 573.88,-334 579.88,-334 579.88,-334 664.12,-334 664.12,-334 670.12,-334 676.12,-340 676.12,-346 676.12,-346 676.12,-366 676.12,-366 676.12,-372 670.12,-378 664.12,-378"/>
+<text xml:space="preserve" text-anchor="middle" x="622" y="-363.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;tx</text>
+<text xml:space="preserve" text-anchor="middle" x="622" y="-351.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">BalancedNetwork</text>
+<text xml:space="preserve" text-anchor="middle" x="622" y="-339.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">+ balanced formats</text>
+</g>
+<g id="edge22" class="edge">
+<title>powerio&#45;&gt;powerio&#45;tx</title>
+<path fill="none" stroke="#4a5568" d="M685.36,-134.48C686.84,-169.59 686.6,-241.4 665,-297 661.24,-306.68 655.41,-316.16 649.25,-324.57"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="646.56,-322.33 643.17,-332.36 652.08,-326.63 646.56,-322.33"/>
+</g>
+<g id="node12" class="node">
+<title>powerio&#45;dist</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M533.5,-378C533.5,-378 406.5,-378 406.5,-378 400.5,-378 394.5,-372 394.5,-366 394.5,-366 394.5,-346 394.5,-346 394.5,-340 400.5,-334 406.5,-334 406.5,-334 533.5,-334 533.5,-334 539.5,-334 545.5,-340 545.5,-346 545.5,-346 545.5,-366 545.5,-366 545.5,-372 539.5,-378 533.5,-378"/>
+<text xml:space="preserve" text-anchor="middle" x="470" y="-363.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;dist</text>
+<text xml:space="preserve" text-anchor="middle" x="470" y="-351.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">MulticonductorNetwork</text>
+<text xml:space="preserve" text-anchor="middle" x="470" y="-339.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">+ OpenDSS, PMD, BMOPF</text>
+</g>
+<g id="edge23" class="edge">
+<title>powerio&#45;&gt;powerio&#45;dist</title>
+<path fill="none" stroke="#4a5568" d="M636.04,-134.74C591,-157.49 525.4,-197.79 490,-253 476.75,-273.67 471.93,-301.18 470.33,-322.42"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="466.84,-322.11 469.81,-332.29 473.83,-322.48 466.84,-322.11"/>
+</g>
+<g id="node14" class="node">
+<title>powerio&#45;core</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M707.88,-540C707.88,-540 574.12,-540 574.12,-540 568.12,-540 562.12,-534 562.12,-528 562.12,-528 562.12,-508 562.12,-508 562.12,-502 568.12,-496 574.12,-496 574.12,-496 707.88,-496 707.88,-496 713.88,-496 719.88,-502 719.88,-508 719.88,-508 719.88,-528 719.88,-528 719.88,-534 713.88,-540 707.88,-540"/>
+<text xml:space="preserve" text-anchor="middle" x="641" y="-525.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;core</text>
+<text xml:space="preserve" text-anchor="middle" x="641" y="-513.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">Source, Diagnostic, Error,</text>
+<text xml:space="preserve" text-anchor="middle" x="641" y="-501.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">PioModule&lt;T&gt;, series, output</text>
+</g>
+<g id="edge20" class="edge">
+<title>powerio&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M771.54,-124.14C848.39,-136.23 948,-159.19 948,-197 948,-197 948,-197 948,-438 948,-483.12 822.03,-502.85 731.47,-511.21"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="731.22,-507.72 721.57,-512.08 731.84,-514.69 731.22,-507.72"/>
+</g>
+<g id="node15" class="node">
+<title>powerio&#45;tnd</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M869.5,-297C869.5,-297 724.5,-297 724.5,-297 718.5,-297 712.5,-291 712.5,-285 712.5,-285 712.5,-265 712.5,-265 712.5,-259 718.5,-253 724.5,-253 724.5,-253 869.5,-253 869.5,-253 875.5,-253 881.5,-259 881.5,-265 881.5,-265 881.5,-285 881.5,-285 881.5,-291 875.5,-297 869.5,-297"/>
+<text xml:space="preserve" text-anchor="middle" x="797" y="-282.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;tnd</text>
+<text xml:space="preserve" text-anchor="middle" x="797" y="-270.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">IntegratedNetwork + transforms</text>
+<text xml:space="preserve" text-anchor="middle" x="797" y="-258.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">SINCAL adapters</text>
+</g>
+<g id="edge21" class="edge">
+<title>powerio&#45;&gt;powerio&#45;tnd</title>
+<path fill="none" stroke="#4a5568" d="M699.01,-134.6C718.59,-162.46 753.01,-211.42 775.4,-243.27"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="772.45,-245.16 781.06,-251.33 778.17,-241.13 772.45,-245.16"/>
+</g>
+<g id="node16" class="node">
+<title>powerio&#45;archive</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M908,-455C908,-455 808,-455 808,-455 802,-455 796,-449 796,-443 796,-443 796,-431 796,-431 796,-425 802,-419 808,-419 808,-419 908,-419 908,-419 914,-419 920,-425 920,-431 920,-431 920,-443 920,-443 920,-449 914,-455 908,-455"/>
+<text xml:space="preserve" text-anchor="middle" x="858" y="-438.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;archive</text>
+<text xml:space="preserve" text-anchor="middle" x="858" y="-426.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">bounded ZIP transport</text>
+</g>
+<g id="edge2" class="edge">
+<title>powerio&#45;&gt;powerio&#45;archive</title>
+<path fill="none" stroke="#4a5568" d="M771.38,-129C834.97,-143.04 910,-166.14 910,-197 910,-197 910,-197 910,-357 910,-377.12 898.08,-396.09 885.66,-410.39"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="883.24,-407.85 878.99,-417.55 888.36,-412.62 883.24,-407.85"/>
+</g>
+<g id="node9" class="node">
+<title>powerio&#45;synth</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M643.5,-293C643.5,-293 510.5,-293 510.5,-293 504.5,-293 498.5,-287 498.5,-281 498.5,-281 498.5,-269 498.5,-269 498.5,-263 504.5,-257 510.5,-257 510.5,-257 643.5,-257 643.5,-257 649.5,-257 655.5,-263 655.5,-269 655.5,-269 655.5,-281 655.5,-281 655.5,-287 649.5,-293 643.5,-293"/>
+<text xml:space="preserve" text-anchor="middle" x="577" y="-276.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;synth</text>
+<text xml:space="preserve" text-anchor="middle" x="577" y="-264.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">deterministic topology fixtures</text>
+</g>
+<g id="edge19" class="edge">
+<title>powerio&#45;matrix&#45;&gt;powerio&#45;synth</title>
+<path fill="none" stroke="#4a5568" d="M434.91,-216.4C461.31,-227.1 495.38,-240.91 523.53,-252.32"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="522.02,-255.49 532.6,-256 524.65,-249 522.02,-255.49"/>
+</g>
+<g id="edge18" class="edge">
+<title>powerio&#45;matrix&#45;&gt;powerio&#45;prob</title>
+<path fill="none" stroke="#4a5568" d="M359.07,-216.4C341.69,-225.57 320,-237.03 300.55,-247.3"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="299.17,-244.07 291.96,-251.84 302.44,-250.26 299.17,-244.07"/>
+</g>
+<g id="edge16" class="edge">
+<title>powerio&#45;matrix&#45;&gt;powerio&#45;tx</title>
+<path fill="none" stroke="#4a5568" d="M405.69,-216.19C423.34,-237.43 455.84,-273.64 490,-297 510.51,-311.03 534.97,-322.9 557.22,-332.17"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="555.62,-335.3 566.2,-335.81 558.25,-328.81 555.62,-335.3"/>
+</g>
+<g id="edge17" class="edge">
+<title>powerio&#45;matrix&#45;&gt;powerio&#45;dist</title>
+<path fill="none" stroke="#4a5568" d="M394.07,-216.19C397.06,-236.5 403.87,-270.82 418,-297 423.39,-306.98 430.83,-316.65 438.4,-325.13"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="435.82,-327.5 445.21,-332.41 440.93,-322.72 435.82,-327.5"/>
+</g>
+<g id="edge15" class="edge">
+<title>powerio&#45;matrix&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M378.18,-216.37C368.03,-230.9 356,-252.62 356,-274 356,-274 356,-274 356,-438 356,-479.05 467.19,-499.64 550.67,-509.31"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="550.16,-512.78 560.49,-510.41 550.94,-505.82 550.16,-512.78"/>
+</g>
+<g id="edge5" class="edge">
 <title>powerio&#45;synth&#45;&gt;powerio&#45;tx</title>
-<path fill="none" stroke="#4a5568" d="M430 -209 C420 -250 390 -300 365 -333"/>
-<polygon fill="#4a5568" stroke="#4a5568" points="362 -331 359 -341 368 -335 362 -331"/>
+<path fill="none" stroke="#4a5568" d="M586.76,-293.14C591.9,-302.15 598.35,-313.48 604.32,-323.96"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="601.11,-325.39 609.1,-332.35 607.19,-321.93 601.11,-325.39"/>
+</g>
+<g id="edge13" class="edge">
+<title>powerio&#45;prob&#45;&gt;powerio&#45;tx</title>
+<path fill="none" stroke="#4a5568" d="M327.95,-288.26C389.9,-298.62 478.54,-314.82 555,-334 555.52,-334.13 556.04,-334.26 556.56,-334.39"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="555.64,-337.77 566.21,-337 557.46,-331.01 555.64,-337.77"/>
+</g>
+<g id="edge14" class="edge">
+<title>powerio&#45;prob&#45;&gt;powerio&#45;dist</title>
+<path fill="none" stroke="#4a5568" d="M309.83,-297.48C337.59,-307.45 370.78,-319.37 399.73,-329.77"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="398.17,-332.92 408.76,-333.01 400.53,-326.34 398.17,-332.92"/>
+</g>
+<g id="edge12" class="edge">
+<title>powerio&#45;prob&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M252.89,-297.33C259.82,-339.51 281.57,-433.33 342,-478 374.18,-501.79 474.58,-511.07 550.23,-514.69"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="550.02,-518.19 560.16,-515.14 550.33,-511.19 550.02,-518.19"/>
+</g>
+<g id="edge6" class="edge">
+<title>powerio&#45;tx&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M624.52,-378.25C627.75,-405.38 633.35,-452.62 637.12,-484.34"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="633.63,-484.64 638.29,-494.16 640.58,-483.82 633.63,-484.64"/>
+</g>
+<g id="edge3" class="edge">
+<title>powerio&#45;tx&#45;&gt;powerio&#45;archive</title>
+<path fill="none" stroke="#4a5568" d="M676.44,-375.22C711.87,-387.08 758.21,-402.59 795.2,-414.98"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="793.83,-418.21 804.43,-418.07 796.05,-411.57 793.83,-418.21"/>
+</g>
+<g id="edge9" class="edge">
+<title>powerio&#45;dist&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M492.71,-378.25C522.86,-406.46 576.23,-456.39 610.05,-488.04"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="607.4,-490.35 617.09,-494.63 612.18,-485.24 607.4,-490.35"/>
+</g>
+<g id="node13" class="node">
+<title>powerio&#45;water</title>
+<path fill="#f4f6f8" stroke="#4a5568" d="M765.75,-459C765.75,-459 700.25,-459 700.25,-459 694.25,-459 688.25,-453 688.25,-447 688.25,-447 688.25,-427 688.25,-427 688.25,-421 694.25,-415 700.25,-415 700.25,-415 765.75,-415 765.75,-415 771.75,-415 777.75,-421 777.75,-427 777.75,-427 777.75,-447 777.75,-447 777.75,-453 771.75,-459 765.75,-459"/>
+<text xml:space="preserve" text-anchor="middle" x="733" y="-444.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;water</text>
+<text xml:space="preserve" text-anchor="middle" x="733" y="-432.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">WaterNetwork</text>
+<text xml:space="preserve" text-anchor="middle" x="733" y="-420.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">+ EPANET .inp</text>
+</g>
+<g id="edge10" class="edge">
+<title>powerio&#45;water&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M708.35,-459.17C697.93,-468.11 685.64,-478.67 674.43,-488.3"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="672.18,-485.61 666.87,-494.78 676.74,-490.93 672.18,-485.61"/>
+</g>
+<g id="edge7" class="edge">
+<title>powerio&#45;tnd&#45;&gt;powerio&#45;tx</title>
+<path fill="none" stroke="#4a5568" d="M749.64,-297.38C728.05,-307.13 702.29,-318.75 679.59,-329"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="678.45,-325.68 670.77,-332.98 681.33,-332.06 678.45,-325.68"/>
+</g>
+<g id="edge8" class="edge">
+<title>powerio&#45;tnd&#45;&gt;powerio&#45;dist</title>
+<path fill="none" stroke="#4a5568" d="M712.36,-296.45C664.61,-307.98 605.06,-322.37 556.93,-334"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="556.28,-330.56 547.38,-336.31 557.92,-337.36 556.28,-330.56"/>
+</g>
+<g id="edge11" class="edge">
+<title>powerio&#45;tnd&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M774.75,-297.26C748.81,-323.05 706.06,-368.85 679,-415 666.1,-437.01 656.24,-464.17 649.8,-484.93"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="646.51,-483.7 647.01,-494.28 653.22,-485.7 646.51,-483.7"/>
+</g>
+<g id="edge4" class="edge">
+<title>powerio&#45;tnd&#45;&gt;powerio&#45;archive</title>
+<path fill="none" stroke="#4a5568" stroke-dasharray="5,2" d="M805.1,-297.25C815.95,-325.71 835.24,-376.3 847.28,-407.89"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="843.99,-409.09 850.83,-417.18 850.53,-406.59 843.99,-409.09"/>
+</g>
+<g id="edge1" class="edge">
+<title>powerio&#45;archive&#45;&gt;powerio&#45;core</title>
+<path fill="none" stroke="#4a5568" d="M810.11,-455.43C780.95,-466.05 743.2,-479.79 710.77,-491.6"/>
+<polygon fill="#4a5568" stroke="#4a5568" points="709.61,-488.3 701.41,-495.01 712.01,-494.87 709.61,-488.3"/>
 </g>
 </g>
 </svg>

@@ -729,18 +729,16 @@ fn checked_network(
     // rule the aux reader applies, so the two PowerWorld readers agree on one
     // case. Done over the final tables because a record probe does not know
     // its position.
-    for (i, l) in loads.iter_mut().enumerate() {
-        super::drop_positional_id(&mut l.extras, &["LoadID"], i);
-    }
-    for (i, s) in shunts.iter_mut().enumerate() {
-        super::drop_positional_id(&mut s.extras, &["ShuntID"], i);
-    }
+    super::drop_positional_ids(&mut loads, &["LoadID"], |l| (l.bus, &mut l.extras));
+    super::drop_positional_ids(&mut shunts, &["ShuntID"], |s| (s.bus, &mut s.extras));
     // Branch circuits use the aux reader's positional rule: the counter is per
-    // bus pair, so the second parallel branch's "2" is the default the
-    // allocator re-derives from order.
+    // unordered bus pair, so the second parallel branch's "2" is the default
+    // the allocator re-derives from order.
     let mut parallel: HashMap<(BusId, BusId), usize> = HashMap::new();
     for br in &mut branches {
-        let nth = parallel.entry((br.from, br.to)).or_insert(0);
+        let nth = parallel
+            .entry(super::branch_pair(br.from, br.to))
+            .or_insert(0);
         *nth += 1;
         super::drop_positional_id(&mut br.extras, &[LINE_CIRCUIT], *nth - 1);
     }
@@ -756,6 +754,7 @@ fn checked_network(
                 kind: Some(crate::geo::CoordsKind::Source),
             }),
         case_metadata: crate::network::CaseMetadata::default(),
+        ac_dc_equivalent: None,
         detailed_connectivity: None,
         generated_uids: std::sync::Arc::default(),
         buses: buses.into(),
@@ -1361,7 +1360,7 @@ fn read_bus_head(b: &[u8], at: usize) -> Probe<(BusHead, usize)> {
         evlo: None,
         area,
         zone,
-        name: Some(String::from_utf8_lossy(name).into_owned()),
+        name: super::bus_name(&String::from_utf8_lossy(name), BusId(num)),
         uid: None,
         location: bus_tail_location(b, c.pos, unk),
         extras: Extras::new(),
@@ -2146,9 +2145,12 @@ fn read_standard_branch_head(
         x,
         b: b_chg,
         charging: None,
-        rate_a: rates[0],
-        rate_b: rates[1],
-        rate_c: rates[2],
+        rate_a: crate::thermal_limit::from_zero_unlimited(rates[0])
+            .map_err(|_| "invalid branch rating")?,
+        rate_b: crate::thermal_limit::from_zero_unlimited(rates[1])
+            .map_err(|_| "invalid branch rating")?,
+        rate_c: crate::thermal_limit::from_zero_unlimited(rates[2])
+            .map_err(|_| "invalid branch rating")?,
         rating_sets: Vec::new(),
         current_ratings: None,
         tap,
@@ -2236,9 +2238,9 @@ fn read_step_up_transformer_head(
         x: x_device * mbase / MVA_BASE,
         b: 0.0,
         charging: None,
-        rate_a: 0.0,
-        rate_b: 0.0,
-        rate_c: 0.0,
+        rate_a: f64::INFINITY,
+        rate_b: f64::INFINITY,
+        rate_c: f64::INFINITY,
         rating_sets: Vec::new(),
         current_ratings: None,
         tap: 1.0,
@@ -2499,6 +2501,7 @@ mod tests {
             base_frequency: crate::network::DEFAULT_BASE_FREQUENCY,
             geo: None,
             case_metadata: crate::network::CaseMetadata::default(),
+            ac_dc_equivalent: None,
             detailed_connectivity: None,
             generated_uids: std::sync::Arc::default(),
             buses: Vec::new().into(),

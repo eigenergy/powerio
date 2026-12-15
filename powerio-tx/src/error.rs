@@ -8,6 +8,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error(
+        "this operation does not support balanced AC/DC equivalent equipment; select a qualified coupled model or an explicit projection"
+    )]
+    UnsupportedAcDc,
     #[error("missing required MATPOWER field `{0}`")]
     MissingField(&'static str),
 
@@ -86,6 +90,15 @@ pub enum Error {
 
     #[error("base MVA must be a positive, finite number, got {base}")]
     InvalidBaseMva { base: f64 },
+
+    #[error("a finite thermal limit must be nonnegative and finite, got {magnitude}")]
+    InvalidThermalLimit { magnitude: f64 },
+
+    #[error("the voltage-dependent load at bus {bus} {reason}")]
+    InvalidLoadVoltageModel {
+        bus: BusId,
+        reason: crate::load_voltage::LoadVoltageError,
+    },
 
     #[error("invalid normalize option `{field}`: {value}")]
     InvalidNormalizeOption { field: &'static str, value: f64 },
@@ -171,6 +184,7 @@ impl Error {
     /// error here until it is coded.
     pub fn code(&self) -> &'static DiagnosticInfo {
         match self {
+            Error::UnsupportedAcDc => &codes::REQUEST_ACDC_UNSUPPORTED,
             Error::MissingField(_)
             | Error::ShortRow { .. }
             | Error::BadFloat { .. }
@@ -179,6 +193,10 @@ impl Error {
             Error::FormatRead {
                 format: "sincal", ..
             } => &codes::PARSE_SINCAL_MALFORMED,
+            Error::FormatRead {
+                format: "matpower-acdc",
+                ..
+            } => &codes::PARSE_MATPOWER_ACDC_MALFORMED,
             Error::FormatRead { .. } => &codes::PARSE_SOURCE_MALFORMED,
             Error::Emit { .. } => &codes::EMIT_FORMAT_REQUIRED_VALUE_MISSING,
             Error::Io(_) => &codes::READ_IO_FAILED,
@@ -194,6 +212,8 @@ impl Error {
             Error::NoReferenceBus => &codes::CANONICALIZE_NORMALIZE_NO_REFERENCE_BUS,
             Error::ReferenceBusCount { .. } => &codes::BUILD_INDEX_REFERENCE_BUS_COUNT,
             Error::InvalidBaseMva { .. } => &codes::CANONICALIZE_NORMALIZE_INVALID_BASE_MVA,
+            Error::InvalidThermalLimit { .. } => &codes::VALIDATE_THERMAL_LIMIT_INVALID,
+            Error::InvalidLoadVoltageModel { .. } => &codes::VALIDATE_LOAD_VOLTAGE_INVALID,
             Error::InvalidNormalizeOption { .. } => &codes::CANONICALIZE_NORMALIZE_INVALID_OPTION,
             Error::UngroundedComponent { .. } => &codes::BUILD_INDEX_UNGROUNDED_COMPONENT,
             Error::ClosedSwitch { .. } => &codes::BUILD_SWITCH_CLOSED,
@@ -215,7 +235,9 @@ impl Error {
             // WriteUnsupported keeps the Request category so bindings
             // surface it the same way (a ValueError, not a data error): the
             // request named a format the writer can't produce.
-            Error::UnknownFormat(_) | Error::WriteUnsupported { .. } => C::Request,
+            Error::UnsupportedAcDc | Error::UnknownFormat(_) | Error::WriteUnsupported { .. } => {
+                C::Request
+            }
             Error::Emit { .. } => C::Output,
             // Malformed or unparseable input. Only the parser/format readers
             // raise these.
@@ -241,6 +263,8 @@ impl Error {
             | Error::NoReferenceBus
             | Error::ReferenceBusCount { .. }
             | Error::InvalidBaseMva { .. }
+            | Error::InvalidThermalLimit { .. }
+            | Error::InvalidLoadVoltageModel { .. }
             | Error::InvalidNormalizeOption { .. }
             | Error::UngroundedComponent { .. }
             | Error::ClosedSwitch { .. }
@@ -315,6 +339,7 @@ mod tests {
             Error::NoReferenceBus,
             Error::reference_bus_count(2),
             Error::InvalidBaseMva { base: 0.0 },
+            Error::InvalidThermalLimit { magnitude: -1.0 },
             Error::InvalidNormalizeOption {
                 field: "angle_bound_pad",
                 value: 0.0,

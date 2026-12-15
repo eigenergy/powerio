@@ -132,20 +132,24 @@ fn case3_balanced_maps_exactly() {
         0.9959
     ));
 
-    // The load-shape schedule has no typed model and is preserved untyped so
-    // it round-trips to MG-RAVENS; the finding names the class.
-    assert!(
-        net.untyped_objects()
-            .iter()
-            .any(|u| u.class == "EnergyConsumerSchedule" && u.name == "ls1")
+    let shape = net
+        .untyped_objects()
+        .iter()
+        .find(|u| u.class == "EnergyConsumerSchedule" && u.name == "ls1")
+        .and_then(powerio_dist::UntypedObject::regular_load_shape)
+        .expect("native schedule provides dimensionless hourly multipliers");
+    assert_eq!(shape.interval_seconds, 3600.0);
+    assert_eq!(
+        shape.p,
+        [
+            0.005, 0.010, 0.015, 0.020, 0.025, 0.030, 0.035, 0.040, 0.045, 0.050
+        ]
     );
+    assert_eq!(shape.q, shape.p);
     assert!(
-        net.warnings
+        !net.warnings
             .iter()
-            .any(|w| w.contains("READ.RAVENS_DIST.CLASS_UNMAPPED")
-                && w.contains("EnergyConsumerSchedule")),
-        "warnings: {:?}",
-        net.warnings
+            .any(|w| w.contains("EnergyConsumerSchedule"))
     );
 }
 

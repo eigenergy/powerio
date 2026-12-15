@@ -43,6 +43,28 @@ pub(crate) mod read;
 mod source;
 mod write;
 
+/// Parse a distribution MG-RAVENS file using the explicitly supplied OpenDSS
+/// feeder to identify missing neutrals. Only matching lines and positions
+/// supply conductors. The module retains the original RAVENS source.
+///
+/// # Errors
+/// Either input cannot be read or the RAVENS input has an invalid profile.
+pub fn parse_with_opendss(
+    source: powerio_core::Source,
+    opendss: &powerio_core::Source,
+    limits: crate::DssReadLimits,
+) -> Result<powerio_core::PioModule<crate::MulticonductorNetwork>, powerio_core::Error> {
+    let companion =
+        crate::dss::geometry::companion::Companion::read(opendss, limits).map_err(|err| {
+            powerio_core::Error::new(err.code(), err.to_string()).with_source(opendss.clone())
+        })?;
+    crate::convert::parse_configured(
+        source.with_format(powerio_core::FormatId::new("ravens-json")?),
+        limits,
+        Some(&companion),
+    )
+}
+
 pub(crate) use write::emit_ravens_json_text;
 
 /// Extras key carrying an imported `IdentifiedObject.mRID`. Prefixed like
@@ -102,6 +124,62 @@ pub(crate) const SWITCH_CLASSES: &[&str] = &[
     "Jumper",
 ];
 pub(crate) const SWITCH_CLASS_KEY: &str = "ravens_switch_class";
+
+/// Schedule choices for the one native EnergyConsumer.LoadProfile pointer.
+fn profile_schedules(
+    profile: &serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = &str> + Clone {
+    [
+        "EnergyConnectionProfile.dssDaily",
+        "EnergyConnectionProfile.dssYearly",
+        "EnergyConnectionProfile.dssDuty",
+    ]
+    .into_iter()
+    .filter_map(|key| profile.get(key)?.as_str())
+}
+
+/// Bound pairwise winding tests and dense conductor matrices on input and output.
+const MAX_MATRIX_DIM: usize = 64;
+
+/// OpenDSS-derived files store the ratio in step and 100 times that ratio
+/// in the increment. Standard CIM uses the step position and a percent increment.
+fn tap_ratio(row: &serde_json::Map<String, serde_json::Value>) -> f64 {
+    let number = |key: &str| row.get(key).and_then(serde_json::Value::as_f64);
+    let neutral = number("TapChanger.neutralStep").unwrap_or(0.0);
+    let increment = number("RatioTapChanger.stepVoltageIncrement");
+    let step = number("TapChanger.step").unwrap_or(neutral);
+    if increment.is_some_and(|v| (v - 100.0 * step).abs() <= 1e-10 && step > 0.0)
+        || increment.is_none() && (0.5..=1.5).contains(&step)
+    {
+        step
+    } else {
+        1.0 + (step - neutral) * increment.unwrap_or(0.0) / 100.0
+    }
+}
+
+/// Native phase labels identify the branch for a delta injection.
+fn channel_labels(
+    configuration: crate::Configuration,
+    map: &[String],
+    n: usize,
+) -> Option<Vec<&'static str>> {
+    let neutral = map.iter().position(|t| crate::cim::is_wire_neutral(t));
+    let channels = crate::calc_connection_channels(configuration, map.len(), n, neutral).ok()?;
+    channels
+        .into_iter()
+        .map(|channel| {
+            let from = terminal_phase(&map[channel.from])?;
+            let to = channel.to.and_then(|i| terminal_phase(&map[i]));
+            match (from, to) {
+                (phase, None | Some("N")) | ("N", Some(phase)) => Some(phase),
+                ("A", Some("B")) | ("B", Some("A")) => Some("A"),
+                ("B", Some("C")) | ("C", Some("B")) => Some("B"),
+                ("A", Some("C")) | ("C", Some("A")) => Some("C"),
+                _ => None,
+            }
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
