@@ -560,6 +560,10 @@ def nominal_profiles(network):
         if (name in by_load or not all(numbers(load[k]) for k in ("p_nom", "q_nom"))
                 or len(load["p_nom"]) != len(load["q_nom"]) or "duty" in extras):
             raise ValueError(f"Invalid nominal load {name}")
+        # A static projection may have lost all schedules. It still has
+        # a nominal voltage solution. Compare that loss separately.
+        if not profiles and not ({"daily", "yearly", "time_series"} & extras.keys()):
+            continue
         if "time_series" in extras:
             refs = extras["time_series"]
             if set(refs) != {"p_nom", "q_nom"} or {"daily", "yearly"} & extras.keys():
@@ -579,7 +583,7 @@ def nominal_profiles(network):
             raise ValueError(f"Inconsistent time axes for {name}")
         used.update((active, reactive))
         by_load[name] = (times, p, q)
-    if not by_load or used != profiles.keys() or network.get("commands") or network.get("options"):
+    if not network["loads"] or used != profiles.keys() or network.get("commands") or network.get("options"):
         raise ValueError("Unexpected schedules, commands or options in nominal case")
     return by_load
 

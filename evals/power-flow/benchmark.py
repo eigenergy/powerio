@@ -175,6 +175,28 @@ def unique_labels(points, aliases, candidates):
     return {name for name in points if {name, aliases.get(name)} & candidates}
 
 
+def named_pairing(original, returned):
+    """PowerSystems can reuse a bus number for a different named bus on return."""
+    def names(path):
+        if not path or not path.is_file():
+            return {}
+        buses = json.loads(path.read_text())["value"]["data"]["buses"]
+        by_name = {}
+        for bus in buses:
+            # The UCTE node code becomes the primary name. Its second
+            # name column retains the original geographical name.
+            name = bus.get("extras", {}).get("ucte_geographical_name") or bus.get("name")
+            if not name or name in by_name:
+                return {}
+            by_name[name] = str(bus["id"])
+        return by_name
+
+    a, b = names(original), names(returned)
+    if a and a.keys() == b.keys():
+        return {label: b[name] for name, label in a.items()}
+    return None
+
+
 def match_labels(source, target, original_ir, element_map):
     # Accept only an exact one-to-one correspondence through stable labels,
     # the writer's element map, or explicitly named buses in both files.
@@ -368,7 +390,7 @@ def compare(source, target, original_ir=None, element_map=None, pairing=None):
     metrics.update(compare_branch_powers(source, target, pairing))
     power_flow = {m["status"] for m in metrics.values()}
     metrics["admittance_relative_2_norm"] = compare_admittance(source, target, pairing)
-    if source.get("nominal_profiles") and target.get("nominal_profiles"):
+    if source.get("nominal_profiles") is not None and target.get("nominal_profiles") is not None:
         profiles = source["nominal_profiles"]
         metrics["schedule_samples"] = record("agree" if profiles == target["nominal_profiles"] else "different",
                                              loads=len(profiles), samples=sum(len(t) for t, _, _ in profiles.values()))
@@ -771,7 +793,21 @@ def main():
         if f"{name}/lightsim-source" in solved:
             case["same_file_in_lightsim"] = compare(reference, solved[f"{name}/lightsim-source"])
         for key, (target, direction, ir, element_map) in ready.items():
-            case["conversions"][target][direction] = compare(reference, solved[key], ir, element_map)
+            other = solved[key]
+            if name == "mg-ravens-case3" and target == "dss":
+                comparison = compare_on_nodes(
+                    reference, other, case["source"]["companion"]["nodes"],
+                    "Nine named phases. OpenDSS folds the internal source impedance into the circuit.")
+            else:
+                pairing = None
+                if (case["source"]["format"] == "powersystems-json" and direction == "round_trip"
+                        and other["status"] == reference["status"] == "solved"):
+                    pairing = named_pairing(ir, requests[key][2])
+                    if pairing and (pairing.keys() != reference["voltage"].keys()
+                                    or set(pairing.values()) != other["voltage"].keys()):
+                        pairing = None
+                comparison = compare(reference, other, ir, element_map, pairing)
+            case["conversions"][target][direction] = comparison
         for target, pair in case["conversions"].items():
             route = f"{name}/{target}"
             if route + "/pmd-direct" in solved:

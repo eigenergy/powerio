@@ -166,6 +166,37 @@ class ReferenceChecks(unittest.TestCase):
         self.assertEqual(old[0], changed[0])
         self.assertNotEqual(old[1], changed[1])
 
+    def test_power_systems_return_reuses_numbers_but_preserves_names(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from benchmark import named_pairing
+
+        with TemporaryDirectory() as tmp:
+            original, returned = Path(tmp) / "original", Path(tmp) / "returned"
+
+            def write(path, buses):
+                path.write_text(json.dumps({"value": {"data": {"buses": buses}}}))
+
+            write(original, [{"id": 2, "name": "b"}, {"id": 1, "name": "a"}])
+            write(returned, [{"id": 1, "name": "code", "extras": {"ucte_geographical_name": "b"}},
+                             {"id": 2, "name": "a"}])
+            self.assertEqual(named_pairing(original, returned), {"2": "1", "1": "2"})
+            write(returned, [{"id": 1, "name": "a"}, {"id": 2, "name": "a"}])
+            self.assertIsNone(named_pairing(original, returned))
+
+    def test_static_projection_compares_voltages_and_reports_lost_profile(self):
+        from solvers import nominal_snapshot
+
+        load = {"name": "l", "p_nom": [2], "q_nom": [1], "extras": {}}
+        _, static = nominal_snapshot({"untyped": [], "loads": [load]})
+        original = solution({"1": [1, 0]}, [[0, 0, 1, 0]])
+        original["nominal_profiles"] = {"l": ([60], [1], [1])}
+        result = compare(original, {**original, "nominal_profiles": static})
+        self.assertEqual(result["metrics"]["voltage_pu"]["status"], "agree")
+        self.assertEqual(result["metrics"]["schedule_samples"]["status"], "different")
+
     def test_nominal_snapshot_preserves_input_and_validates_references(self):
         from solvers import nominal_snapshot
 
