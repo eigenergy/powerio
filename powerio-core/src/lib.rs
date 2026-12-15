@@ -2,21 +2,30 @@
 //!
 //! This crate owns source buffers, diagnostics, operation errors, the generic
 //! [`PioModule`], repeated value containers, and output destinations. It does
-//! not own electrical network, calculation, matrix, or dynamic value types.
+//! not own electrical network, calculation, matrix, or dynamic value types;
+//! [`electrical`] holds only the scalar formulas both network families share
+//! and [`dense`] the one small dense elimination kernel they share.
 
 mod bounded;
 pub mod cim;
 pub mod codes;
 mod component_id;
+pub mod crs;
+pub mod dense;
 mod diagnostic;
+pub mod electrical;
+mod element_map;
 mod error;
 mod module;
 pub(crate) mod nonfinite;
 mod output;
 mod records;
 mod scenario;
+mod simulation_time;
 mod source;
+mod tagged;
 mod time_series;
+pub mod union_find;
 mod validation;
 
 pub use codes::CORE_DIAGNOSTIC_CODES;
@@ -26,6 +35,7 @@ pub use diagnostic::{
     ErrorCategory, attach_retention_details, check_registry, check_scope_ownership,
     code_is_well_formed, render_diagnostic, render_diagnostics,
 };
+pub use element_map::{ElementMap, RowRef};
 pub use error::Error;
 pub use module::{PioModule, StagedEdit};
 pub use output::{
@@ -37,7 +47,10 @@ pub use records::{
     SourceDescriptor, SourceId, SourceMapEntry, SourceRelation, SourceSpan,
 };
 pub use scenario::{SCENARIO_PROBABILITY_TOLERANCE, Scenario, ScenarioId, ScenarioSet};
-pub use source::{FormatId, IntoSource, MEMORY_SOURCE_NAME, Source, SourceBuffer};
+pub use simulation_time::{SimulationDuration, SimulationInstant};
+pub use source::{
+    FormatId, IntoSource, MEMORY_SOURCE_NAME, Source, SourceBuffer, SourceTree, SourceTreeLimits,
+};
 pub use time_series::{TimePoint, TimeSeries};
 
 /// Decode time record limits, shared by every PowerIO serialization.
@@ -65,13 +78,17 @@ pub mod limits {
 /// the mutable diagnostic collector and the checked dimension helper are
 /// crate private; each emitting sibling crate carries its own byte identical
 /// crate-private collector copy instead of importing one through a hidden
-/// path. Two items remain, both re-exported here. The nonfinite serde
+/// path. Three items remain, all re-exported here. The nonfinite serde
 /// adapter pair wraps a whole serializer or deserializer inside the network
 /// types' serde trait impls; duplicating that machinery per crate would let
 /// the one shared float spelling diverge. `__commit_staged_file` commits a
 /// file a streaming writer outside this crate already staged itself, for a
 /// writer whose artifact must never be materialized in memory; every other
-/// commit goes through [`Destination`]. Both stay a single hidden seam:
+/// commit goes through [`Destination`]. `ElementMapBuilder` records the rows
+/// a writer writes; the balanced writers in `powerio-tx` and the facade's IR
+/// serializer build one, and only the finished [`ElementMap`] reaches users,
+/// so its signature may change. `tagged_record` streams tagged network bodies.
+/// These helpers stay a single hidden seam:
 /// unstable, never re-exported by the facade, and not accepted or returned
 /// by any public PowerIO operation.
 #[doc(hidden)]
@@ -84,6 +101,11 @@ pub mod __implementation {
     /// Commit an already staged file onto its destination without
     /// materializing the artifact in memory first.
     pub use crate::output::__commit_staged_file;
+
+    pub use crate::tagged::tagged_record;
+
+    /// Record the rows a writer writes into an element map.
+    pub use crate::element_map::ElementMapBuilder;
 }
 
 /// Declare one crate's diagnostic registry.
@@ -122,7 +144,7 @@ mod tests {
     /// `__implementation` the comment does not name, would go unnoticed
     /// without this: `__implementation` must be the crate's only top level
     /// `#[doc(hidden)]` item, and its own direct items must be exactly the
-    /// two the comment names.
+    /// four the comment names.
     #[test]
     fn hidden_root_items_match_the_implementation_module_note() {
         let source = include_str!("lib.rs");
@@ -165,6 +187,8 @@ mod tests {
             vec![
                 "pub mod nonfinite {".to_owned(),
                 "pub use crate::output::__commit_staged_file;".to_owned(),
+                "pub use crate::tagged::tagged_record;".to_owned(),
+                "pub use crate::element_map::ElementMapBuilder;".to_owned(),
             ],
             "__implementation's direct items no longer match the audit note above it"
         );

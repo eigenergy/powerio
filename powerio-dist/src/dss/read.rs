@@ -95,8 +95,9 @@ pub(crate) fn parse_dss_collecting(
     source: &powerio_core::Source,
     diags: &mut crate::collect::Diagnostics,
     replay: &mut Option<ReplayContext>,
+    limits: super::raw::DssReadLimits,
 ) -> Result<MulticonductorNetwork> {
-    let raw = super::raw::parse_raw_from_source(source)?;
+    let raw = super::raw::parse_raw_from_source(source, limits)?;
     *replay = Some(ReplayContext {
         absolute_dependency: raw.absolute_dependency,
         dependencies: raw.dependencies.clone(),
@@ -106,11 +107,24 @@ pub(crate) fn parse_dss_collecting(
         d.severity() == powerio_core::DiagnosticSeverity::Error
             && d.code() != C::READ_DSS_GEOMETRY_UNRESOLVED.code
     });
+    // A read that stopped at a limit says so in the error itself: the first
+    // such diagnostic names the limit, and `DssReadLimits` raises two of them.
+    let limit = found
+        .iter()
+        .find(|d| d.code() == C::READ_DSS_INCLUDE_BUDGET.code)
+        .map(|d| d.message().to_owned());
     diags.absorb(found);
     if invalid {
+        let message = match limit {
+            Some(limit) => format!(
+                "the read stopped at a limit: {limit}. `DssReadLimits` raises the include byte \
+                 and property limits"
+            ),
+            None => "the static electrical snapshot could not be materialized; see the component diagnostics".into(),
+        };
         return Err(crate::error::Error::FormatRead {
             format: "OpenDSS",
-            message: "the static electrical snapshot could not be materialized; see the component diagnostics".into(),
+            message,
         });
     }
     Ok(net)
@@ -127,8 +141,21 @@ pub fn to_network_from_raw(
     snapshot_network(raw)
 }
 
-#[allow(clippy::too_many_lines)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoweringProfile {
+    StaticSnapshot,
+    SequentialSimulation,
+}
+
 fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnostics::Diagnostic>) {
+    lower_network_with_profile(raw, LoweringProfile::StaticSnapshot)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn lower_network_with_profile(
+    raw: &RawDss,
+    profile: LoweringProfile,
+) -> (MulticonductorNetwork, Vec<crate::diagnostics::Diagnostic>) {
     let mut diags = crate::collect::Diagnostics::new();
     diags.absorb(raw.diagnostics.iter().cloned());
     let mut rd = Reader {
@@ -202,7 +229,7 @@ fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnost
     }
     rd.classify_regulators();
     // Register all original terminals before allocating virtual source nodes.
-    if let Err(error) = rd.resolved_sources(raw) {
+    if let Err(error) = rd.resolved_sources(raw, profile) {
         rd.warn(&C::READ_DSS_SOURCE_UNRESOLVED, error);
     }
     let mut outside_profile: std::collections::BTreeMap<&str, usize> =
@@ -213,9 +240,17 @@ fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnost
                 .iter()
                 .find(|class| **class == obj.class)
             {
-                *outside_profile.entry(class).or_default() += 1;
+                let interpreted_in_sim = profile == LoweringProfile::SequentialSimulation
+                    && matches!(*class, "loadshape" | "growthshape");
+                if !interpreted_in_sim {
+                    *outside_profile.entry(class).or_default() += 1;
+                }
             }
-            rd.net.untyped_objects_mut().push(UntypedObject::from(obj));
+            if !(profile == LoweringProfile::SequentialSimulation
+                && matches!(obj.class.as_str(), "loadshape" | "growthshape"))
+            {
+                rd.net.untyped_objects_mut().push(UntypedObject::from(obj));
+            }
         }
     }
     // The static circuit profile: equipment and topology. Schedules,
@@ -225,6 +260,15 @@ fn snapshot_network(raw: &RawDss) -> (MulticonductorNetwork, Vec<crate::diagnost
     // solve. A `.dss` script parse never claims a solve occurred.
     for (class, count) in outside_profile {
         if class == "loadshape" {
+            let count = rd
+                .net
+                .untyped_objects()
+                .iter()
+                .filter(|u| u.class == "loadshape" && u.regular_load_shape().is_none())
+                .count();
+            if count == 0 {
+                continue;
+            }
             rd.diags.push(&C::READ_DSS_RETAINED_SOURCE_ONLY, format!(
                 "{count} `loadshape` object(s): static Load UseActual assignments are resolved when referenced; time-varying simulation remains source-only"
             ));
@@ -648,60 +692,16 @@ impl Reader<'_> {
     /// (~1352-1360). like= splices the source's boundaries in the raw
     /// layer, matching MakeLike's copy of the recalculated values.
     fn load_power(&mut self, obj: &RawObject) -> LoadPower {
-        let mut s = LoadPower {
-            kw: dd::load::KW,
-            // Constructor kvarBase is 5.0, never observable: spec 1
-            // requires a kvar write and the first spec 0 boundary
-            // overwrites the seed.
-            kvar: 0.0,
-            pf: dd::load::PF,
-            spec_kvar: false, // LoadSpecType: false = 0, true = 1
-            kw_written: false,
-            pf_written: false,
-            pf_specified: false,
-        };
+        let mut s = LoadPower::default();
         let mut start = 0;
         for end in obj.edit_bounds() {
             for p in &obj.props[start..end] {
-                let Some(key @ ("kw" | "kvar" | "pf")) = p.name.as_deref() else {
-                    continue;
-                };
-                let Some(v) = self.f64_prop(Some(&p.value)) else {
-                    continue;
-                };
-                match key {
-                    "kw" => {
-                        s.kw = v;
-                        s.spec_kvar = false;
-                        s.kw_written = true;
-                    }
-                    "kvar" => {
-                        s.kvar = v;
-                        s.spec_kvar = true;
-                    }
-                    _ => {
-                        s.pf = v;
-                        s.pf_written = true;
-                    }
+                if let Some(key @ ("kw" | "kvar" | "kva" | "pf")) = p.name.as_deref() {
+                    s.property(key, &p.value, Some(self.vars));
                 }
             }
             start = end;
-            // RecalcElementData at the edit boundary.
-            if s.spec_kvar {
-                let kva = s.kw.hypot(s.kvar);
-                if kva > 0.0 {
-                    s.pf = s.kw / kva;
-                    // Mixed signs make PF negative (Sign(kWBase*kvarBase)).
-                    if s.kw * s.kvar < 0.0 {
-                        s.pf = -s.pf;
-                    }
-                }
-            } else {
-                s.kvar = s.kw * (1.0 / (s.pf * s.pf) - 1.0).sqrt();
-                if s.pf < 0.0 {
-                    s.kvar = -s.kvar;
-                }
-            }
+            s.finish();
         }
         s
     }
@@ -789,7 +789,12 @@ impl Reader<'_> {
             self.defaulted("load", &obj.name, "kw");
         }
         // Mark the walked properties consumed so they stay out of extras.
-        let _ = (props.get("kw"), props.get("kvar"), props.get("pf"));
+        let _ = (
+            props.get("kw"),
+            props.get("kvar"),
+            props.get("pf"),
+            props.get("kva"),
+        );
         // When the final spec is 0, q derives from the power factor; the
         // source pf rides in extras so the dss writer can emit pf= and let
         // the engine do its own trigonometry — transcendental rounding
@@ -846,7 +851,7 @@ impl Reader<'_> {
             extras.insert("model".into(), model.into());
         }
         let v_phase = if phases >= 2 && configuration == Configuration::Wye {
-            kv * 1e3 / 3f64.sqrt()
+            crate::electrical::calc_wye_phase_voltage(kv * 1e3)
         } else {
             kv * 1e3
         };
@@ -1397,15 +1402,7 @@ impl Reader<'_> {
                 spec.default_kvar
             });
         let kv = self.f64_or(props, "kv", spec.class, &obj.name, spec.default_kv);
-        // A wye bank's kv is line to line for 2 or 3 phases, line to neutral
-        // otherwise. A delta bank's kv is line to line across each branch.
-        let v_ref = if conn_delta {
-            kv * 1e3
-        } else if phases == 2 || phases == 3 {
-            kv * 1e3 / 3f64.sqrt()
-        } else {
-            kv * 1e3
-        };
+        let v_ref = bank_coil_voltage(kv, phases, conn_delta);
         // `kvar_shunt_matrix` divides by `v_ref * v_ref`; a positive but tiny
         // `v_ref` can square to zero (or a non-finite) and turn the admittance
         // into an infinity, so reject the squared value here too.
@@ -1525,7 +1522,11 @@ impl Reader<'_> {
                         q_written = true;
                     }
                     if pf != 0.0 {
-                        kvar = kw * (pf.acos().tan()).copysign(pf);
+                        kvar = kw
+                            * powerio_core::electrical::calc_reactive_ratio(
+                                pf,
+                                powerio_core::electrical::ReactiveRatioForm::OpenDss,
+                            );
                     }
                 }
                 _ => {
@@ -1923,7 +1924,7 @@ impl Reader<'_> {
             })
             .unwrap_or(dd::pvsystem::KV);
         Some(match ibr.topology {
-            IbrTopology::FourLeg => kv * 1e3 / 3f64.sqrt(),
+            IbrTopology::FourLeg => crate::electrical::calc_wye_phase_voltage(kv * 1e3),
             IbrTopology::SinglePhase | IbrTopology::ThreeLeg => kv * 1e3,
         })
     }
@@ -1967,10 +1968,24 @@ impl Reader<'_> {
         let target = props
             .get("transformer")
             .map_or_else(String::new, |v| v.text.clone());
-        self.warn(&C::READ_DSS_VALUE_UNSUPPORTED, format!(
-            "regcontrol {}: voltage regulation is ignored; transformer `{target}` keeps its written taps",
-            obj.name
-        ));
+        let target_exists = self
+            .net
+            .transformers()
+            .iter()
+            .any(|transformer| transformer.name.eq_ignore_ascii_case(&target));
+        if target_exists {
+            self.warn(&C::READ_DSS_CONTROL_NOT_EXECUTED, format!(
+                "regcontrol {} is retained without running it; transformer `{target}` keeps its written taps", obj.name
+            ));
+        } else {
+            self.warn(
+                &C::READ_DSS_REFERENCE_DROPPED,
+                format!(
+                    "regcontrol {} names undeclared transformer `{target}`",
+                    obj.name
+                ),
+            );
+        }
         if !target.is_empty() {
             self.regulated.insert(target.to_ascii_lowercase());
         }
@@ -2117,6 +2132,33 @@ pub(super) fn delta_edges(n: usize, phases: usize) -> Vec<(usize, usize)> {
     }
 }
 
+/// The coil voltage, volts, of an OpenDSS capacitor or reactor bank rated
+/// `kv`: [`bank_coil_rating`] of `kv · 1e3`. The shunt and common return
+/// bank readers and the matching writers read it.
+pub(super) fn bank_coil_voltage(kv: f64, phases: usize, conn_delta: bool) -> f64 {
+    bank_coil_rating(kv * 1e3, phases, conn_delta)
+}
+
+/// The coil voltage of an OpenDSS capacitor or reactor bank rated
+/// `voltage`, in the unit of `voltage`: a WYE bank's rating is line to line
+/// for 2 or 3 phases and its coil voltage is `voltage / √3`; otherwise (one
+/// phase, more than three, or any DELTA bank, whose rating is across each
+/// branch) the coil voltage is the rating. The one OpenDSS bank voltage
+/// rule: [`bank_coil_voltage`] states it in volts, and the rated `Reactor`
+/// reader in kilovolts, as `Reactor.pas` forms `PhasekV`.
+pub(super) fn bank_coil_rating(voltage: f64, phases: usize, conn_delta: bool) -> f64 {
+    if !conn_delta && matches!(phases, 2 | 3) {
+        crate::electrical::calc_wye_phase_voltage(voltage)
+    } else {
+        voltage
+    }
+}
+
+/// The susceptance matrix of an OpenDSS shunt bank of `kvar` at coil voltage
+/// `v_ref` over `map`: each coil (a DELTA branch of [`delta_edges`], or a
+/// WYE phase to ground) carries an equal share of the rated power,
+/// `calc_rated_admittance(b_sign · kvar · 1e3 / coils, v_ref)`, stamped by
+/// [`crate::connection::calc_coil_susceptance_matrix`].
 pub(super) fn kvar_shunt_matrix(
     map: &[String],
     phases: usize,
@@ -2126,26 +2168,27 @@ pub(super) fn kvar_shunt_matrix(
     b_sign: f64,
 ) -> Option<ConductorMatrix> {
     let dim = map.len();
-    let mut susceptance = vec![vec![0.0; dim]; dim];
-    if conn_delta {
+    let coils: Vec<crate::connection::ConnectionChannel> = if conn_delta {
         let edges = delta_edges(dim, phases);
         if edges.is_empty() || map.iter().any(|t| t == "0") {
             return None;
         }
-        let b_branch = b_sign * kvar * 1e3 / edges.len() as f64 / (v_ref * v_ref);
-        for (from, to) in edges {
-            susceptance[from][from] += b_branch;
-            susceptance[to][to] += b_branch;
-            susceptance[from][to] -= b_branch;
-            susceptance[to][from] -= b_branch;
-        }
+        edges
+            .into_iter()
+            .map(|(from, to)| crate::connection::ConnectionChannel { from, to: Some(to) })
+            .collect()
     } else {
-        let b_phase = b_sign * kvar * 1e3 / phases as f64 / (v_ref * v_ref);
-        for (idx, row) in susceptance.iter_mut().enumerate().take(phases) {
-            row[idx] = b_phase;
-        }
-    }
-    Some(susceptance)
+        (0..phases.min(dim))
+            .map(|from| crate::connection::ConnectionChannel { from, to: None })
+            .collect()
+    };
+    let b =
+        crate::electrical::calc_rated_admittance(b_sign * kvar * 1e3 / coils.len() as f64, v_ref);
+    Some(crate::connection::calc_coil_susceptance_matrix(
+        dim,
+        &coils,
+        &vec![b; coils.len()],
+    ))
 }
 
 fn bus_spec(v: Option<&Value>, fallback: &str) -> BusSpec {
@@ -2291,7 +2334,13 @@ mod tests {
             )
             .unwrap();
             let mut diagnostics = crate::collect::Diagnostics::new();
-            let net = parse_dss_collecting(&source, &mut diagnostics, &mut None).unwrap();
+            let net = parse_dss_collecting(
+                &source,
+                &mut diagnostics,
+                &mut None,
+                crate::dss::DssReadLimits::default(),
+            )
+            .unwrap();
             assert_eq!(net.shunts().len(), usize::from(command == "Open"));
             assert_eq!(
                 net.lines().iter().any(|l| l.name == "l"),
@@ -2569,6 +2618,34 @@ mod tests {
         assert!((q - 20e3).abs() < 1e-9);
         // The writer must emit kvar=, not pf=.
         assert!(!l.extras.contains_key("pf"));
+    }
+
+    #[test]
+    fn load_kva_and_pf_decode_and_round_trip_without_stale_kva_extra() {
+        let net = parse_dss_str(
+            "New Circuit.c\n\
+             New Load.pos bus1=b.1 phases=1 kv=7.2 kva=20 pf=0.9\n\
+             New Load.neg bus1=b.2 phases=1 kv=7.2 kva=20 pf=-0.9\n\
+             New Load.def bus1=b.3 phases=1 kv=7.2 kva=20",
+        );
+        let pos = &net.loads()[0];
+        let neg = &net.loads()[1];
+        let def = &net.loads()[2];
+        assert!((pos.p_nom[0] - 18_000.0).abs() < 1e-9);
+        assert!((pos.q_nom[0] - 8_717.797_887_081_348).abs() < 1e-6);
+        assert!(!pos.extras.contains_key("kva"));
+        assert!((neg.p_nom[0] - 18_000.0).abs() < 1e-9);
+        assert!((neg.q_nom[0] + 8_717.797_887_081_348).abs() < 1e-6);
+        assert!((def.p_nom[0] - 17_600.0).abs() < 1e-9);
+
+        // Fresh DSS emission carries kw= and pf=, and respects typed p_nom edits
+        // without a leftover kva= extra overriding them on readback.
+        let mut edited = net.clone();
+        edited.loads_mut()[0].p_nom[0] = 27_000.0;
+        let emitted = crate::dss::write::emit_dss_text(&edited).text;
+        assert!(!emitted.to_ascii_lowercase().contains("kva="), "{emitted}");
+        let reparsed = parse_dss_str(&emitted);
+        assert!((reparsed.loads()[0].p_nom[0] - 27_000.0).abs() < 1e-9);
     }
 
     #[test]

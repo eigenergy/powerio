@@ -98,6 +98,9 @@ impl DcPfInstance {
         mut network: BalancedNetwork,
         hvdc_treatment: HvdcTreatment,
     ) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         require_reference(&network)?;
         let totals = aggregate_bus_elements(&network, hvdc_treatment);
@@ -145,6 +148,9 @@ impl DcPfInstance {
     /// The replacement has no reference bus or changes an identity layout used
     /// by the initial point.
     pub fn with_network(mut self, mut network: BalancedNetwork) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         let mut replacement = Self::from_network_with_hvdc(network.clone(), self.hvdc_treatment)?
             .with_branch_susceptance_formula(self.branch_susceptance_formula);
@@ -235,6 +241,9 @@ impl AcPfInstance {
         specifications: Vec<AcBusSpecification>,
         hvdc_treatment: HvdcTreatment,
     ) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         if specifications.len() != network.buses().len() {
             return Err(Error::new(
@@ -266,7 +275,13 @@ impl AcPfInstance {
     /// Build the instance from the network's stated data. A PQ bus states
     /// its net injections; a PV bus its net active injection and the
     /// regulating generator's voltage setpoint; a reference bus its setpoint
-    /// magnitude and stated angle. Net injections count in service
+    /// magnitude and stated angle. A bus coded PV with no in service
+    /// generator gets the PQ specification, as MATPOWER's `bustypes` gives a
+    /// bus with no generator;
+    /// [`voltage_control_diagnostics`](Self::voltage_control_diagnostics)
+    /// names those buses. Only generators count: an HVDC line terminal, a
+    /// static var compensator or a generator regulating the bus from
+    /// elsewhere does not keep it PV. Net injections count in service
     /// generators, loads, and HVDC lines; each in service HVDC line is a
     /// fixed injection at its stated terminal powers
     /// ([`HvdcTreatment::FixedInjection`]).
@@ -290,6 +305,9 @@ impl AcPfInstance {
         mut network: BalancedNetwork,
         hvdc_treatment: HvdcTreatment,
     ) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         require_reference(&network)?;
         let totals = aggregate_bus_elements(&network, hvdc_treatment);
@@ -299,10 +317,12 @@ impl AcPfInstance {
             .map(|bus| {
                 let spec = match bus.kind {
                     BusType::Isolated => AcBusSpecification::Isolated,
-                    BusType::Pv => AcBusSpecification::Pv {
-                        p: net_active_power(&totals, bus.id),
-                        vm: controlled_magnitude(&totals, bus.id, bus.vm)?,
-                    },
+                    BusType::Pv if has_voltage_controller(&totals, bus.id) => {
+                        AcBusSpecification::Pv {
+                            p: net_active_power(&totals, bus.id),
+                            vm: controlled_magnitude(&totals, bus.id, bus.vm)?,
+                        }
+                    }
                     BusType::Ref => AcBusSpecification::Reference {
                         vm: controlled_magnitude(&totals, bus.id, bus.vm)?,
                         va: bus.va,
@@ -333,6 +353,9 @@ impl AcPfInstance {
     /// The replacement has no reference bus, has conflicting voltage
     /// controllers, or changes an identity layout used by the initial point.
     pub fn with_network(mut self, mut network: BalancedNetwork) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         let mut replacement = Self::from_network_with_hvdc(network.clone(), self.hvdc_treatment)?;
         if let Some(initial) = self.initial_point.take() {
@@ -367,6 +390,30 @@ impl AcPfInstance {
         self.network
             .calc_hvdc_injections()
             .to_diagnostics(self.hvdc_treatment)
+    }
+
+    /// One diagnostic per bus the network codes PV that this instance
+    /// specifies as PQ because no in service generator is there to hold its
+    /// voltage. Empty when every PV bus has one.
+    #[must_use]
+    pub fn voltage_control_diagnostics(&self) -> Vec<powerio_core::Diagnostic> {
+        let totals = aggregate_bus_elements(&self.network, self.hvdc_treatment);
+        self.network
+            .buses()
+            .iter()
+            .zip(&self.specifications)
+            .filter(|(bus, specification)| {
+                bus.kind == BusType::Pv
+                    && matches!(specification, AcBusSpecification::Pq { .. })
+                    && !has_voltage_controller(&totals, bus.id)
+            })
+            .map(|(bus, _)| {
+                transform_assumption(&format!(
+                    "bus {} is coded PV but has no in service generator; it is specified as PQ",
+                    bus.id
+                ))
+            })
+            .collect()
     }
 
     /// The optional solver initial point.
@@ -433,6 +480,9 @@ impl DcOpfInstance {
     /// A network with no reference bus or no in service generator attached to
     /// a non-isolated bus.
     pub fn from_network(mut network: BalancedNetwork) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         require_reference(&network)?;
         require_dispatchable(&network)?;
@@ -492,6 +542,9 @@ impl DcOpfInstance {
     /// The replacement has no reference bus or dispatchable generator, or it
     /// changes an identity layout used by the initial point.
     pub fn with_network(mut self, mut network: BalancedNetwork) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         require_reference(&network)?;
         require_dispatchable(&network)?;
@@ -573,6 +626,9 @@ impl AcOpfInstance {
     /// A network with no reference bus or no in service generator attached to
     /// a non-isolated bus.
     pub fn from_network(mut network: BalancedNetwork) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         require_reference(&network)?;
         require_dispatchable(&network)?;
@@ -621,6 +677,9 @@ impl AcOpfInstance {
     /// The replacement has no reference bus or dispatchable generator, or it
     /// changes an identity layout used by the initial point.
     pub fn with_network(mut self, mut network: BalancedNetwork) -> Result<Self, Error> {
+        network
+            .require_no_ac_dc_equivalent()
+            .map_err(|e| Error::new(e.code(), e.to_string()))?;
         network.assign_missing_component_ids();
         require_reference(&network)?;
         require_dispatchable(&network)?;
@@ -765,6 +824,13 @@ fn net_reactive_power(totals: &BTreeMap<BusId, BusAggregate>, bus: BusId) -> f64
     totals
         .get(&bus)
         .map_or(0.0, |entry| entry.q_gen - entry.q_load + entry.q_hvdc)
+}
+
+/// Whether an in service generator at the bus states a voltage setpoint.
+fn has_voltage_controller(totals: &BTreeMap<BusId, BusAggregate>, bus: BusId) -> bool {
+    totals
+        .get(&bus)
+        .is_some_and(|entry| entry.setpoint.is_some())
 }
 
 /// The controlled voltage magnitude at one bus: the in service generators'

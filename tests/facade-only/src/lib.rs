@@ -38,6 +38,9 @@ mod names_resolve_through_the_facade {
     type _GeoParsed = powerio::GeoParsed;
     type _PwdDisplay = powerio::PwdDisplay;
     type _BalancedNetwork = powerio::BalancedNetwork;
+    type _McSequentialSimulation = powerio::McSequentialSimulation;
+    type _SimulationInstant = powerio::SimulationInstant;
+    type _SimulationDuration = powerio::SimulationDuration;
 }
 
 #[cfg(test)]

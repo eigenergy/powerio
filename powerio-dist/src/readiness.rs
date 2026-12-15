@@ -18,11 +18,18 @@ pub(crate) const DEFERRED_GEOMETRY_KEYS: [&str; 5] =
 /// impedance it can read. The segment's line code is a zero placeholder.
 pub(crate) const UNRESOLVED_IMPEDANCE_KEY: &str = "cim_impedance_unresolved";
 
-/// Blocker codes that stop canonical conversion: the line exists, but its
-/// impedance is not in the canonical matrices.
-const CONVERSION_BLOCKERS: [&str; 2] = [
+/// The untyped object property the MG-RAVENS reader sets, with the reason,
+/// on in-service equipment it cannot type (a line segment whose wire
+/// catalog is incomplete, a transformer tank whose ends or clocks it cannot
+/// read). Dropping such an object would disconnect or change the circuit.
+pub(crate) const UNRESOLVED_RAVENS_KEY: &str = "ravens_unresolved";
+
+/// Blocker codes that stop canonical conversion: the equipment exists, but
+/// its impedance is not in the canonical model.
+const CONVERSION_BLOCKERS: [&str; 3] = [
     "READINESS.DSS.GEOMETRY_DEFERRED",
     "READINESS.CIM_DIST.IMPEDANCE_UNRESOLVED",
+    "READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED",
 ];
 
 /// Reject incomplete electrical data before numerical use.
@@ -68,11 +75,22 @@ pub fn require_earth_referenced_sources(
 pub(crate) fn require_resolved_geometry(
     net: &MulticonductorNetwork,
 ) -> Result<(), powerio_core::Error> {
+    require_geometry_for_output(net, false)
+}
+
+/// A native RAVENS line can also be restored from its source object. Its
+/// writer checks the emitted line and its dependencies before returning.
+pub(crate) fn require_geometry_for_output(
+    net: &MulticonductorNetwork,
+    native_ravens: bool,
+) -> Result<(), powerio_core::Error> {
     let report = audit_electrical_readiness(net);
-    if let Some(finding) = report
-        .blockers()
-        .find(|finding| CONVERSION_BLOCKERS.contains(&finding.code))
-    {
+    if let Some(finding) = report.blockers().find(|finding| {
+        CONVERSION_BLOCKERS.contains(&finding.code)
+            && !(native_ravens
+                && finding.code == "READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED"
+                && finding.element.starts_with("ACLineSegment "))
+    }) {
         return Err(powerio_core::Error::new(
             &crate::diagnostics::codes::BUILD_DIST_ELECTRICAL_INCOMPLETE,
             format!(
@@ -85,7 +103,9 @@ pub(crate) fn require_resolved_geometry(
 }
 
 /// Severity of an electrical-readiness finding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum ReadinessSeverity {
     /// The network must not be passed to numerical lowering or solving.
     Blocker,
@@ -176,13 +196,7 @@ pub fn audit_electrical_readiness(net: &MulticonductorNetwork) -> ElectricalRead
         );
     }
 
-    let identity = |value: &str| {
-        if *net.source_format() == Some(crate::model::DistSourceFormat::Dss) {
-            value.to_ascii_lowercase()
-        } else {
-            value.to_owned()
-        }
-    };
+    let identity = |value: &str| net.identifier_key(value);
     audit_untyped(net, &mut report);
     audit_load_voltage(net, &mut report);
 
@@ -270,6 +284,25 @@ pub fn audit_electrical_readiness(net: &MulticonductorNetwork) -> ElectricalRead
     report
 }
 
+/// In-service MG-RAVENS equipment the reader could not type
+/// ([`UNRESOLVED_RAVENS_KEY`]).
+fn audit_unresolved_ravens(object: &crate::model::UntypedObject, report: &mut ElectricalReadiness) {
+    if let Some((_, why)) = object
+        .props
+        .iter()
+        .find(|(key, _)| key.as_deref() == Some(UNRESOLVED_RAVENS_KEY))
+    {
+        report.block(
+            "READINESS.RAVENS_DIST.EQUIPMENT_UNRESOLVED",
+            &format!("{} {}", object.class, object.name),
+            format!(
+                "the MG-RAVENS source states this equipment in service and the reader \
+                 cannot type it ({why}); omitting it would disconnect or change the circuit"
+            ),
+        );
+    }
+}
+
 fn audit_untyped(net: &MulticonductorNetwork, report: &mut ElectricalReadiness) {
     let autotrans_state_command = net.commands().iter().any(|(verb, args)| {
         matches!(verb.as_str(), "enable" | "disable" | "open" | "close")
@@ -296,6 +329,7 @@ fn audit_untyped(net: &MulticonductorNetwork, report: &mut ElectricalReadiness) 
                 .is_some_and(|p| p.value.text.to_ascii_lowercase().starts_with("storage."))
     });
     for object in net.untyped_objects() {
+        audit_unresolved_ravens(object, report);
         let explicitly_disabled = object
             .props
             .iter()

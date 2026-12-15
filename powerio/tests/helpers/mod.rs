@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
+pub mod thermal_migration;
+
 use std::path::Path;
 
 use powerio::BalancedNetwork;
@@ -224,6 +226,7 @@ fn into_multiconductor_module(
             powerio::PioValue::MulticonductorNetwork(network) => Ok(network),
             powerio::PioValue::McAcPfInstance(instance) => Ok(instance.network().clone()),
             powerio::PioValue::McAcOpfInstance(instance) => Ok(instance.network().clone()),
+            powerio::PioValue::McSequentialSimulation(sim) => Ok(sim.network().clone()),
             powerio::PioValue::McAcPfSolution(solution) => Ok(solution.network().clone()),
             powerio::PioValue::McAcOpfSolution(solution) => Ok(solution.network().clone()),
             other => Err(other),

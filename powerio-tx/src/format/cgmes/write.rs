@@ -2299,7 +2299,7 @@ fn write_source_loading_limits(
         format!("{}.value", context.class)
     };
     if let Some(value) = context.limits.permanent_limit {
-        if value.is_finite() && value > 0.0 {
+        if value.is_finite() && value >= 0.0 {
             let type_id = source_limit_type(types, "patl", 0, true);
             let id = det_mrid(
                 "source_limit",
@@ -2320,15 +2320,15 @@ fn write_source_loading_limits(
             body.close(context.class);
         } else {
             warnings.push_as(&codes::EMIT_CGMES.record_dropped, format!(
-                "operational limit set `{}` {} permanent limit `{value}` was not emitted because a CGMES limit must be positive and finite",
+                "operational limit set `{}` {} permanent limit `{value}` was not emitted because a CGMES limit must be nonnegative and finite",
                 context.group_id, context.class
             ));
         }
     }
     for (index, limit) in context.limits.temporary_limits.iter().enumerate() {
-        if !limit.value.is_finite() || limit.value <= 0.0 {
+        if !limit.value.is_finite() || limit.value < 0.0 {
             warnings.push_as(&codes::EMIT_CGMES.record_dropped, format!(
-                "operational limit set `{}` {} temporary limit `{}` with value `{}` and duration {} seconds was not emitted because a CGMES limit must be positive and finite",
+                "operational limit set `{}` {} temporary limit `{}` with value `{}` and duration {} seconds was not emitted because a CGMES limit must be nonnegative and finite",
                 context.group_id,
                 context.class,
                 limit.name,
@@ -4093,6 +4093,9 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             "network validation failed before CGMES emission: {error}"
         ))
     })?;
+    // Every ohm and siemens value is a per unit value times a base over the
+    // system base; refuse a base none can be formed over.
+    net.check_base_mva()?;
     // A CGMES BaseVoltage states a positive nominal voltage, and a per-unit
     // only case states none. The substitution keeps the per-unit model exact,
     // and the diagnostic below names the buses it applied to.
@@ -6011,7 +6014,7 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
         if linear {
             eq.text(
                 "LinearShuntCompensator.bPerSection",
-                sections[0].1 / (kv * kv),
+                powerio_core::electrical::calc_rated_admittance(sections[0].1, kv),
             );
             if !field_was_omitted(
                 detailed,
@@ -6021,7 +6024,7 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             ) {
                 eq.text(
                     "LinearShuntCompensator.gPerSection",
-                    sections[0].0 / (kv * kv),
+                    powerio_core::electrical::calc_rated_admittance(sections[0].0, kv),
                 );
             }
         }
@@ -6052,14 +6055,20 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
                     &id,
                 );
                 eq.text("NonlinearShuntCompensatorPoint.sectionNumber", section + 1);
-                eq.text("NonlinearShuntCompensatorPoint.b", b / (kv * kv));
+                eq.text(
+                    "NonlinearShuntCompensatorPoint.b",
+                    powerio_core::electrical::calc_rated_admittance(b, kv),
+                );
                 if !field_was_omitted(
                     detailed,
                     "shunt",
                     local_id,
                     OmittedFieldName::ShuntConductancePerSection,
                 ) {
-                    eq.text("NonlinearShuntCompensatorPoint.g", g / (kv * kv));
+                    eq.text(
+                        "NonlinearShuntCompensatorPoint.g",
+                        powerio_core::electrical::calc_rated_admittance(g, kv),
+                    );
                 }
                 eq.close("NonlinearShuntCompensatorPoint");
             }
@@ -6482,8 +6491,10 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             &mut w.warnings,
         );
         let kv = w.kv(branch.from)?;
-        let z_base = kv * kv / net.base_mva();
-        let y_base = net.base_mva() / (kv * kv);
+        let z_base =
+            powerio_core::electrical::calc_impedance_base(kv, net.base_mva()).unwrap_or(f64::NAN);
+        let y_base =
+            powerio_core::electrical::calc_admittance_base(kv, net.base_mva()).unwrap_or(f64::NAN);
         let charging = branch.calc_terminal_charging();
         let emits_as_transformer =
             branch.is_transformer() || source_branch_is_power_transformer(detailed, local_id);
@@ -6639,7 +6650,12 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             );
             // A generated linear phase tap has constant reactance on its
             // owning winding's base, exactly as stated on end 1 below.
-            let primary_x = branch.x * (u1 * u1 / (net.base_mva() * secondary_scale));
+            let primary_x = branch.x
+                * powerio_core::electrical::calc_impedance_base(
+                    u1,
+                    net.base_mva() * secondary_scale,
+                )
+                .unwrap_or(f64::NAN);
             let source_phase_1 = source_tap_changer(detailed, local_id, 1, TapChangerKind::Phase);
             let source_phase_2 = source_tap_changer(detailed, local_id, 2, TapChangerKind::Phase);
             let source_shift = source_phase_1
@@ -6695,7 +6711,11 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
                 };
                 // The reader folds the secondary tap into the branch's
                 // impedance and terminal shunts; undo it in the winding data.
-                let end_z_base = u * u / (net.base_mva() * secondary_scale);
+                let end_z_base = powerio_core::electrical::calc_impedance_base(
+                    u,
+                    net.base_mva() * secondary_scale,
+                )
+                .unwrap_or(f64::NAN);
                 let (end_r, end_x) = if endno == 1 {
                     (branch.r * end_z_base, primary_x)
                 } else {
@@ -6815,10 +6835,10 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             .is_some_and(|value| value.equipment_with_limits.contains(&("branch", local_id)));
         if !has_source_limits {
             // PATL and TATL current limits at terminal 1 through √3·kV.
-            let mut rate = |mva: f64, limit_type: RateLimitType| {
-                if mva <= 0.0 {
+            let mut rate = |limit: f64, limit_type: RateLimitType| {
+                let Some(mva) = crate::thermal_limit::as_option(limit) else {
                     return;
-                }
+                };
                 let kind = limit_type.label;
                 if !limit_types_used.contains(&limit_type) {
                     limit_types_used.push(limit_type);
@@ -6839,7 +6859,11 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
                     "OperationalLimit.OperationalLimitType",
                     &det_mrid("limittype", kind),
                 );
-                let amps = mva * 1000.0 / (3f64.sqrt() * kv);
+                let amps = powerio_core::electrical::calc_line_current(
+                    mva * 1000.0,
+                    kv,
+                    powerio_core::electrical::SQRT_3,
+                );
                 if v3 {
                     limit_body.text("CurrentLimit.normalValue", amps);
                 } else {
@@ -6883,6 +6907,17 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
     for (i, transformer) in net.transformers_3w().iter().enumerate() {
         let fallback = format!("transformer3w-{i}");
         let local_id = transformer.uid.as_deref().unwrap_or(&fallback);
+        if transformer.magnetizing_differs_from(crate::network::MagnetizingConnection::StarPoint) {
+            w.warnings.push_as(
+                &codes::EMIT_CGMES.value_substituted,
+                format!(
+                    "three winding transformer `{local_id}` magnetizing admittance stated at \
+                     winding 1's bus was written as end 1's g and b, which a CGMES star \
+                     model connects at the star point: the two placements are different \
+                     circuits"
+                ),
+            );
+        }
         let id = mrid_or("transformer_3w", &fallback, transformer.uid.as_deref());
         eq.named(
             "PowerTransformer",
@@ -6926,7 +6961,8 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             } else {
                 bus_kv
             };
-            let z_base = rated_kv * rated_kv / net.base_mva();
+            let z_base = powerio_core::electrical::calc_impedance_base(rated_kv, net.base_mva())
+                .unwrap_or(f64::NAN);
             let (star_r, star_x) = star_impedances[index];
             let base_ratio = rated_kv / bus_kv;
             let tap_factor = if base_ratio > 0.0 {
@@ -7084,9 +7120,9 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
                     (winding.rate_b, RATE_B_LIMIT),
                     (winding.rate_c, RATE_C_LIMIT),
                 ] {
-                    if mva <= 0.0 {
+                    let Some(mva) = crate::thermal_limit::as_option(mva) else {
                         continue;
-                    }
+                    };
                     let kind = limit_type.label;
                     if !limit_types_used.contains(&limit_type) {
                         limit_types_used.push(limit_type);
@@ -7109,7 +7145,11 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
                         "OperationalLimit.OperationalLimitType",
                         &det_mrid("limittype", kind),
                     );
-                    let amps = mva * 1000.0 / (3f64.sqrt() * bus_kv);
+                    let amps = powerio_core::electrical::calc_line_current(
+                        mva * 1000.0,
+                        bus_kv,
+                        powerio_core::electrical::SQRT_3,
+                    );
                     if v3 {
                         limit_body.text("CurrentLimit.normalValue", amps);
                     } else {
@@ -7511,8 +7551,8 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
 
 #[allow(clippy::too_many_lines)] // one XML pass classifies definitions and references by RDF role
 pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
-    const RDF_NS: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    const MD_NS: &[u8] = b"http://iec.ch/TC57/61970-552/ModelDescription/1#";
+    const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const MD_NS: &str = "http://iec.ch/TC57/61970-552/ModelDescription/1#";
 
     let mut fragment_definitions = HashMap::<String, &str>::new();
     let mut model_definitions = HashMap::<String, &str>::new();
@@ -7534,9 +7574,9 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                         ResolveResult::Bound(ref value) if value.as_ref() == MD_NS
                     );
                     let local_name = element.local_name();
-                    let is_full_model = is_model_namespace && local_name.as_ref() == b"FullModel";
+                    let is_full_model = is_model_namespace && local_name.as_ref() == "FullModel";
                     let is_model_dependency =
-                        is_model_namespace && local_name.as_ref() == b"Model.DependentOn";
+                        is_model_namespace && local_name.as_ref() == "Model.DependentOn";
 
                     for attribute in element.attributes().with_checks(true) {
                         let attribute = attribute.map_err(|error| {
@@ -7552,7 +7592,7 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                         ) {
                             continue;
                         }
-                        let value = crate::format::xml::attribute_value(&attribute, reader.decoder())
+                        let value = crate::format::xml::attribute_value(&attribute)
                             .map_err(|error| {
                                 emission_error(format!(
                                     "generated CGMES file `{name}` has an invalid RDF attribute value: {error}"
@@ -7560,7 +7600,7 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                             })?;
                         let value = value.as_ref();
                         match attribute_local_name.as_ref() {
-                            b"ID" => {
+                            "ID" => {
                                 let id = value.strip_prefix('_').unwrap_or(value);
                                 register_rdf_definition(
                                     &mut fragment_definitions,
@@ -7569,7 +7609,7 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                                     "mRID",
                                 )?;
                             }
-                            b"about" if is_full_model => {
+                            "about" if is_full_model => {
                                 let id = value.strip_prefix("urn:uuid:").ok_or_else(|| {
                                     emission_error(format!(
                                         "generated CGMES FullModel in `{name}` has rdf:about `{value}` instead of a urn:uuid identifier"
@@ -7582,7 +7622,7 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                                     "model UUID",
                                 )?;
                             }
-                            b"about" => {
+                            "about" => {
                                 if let Some(id) = rdf_object_reference_id(value) {
                                     fragment_references.push((
                                         name.as_str(),
@@ -7591,7 +7631,7 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                                     ));
                                 }
                             }
-                            b"resource" if is_model_dependency => {
+                            "resource" if is_model_dependency => {
                                 let id = value.strip_prefix("urn:uuid:").ok_or_else(|| {
                                     emission_error(format!(
                                         "generated CGMES model dependency in `{name}` has rdf:resource `{value}` instead of a urn:uuid identifier"
@@ -7599,7 +7639,7 @@ pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
                                 })?;
                                 model_references.push((name.as_str(), id.to_owned()));
                             }
-                            b"resource" => {
+                            "resource" => {
                                 if let Some(id) = rdf_object_reference_id(value) {
                                     fragment_references.push((
                                         name.as_str(),
@@ -7665,4 +7705,80 @@ fn rdf_object_reference_id(value: &str) -> Option<&str> {
         .or_else(|| value.strip_prefix('#'))
         .or_else(|| value.strip_prefix("urn:uuid:"))
         .filter(|id| !id.is_empty())
+}
+
+#[cfg(test)]
+mod operational_limit_tests {
+    use super::*;
+
+    #[test]
+    fn zero_loading_limits_are_emitted_for_both_cgmes_versions() {
+        for (version, value_property) in [
+            (CgmesVersion::V2_4_15, "ApparentPowerLimit.value"),
+            (CgmesVersion::V3_0, "ApparentPowerLimit.normalValue"),
+        ] {
+            let limits = LoadingLimits {
+                permanent_limit: Some(0.0),
+                permanent_limit_name: Some("zero permanent".into()),
+                temporary_limits: vec![crate::network::TemporaryLimit {
+                    name: "zero temporary".into(),
+                    value: 0.0,
+                    acceptable_duration_seconds: 30,
+                    fictitious: false,
+                }],
+            };
+            let mut body = Doc::new(Arc::new(HashMap::new()));
+            let mut types = Vec::new();
+            let mut warnings = CgmesDiagnostics::new(&codes::EMIT_CGMES.record_dropped);
+            write_source_loading_limits(
+                &mut body,
+                &mut types,
+                LimitWriteContext {
+                    version,
+                    group_id: "group",
+                    class: "ApparentPowerLimit",
+                    limits: &limits,
+                },
+                &mut warnings,
+            );
+            assert_eq!(body.body.matches("<cim:ApparentPowerLimit ").count(), 2);
+            assert!(
+                body.body
+                    .contains(&format!("<cim:{value_property}>0</cim:{value_property}>")),
+                "{version:?}: {}",
+                body.body
+            );
+            assert!(warnings.is_empty(), "{version:?}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn negative_and_nonfinite_loading_limits_are_not_emitted() {
+        let limits = LoadingLimits {
+            permanent_limit: Some(-1.0),
+            permanent_limit_name: Some("negative".into()),
+            temporary_limits: vec![crate::network::TemporaryLimit {
+                name: "nonfinite".into(),
+                value: f64::INFINITY,
+                acceptable_duration_seconds: 30,
+                fictitious: false,
+            }],
+        };
+        let mut body = Doc::new(Arc::new(HashMap::new()));
+        let mut types = Vec::new();
+        let mut warnings = CgmesDiagnostics::new(&codes::EMIT_CGMES.record_dropped);
+        write_source_loading_limits(
+            &mut body,
+            &mut types,
+            LimitWriteContext {
+                version: CgmesVersion::V3_0,
+                group_id: "group",
+                class: "ApparentPowerLimit",
+                limits: &limits,
+            },
+            &mut warnings,
+        );
+        assert_eq!(body.body, "");
+        assert_eq!(warnings.len(), 2);
+    }
 }

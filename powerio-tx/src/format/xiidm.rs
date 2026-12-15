@@ -25,7 +25,6 @@ use quick_xml::name::ResolveResult;
 
 use crate::diagnostics::{Diagnostics, codes};
 use crate::format::TextEmission;
-use crate::format::union_find::UnionFind;
 use crate::network::{
     AcDcConverterControlMode, ActivePowerControl, Area, BalancedNetwork, BoundaryLine,
     BoundaryLineGeneration, Branch, BranchCharging, BranchCurrentRatings, BranchRatingSet,
@@ -44,6 +43,7 @@ use crate::network::{
     TopologyEndpoint, TopologyKind, TopologySwitch, Transformer3W, TransformerControlMode,
     VoltageLevel, VoltageSourceConverter, Winding,
 };
+use crate::union_find::UnionFind;
 use crate::{Error, Generator, Result};
 
 const FORMAT: &str = "XIIDM XML";
@@ -854,25 +854,20 @@ pub(crate) fn parse_xiidm_bytes(
             "XIIDM XML exceeds the {MAX_XIIDM_BYTES} byte input limit"
         )));
     }
-    reject_xml_entities(bytes)?;
-    let mut reader = NsReader::from_reader(bytes);
+    let (text, mark_bytes) = xiidm_text(bytes)?;
+    reject_xml_entities(&text)?;
+    let mut reader = NsReader::from_str(&text);
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = true;
     reader.config_mut().expand_empty_elements = false;
     let mut parsed = ParsedXiidm::default();
     let mut element_depth = 0_usize;
-    let mut encoding_checked = false;
-    let mut buffer = Vec::new();
     loop {
-        let event_offset = reader.buffer_position();
+        let event_offset = reader.buffer_position() + mark_bytes;
         let (resolved, event) = reader
-            .read_resolved_event_into(&mut buffer)
+            .read_resolved_event()
             .map_err(|error| format_error(format!("malformed XML: {error}")))?;
         let namespace = resolved_namespace(resolved)?;
-        if !encoding_checked && !matches!(&event, Event::Decl(_)) {
-            validate_xml_encoding(None, reader.decoder())?;
-            encoding_checked = true;
-        }
         match event {
             Event::Start(element) => {
                 element_depth = element_depth
@@ -883,24 +878,24 @@ pub(crate) fn parse_xiidm_bytes(
                         "XIIDM XML exceeds the {MAX_XIIDM_ELEMENT_DEPTH} element nesting limit"
                     )));
                 }
-                let tag = local_name(element.name().as_ref())?;
+                let tag = local_name(element.name().into_inner());
                 let attrs = if parsed.skipped_depth > 0 {
                     Attrs::new()
                 } else {
-                    attributes(&element, reader.decoder())?
+                    attributes(&element)?
                 };
                 let id = attrs.get("id").cloned();
                 parsed
                     .consume(
                         TreeEvent::Start {
-                            tag: &tag,
+                            tag,
                             namespace: namespace.as_deref(),
                             attrs,
                             empty: false,
                         },
                         diagnostics,
                     )
-                    .map_err(|error| locate(error, &tag, id.as_deref(), event_offset))?;
+                    .map_err(|error| locate(error, tag, id.as_deref(), event_offset))?;
             }
             Event::Empty(element) => {
                 if element_depth >= MAX_XIIDM_ELEMENT_DEPTH {
@@ -908,46 +903,40 @@ pub(crate) fn parse_xiidm_bytes(
                         "XIIDM XML exceeds the {MAX_XIIDM_ELEMENT_DEPTH} element nesting limit"
                     )));
                 }
-                let tag = local_name(element.name().as_ref())?;
+                let tag = local_name(element.name().into_inner());
                 let attrs = if parsed.skipped_depth > 0 {
                     Attrs::new()
                 } else {
-                    attributes(&element, reader.decoder())?
+                    attributes(&element)?
                 };
                 let id = attrs.get("id").cloned();
                 parsed
                     .consume(
                         TreeEvent::Start {
-                            tag: &tag,
+                            tag,
                             namespace: namespace.as_deref(),
                             attrs,
                             empty: true,
                         },
                         diagnostics,
                     )
-                    .map_err(|error| locate(error, &tag, id.as_deref(), event_offset))?;
+                    .map_err(|error| locate(error, tag, id.as_deref(), event_offset))?;
             }
             Event::End(element) => {
-                let tag = local_name(element.name().as_ref())?;
+                let tag = local_name(element.name().into_inner());
                 parsed
-                    .consume(TreeEvent::End(&tag), diagnostics)
-                    .map_err(|error| locate(error, &tag, None, event_offset))?;
+                    .consume(TreeEvent::End(tag), diagnostics)
+                    .map_err(|error| locate(error, tag, None, event_offset))?;
                 element_depth = element_depth.saturating_sub(1);
             }
             Event::Text(value) => {
                 if parsed.skipped_depth == 0 && parsed.pending_alias.is_some() {
-                    let text = value
-                        .decode()
-                        .map_err(|error| format_error(error.to_string()))?;
-                    parsed.consume(TreeEvent::Text(&text), diagnostics)?;
+                    parsed.consume(TreeEvent::Text(&value), diagnostics)?;
                 }
             }
             Event::CData(value) => {
                 if parsed.skipped_depth == 0 && parsed.pending_alias.is_some() {
-                    let text = value
-                        .decode()
-                        .map_err(|error| format_error(error.to_string()))?;
-                    parsed.consume(TreeEvent::Text(&text), diagnostics)?;
+                    parsed.consume(TreeEvent::Text(&value), diagnostics)?;
                 }
             }
             Event::GeneralRef(reference) => {
@@ -963,13 +952,11 @@ pub(crate) fn parse_xiidm_bytes(
                 return Err(format_error("DTD declarations are not accepted"));
             }
             Event::Decl(declaration) => {
-                validate_xml_encoding(Some(&declaration), reader.decoder())?;
-                encoding_checked = true;
+                validate_xml_encoding(&declaration)?;
             }
             Event::PI(_) | Event::Comment(_) => {}
             Event::Eof => break,
         }
-        buffer.clear();
     }
     parsed.finish(diagnostics)
 }
@@ -1381,37 +1368,81 @@ fn json_array_text(values: &[JsonNode]) -> String {
         .join(",")
 }
 
-fn validate_xml_encoding(
-    declaration: Option<&BytesDecl<'_>>,
-    decoder: quick_xml::encoding::Decoder,
-) -> Result<()> {
-    let declared_label = declaration
-        .and_then(BytesDecl::encoding)
-        .transpose()
-        .map_err(|error| format_error(format!("malformed XML encoding declaration: {error}")))?
-        .map(|label| {
-            std::str::from_utf8(&label)
-                .map(str::to_owned)
-                .map_err(|error| {
-                    format_error(format!("XML encoding name is not valid ASCII: {error}"))
-                })
-        })
-        .transpose()?;
-    let encoding = decoder.encoding();
-    let supported = encoding.name() == "UTF-8" || encoding.is_single_byte();
-    let unknown =
-        declared_label.is_some() && declaration.is_some_and(|value| value.encoder().is_none());
-    if unknown || !supported {
-        let name = declared_label.as_deref().unwrap_or_else(|| encoding.name());
-        return Err(format_error(format!(
-            "unsupported XIIDM XML encoding `{name}`; use UTF-8 or a recognized single-byte encoding"
-        )));
-    }
-    Ok(())
+/// The document as UTF-8 text, and the length of a leading UTF-8 byte order
+/// mark, which the text leaves out.
+///
+/// The text is UTF-8 unless a leading XML declaration names a single-byte
+/// encoding; then the whole document is transcoded once. Offsets in read
+/// errors count bytes of this text.
+fn xiidm_text(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, str>, u64)> {
+    // The byte order mark, or the first bytes of `<?`, give UTF-16 away.
+    let detected = quick_xml::encoding::detect_encoding(bytes);
+    let mark_len = match &detected {
+        Some(detected) if !detected.encoding().is_ascii_compatible() => {
+            return Err(unsupported_xml_encoding(detected.encoding().name()));
+        }
+        Some(detected) => detected.bom_len(),
+        None => 0,
+    };
+    let body = &bytes[mark_len..];
+    let mark_bytes = mark_len as u64;
+    // Only the declaration is read here. It is ASCII in every encoding the
+    // reader accepts, so it reads before the document is transcoded. White
+    // space and comments before the declaration are skipped.
+    let mut probe = quick_xml::Reader::from_reader(body);
+    probe.config_mut().trim_text(true);
+    let declared = loop {
+        match probe.read_event() {
+            Ok(Event::Comment(_)) => {}
+            Ok(Event::Decl(declaration)) => {
+                validate_xml_encoding(&declaration)?;
+                break declaration.encoder();
+            }
+            _ => break None,
+        }
+    };
+    let text = match declared {
+        Some(encoding) if encoding.name() != "UTF-8" => encoding
+            .decode_without_bom_handling_and_without_replacement(body)
+            .ok_or_else(|| {
+                format_error(format!(
+                    "malformed XML: cannot decode input using {}",
+                    encoding.name()
+                ))
+            })?,
+        _ => std::borrow::Cow::Borrowed(std::str::from_utf8(body).map_err(|error| {
+            format_error(format!(
+                "malformed XML: cannot decode input using UTF-8: {error}"
+            ))
+        })?),
+    };
+    Ok((text, mark_bytes))
 }
 
-fn reject_xml_entities(bytes: &[u8]) -> Result<()> {
-    let upper = String::from_utf8_lossy(bytes).to_ascii_uppercase();
+/// Accept a declaration that names no encoding, UTF-8, or a recognized
+/// single-byte encoding.
+fn validate_xml_encoding(declaration: &BytesDecl<'_>) -> Result<()> {
+    let Some(label) = declaration
+        .encoding()
+        .transpose()
+        .map_err(|error| format_error(format!("malformed XML encoding declaration: {error}")))?
+    else {
+        return Ok(());
+    };
+    match declaration.encoder() {
+        Some(encoding) if encoding.name() == "UTF-8" || encoding.is_single_byte() => Ok(()),
+        _ => Err(unsupported_xml_encoding(&label)),
+    }
+}
+
+fn unsupported_xml_encoding(name: &str) -> Error {
+    format_error(format!(
+        "unsupported XIIDM XML encoding `{name}`; use UTF-8 or a recognized single-byte encoding"
+    ))
+}
+
+fn reject_xml_entities(text: &str) -> Result<()> {
+    let upper = text.to_ascii_uppercase();
     if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
         return Err(format_error(
             "DTD declarations and entity definitions are not accepted",
@@ -3771,30 +3802,36 @@ fn build_network(parsed: &ParsedXiidm, diagnostics: &mut Diagnostics) -> Result<
             EquipmentKind::Battery => {
                 let mut item = Storage::new(bus1);
                 item.uid = Some(equipment.id.clone());
-                item.ps = assigned_power_or_zero(
+                // An IIDM battery states its targets and reactive limits as
+                // generation, positive into the network; PowerIO storage
+                // states power withdrawn from the network, positive when
+                // charging (#700).
+                let target_p = assigned_power_or_zero(
                     parsed,
                     equipment,
                     "targetP",
                     &missing_assignments,
                     diagnostics,
                 )?;
-                item.qs = assigned_power_or_zero(
+                let target_q = assigned_power_or_zero(
                     parsed,
                     equipment,
                     "targetQ",
                     &missing_assignments,
                     diagnostics,
                 )?;
+                item.ps = -target_p;
+                item.qs = -target_q;
                 item.charge_rating = (-required_f64(&equipment.attrs, "minP")?).max(0.0);
                 item.discharge_rating = required_f64(&equipment.attrs, "maxP")?.max(0.0);
                 if let Some(limits) = &equipment.reactive_limits {
-                    let (qmin, qmax) = reactive_limits_at_active_power(
+                    let (min_q, max_q) = reactive_limits_at_active_power(
                         &format!("battery `{}`", equipment.id),
                         limits,
-                        item.ps,
+                        target_p,
                     )?;
-                    item.qmin = qmin;
-                    item.qmax = qmax;
+                    item.qmin = -max_q;
+                    item.qmax = -min_q;
                 }
                 item.in_service = connected1;
                 item.active_power_control
@@ -3826,8 +3863,8 @@ fn build_network(parsed: &ParsedXiidm, diagnostics: &mut Diagnostics) -> Result<
                         b * section_count as f64,
                         vec![ShuntBlock::with_admittance(
                             maximum,
-                            g * nominal * nominal,
-                            b * nominal * nominal,
+                            powerio_core::electrical::calc_rated_power(g, nominal),
+                            powerio_core::electrical::calc_rated_power(b, nominal),
                         )],
                     )
                 } else if !equipment.shunt_sections.is_empty() {
@@ -3837,20 +3874,21 @@ fn build_network(parsed: &ParsedXiidm, diagnostics: &mut Diagnostics) -> Result<
                             equipment.id
                         )));
                     }
-                    let (g_si, b_si) = equipment
-                        .shunt_sections
-                        .iter()
-                        .take(section_count)
-                        .fold((0.0, 0.0), |(ga, ba), (g, b)| (ga + g, ba + b));
+                    // IIDM states each section as the accumulated g and b with it and all
+                    // previous sections active. Blocks hold the per section increments.
+                    let (g_si, b_si) = section_count
+                        .checked_sub(1)
+                        .map_or((0.0, 0.0), |last| equipment.shunt_sections[last]);
                     let blocks = equipment
                         .shunt_sections
                         .iter()
-                        .map(|(g, b)| {
-                            ShuntBlock::with_admittance(
+                        .scan((0.0, 0.0), |previous, &(g, b)| {
+                            let (previous_g, previous_b) = std::mem::replace(previous, (g, b));
+                            Some(ShuntBlock::with_admittance(
                                 1,
-                                g * nominal * nominal,
-                                b * nominal * nominal,
-                            )
+                                powerio_core::electrical::calc_rated_power(g - previous_g, nominal),
+                                powerio_core::electrical::calc_rated_power(b - previous_b, nominal),
+                            ))
                         })
                         .collect();
                     (g_si, b_si, blocks)
@@ -3860,8 +3898,11 @@ fn build_network(parsed: &ParsedXiidm, diagnostics: &mut Diagnostics) -> Result<
                         equipment.id
                     )));
                 };
-                let mut shunt =
-                    Shunt::new(bus1, g_si * nominal * nominal, b_si * nominal * nominal);
+                let mut shunt = Shunt::new(
+                    bus1,
+                    powerio_core::electrical::calc_rated_power(g_si, nominal),
+                    powerio_core::electrical::calc_rated_power(b_si, nominal),
+                );
                 shunt.uid = Some(equipment.id.clone());
                 shunt.in_service = connected1;
                 shunt.section_count = assigned_section_count;
@@ -4026,7 +4067,7 @@ fn build_network(parsed: &ParsedXiidm, diagnostics: &mut Diagnostics) -> Result<
                         parsed,
                         equipment.winding_ratio_taps[side].as_ref(),
                         equipment.winding_phase_taps[side].as_ref(),
-                        |rho| base_ratio * rho,
+                        |rho| base_ratio / rho,
                         &bus_builder,
                         &voltage_levels,
                     )?;
@@ -5654,8 +5695,13 @@ fn read_line_attributes(
 ) -> Result<Branch> {
     let r = required_f64(attrs, "r")?;
     let x = required_f64(attrs, "x")?;
-    let scale = DEFAULT_BASE_MVA / (nominal_v1 * nominal_v2);
-    let mut branch = Branch::new(from, to, r * scale, x * scale);
+    let zbase = powerio_core::electrical::calc_branch_impedance_base(
+        nominal_v1,
+        nominal_v2,
+        DEFAULT_BASE_MVA,
+    )
+    .unwrap_or(f64::NAN);
+    let mut branch = Branch::new(from, to, r / zbase, x / zbase);
     let denominator = r * r + x * x;
     let y_real = if denominator == 0.0 {
         0.0
@@ -5757,7 +5803,8 @@ fn read_transformer(
             equipment.id
         )));
     }
-    let zbase = nominal_v2 * nominal_v2 / DEFAULT_BASE_MVA;
+    let zbase = powerio_core::electrical::calc_impedance_base(nominal_v2, DEFAULT_BASE_MVA)
+        .unwrap_or(f64::NAN);
     let mut branch = Branch::new(from, to, r / zbase, x / zbase);
     branch.tap = 1.0 / rho;
     branch.shift = -alpha;
@@ -5769,7 +5816,7 @@ fn read_transformer(
 
 #[derive(Default)]
 struct LoadingLimitProjection {
-    permanent: f64,
+    permanent: Option<f64>,
     temporary: Vec<(i32, String, f64)>,
 }
 
@@ -5934,7 +5981,7 @@ fn calc_loading_limit_projection(
         .collect::<Vec<_>>();
     temporary.sort_by_key(|(duration, _, _)| std::cmp::Reverse(*duration));
     Ok(LoadingLimitProjection {
-        permanent: permanent.into_iter().reduce(f64::min).unwrap_or(0.0),
+        permanent: permanent.into_iter().reduce(f64::min),
         temporary,
     })
 }
@@ -5968,10 +6015,10 @@ fn apply_branch_operational_limits(
             calc_loading_limit_projection(equipment, side, |group| group.apparent_power.as_ref())?;
         let current =
             calc_loading_limit_projection(equipment, side, |group| group.current.as_ref())?;
-        if apparent.permanent > 0.0 || !apparent.temporary.is_empty() {
+        if apparent.permanent.is_some() || !apparent.temporary.is_empty() {
             apparent_by_side.push(apparent);
         }
-        if current.permanent > 0.0 || !current.temporary.is_empty() {
+        if current.permanent.is_some() || !current.temporary.is_empty() {
             current_by_side.push(current);
         }
         if selected_operational_limits_groups(equipment, side)?
@@ -5988,25 +6035,28 @@ fn apply_branch_operational_limits(
         }
         add_unselected_apparent_ratings(equipment, side, &mut named_apparent_ratings)?;
     }
-    branch.rating_sets.extend(
-        named_apparent_ratings
-            .into_iter()
-            .map(|(name, value)| BranchRatingSet::new(name, value)),
-    );
-    branch.rate_a = apparent_by_side
-        .iter()
-        .map(|limits| limits.permanent)
-        .filter(|value| *value > 0.0)
-        .reduce(f64::min)
-        .unwrap_or(0.0);
+    for (name, value) in named_apparent_ratings {
+        branch.rating_sets.push(BranchRatingSet::new(
+            name,
+            crate::thermal_limit::finite(value)?,
+        ));
+    }
+    branch.rate_a = crate::thermal_limit::from_option(
+        apparent_by_side
+            .iter()
+            .filter_map(|limits| limits.permanent)
+            .reduce(f64::min),
+    )?;
     let apparent_temporary = combined_temporary_limits(&apparent_by_side);
-    branch.rate_b = apparent_temporary.first().map_or(0.0, |(_, value)| *value);
-    branch.rate_c = apparent_temporary.get(1).map_or(0.0, |(_, value)| *value);
+    branch.rate_b =
+        crate::thermal_limit::from_option(apparent_temporary.first().map(|(_, value)| *value))?;
+    branch.rate_c =
+        crate::thermal_limit::from_option(apparent_temporary.get(1).map(|(_, value)| *value))?;
 
     if !current_by_side.is_empty() {
         let permanent = current_by_side
             .iter()
-            .map(|limits| limits.permanent)
+            .filter_map(|limits| limits.permanent)
             .filter(|value| *value > 0.0)
             .reduce(f64::min)
             .unwrap_or(0.0);
@@ -6097,7 +6147,8 @@ fn read_three_winding_transformer(
             equipment.id
         )));
     }
-    let zbase = rated_u0 * rated_u0 / DEFAULT_BASE_MVA;
+    let zbase = powerio_core::electrical::calc_impedance_base(rated_u0, DEFAULT_BASE_MVA)
+        .unwrap_or(f64::NAN);
     let mut star_r = [0.0; 3];
     let mut star_x = [0.0; 3];
     let mut star_g = [0.0; 3];
@@ -6141,13 +6192,13 @@ fn read_three_winding_transformer(
                 }
             }
         }
-        windings[side].tap = winding_rated_u / level.nominal_v * rho;
+        windings[side].tap = winding_rated_u / (level.nominal_v * rho);
         windings[side].shift = -alpha;
         windings[side].nominal_kv = winding_rated_u;
         let apparent = calc_loading_limit_projection(equipment, suffix as u8, |group| {
             group.apparent_power.as_ref()
         })?;
-        let states_apparent = apparent.permanent > 0.0 || !apparent.temporary.is_empty();
+        let states_apparent = apparent.permanent.is_some() || !apparent.temporary.is_empty();
         // A leg that states current limits and no apparent power limits is
         // rated in MVA at its terminal's nominal voltage, as PowSybl's PSS/E
         // exporter rates it (psse-converter `TransformerConverter.createRates(Leg)`
@@ -6162,23 +6213,25 @@ fn read_three_winding_transformer(
             let factor = super::powsybl_psse::current_limit_mva(1.0, level.nominal_v);
             (current, factor)
         };
-        windings[side].rate_a = ratings.permanent * factor;
-        windings[side].rate_b = ratings
-            .temporary
-            .first()
-            .map_or(0.0, |(_, _, value)| *value * factor);
-        windings[side].rate_c = ratings
-            .temporary
-            .get(1)
-            .map_or(0.0, |(_, _, value)| *value * factor);
+        let stated = |value: Option<f64>| {
+            crate::thermal_limit::scaled(crate::thermal_limit::from_option(value)?, factor)
+        };
+        windings[side].rate_a = stated(ratings.permanent)?;
+        windings[side].rate_b = stated(ratings.temporary.first().map(|(_, _, value)| *value))?;
+        windings[side].rate_c = stated(ratings.temporary.get(1).map(|(_, _, value)| *value))?;
         // Unselected groups are the winding's further rating sets, as they
         // are a branch's.
         let mut named = BTreeMap::new();
         add_unselected_apparent_ratings(equipment, suffix as u8, &mut named)?;
         winding_rating_sets[side] = named
             .into_iter()
-            .map(|(name, value)| BranchRatingSet::new(name, value))
-            .collect();
+            .map(|(name, value)| {
+                Ok(BranchRatingSet::new(
+                    name,
+                    crate::thermal_limit::finite(value)?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         let selected = selected_operational_limits_groups(equipment, suffix as u8)?;
         let unmapped_current =
             states_apparent && selected.iter().any(|group| group.current.is_some());
@@ -6243,6 +6296,7 @@ fn read_three_winding_transformer(
         star_va: 0.0,
         mag_g: star_g.iter().sum::<f64>() * zbase,
         mag_b: star_b.iter().sum::<f64>() * zbase,
+        magnetizing_connection: crate::network::MagnetizingConnection::StarPoint,
         in_service: connected >= 2,
         name: equipment.attrs.get("name").cloned(),
         uid: Some(equipment.id.clone()),
@@ -6348,8 +6402,12 @@ fn read_hvdc_line(
             }),
         )
     };
+    // `Hvdc::qf` and `qt` are injected into the bus. A terminal `q` is the
+    // flow from the bus into the station, and a `reactivePowerSetpoint` is
+    // already an injection (#700).
     let converter_q = |equipment: &RawEquipment| -> Result<(f64, f64, f64)> {
         let q = optional_f64(&equipment.attrs, "q")?
+            .map(|terminal| -terminal)
             .or(optional_f64(&equipment.attrs, "reactivePowerSetpoint")?)
             .unwrap_or(0.0);
         let (qmin, qmax) = equipment
@@ -6878,14 +6936,12 @@ fn detailed_endpoint(voltage_level: &str, endpoint: &RawEndpoint) -> Result<Topo
     }
 }
 
-fn attributes(element: &BytesStart<'_>, decoder: quick_xml::encoding::Decoder) -> Result<Attrs> {
+fn attributes(element: &BytesStart<'_>) -> Result<Attrs> {
     let mut values = Attrs::new();
     for attribute in element.attributes().with_checks(true) {
         let attribute = attribute.map_err(|error| format_error(error.to_string()))?;
-        let key = std::str::from_utf8(attribute.key.as_ref())
-            .map_err(|error| format_error(error.to_string()))?
-            .to_owned();
-        let value = super::xml::attribute_value(&attribute, decoder)
+        let key = attribute.key.as_ref().to_owned();
+        let value = super::xml::attribute_value(&attribute)
             .map_err(|error| format_error(error.to_string()))?
             .into_owned();
         if values.insert(key.clone(), value).is_some() {
@@ -6895,24 +6951,16 @@ fn attributes(element: &BytesStart<'_>, decoder: quick_xml::encoding::Decoder) -
     Ok(values)
 }
 
-fn local_name(name: &[u8]) -> Result<String> {
-    let name = std::str::from_utf8(name).map_err(|error| format_error(error.to_string()))?;
-    Ok(name
-        .rsplit_once(':')
-        .map_or(name, |(_, local)| local)
-        .to_owned())
+fn local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
 }
 
 fn resolved_namespace(resolved: ResolveResult<'_>) -> Result<Option<String>> {
     match resolved {
         ResolveResult::Unbound => Ok(None),
-        ResolveResult::Bound(namespace) => std::str::from_utf8(namespace.as_ref())
-            .map(str::to_owned)
-            .map(Some)
-            .map_err(|error| format_error(format!("XML namespace is not valid UTF-8: {error}"))),
+        ResolveResult::Bound(namespace) => Ok(Some(namespace.as_ref().to_owned())),
         ResolveResult::Unknown(prefix) => Err(format_error(format!(
-            "XML namespace prefix `{}` is not declared",
-            String::from_utf8_lossy(&prefix)
+            "XML namespace prefix `{prefix}` is not declared"
         ))),
     }
 }
@@ -7810,6 +7858,51 @@ fn derive_detailed_connectivity(
     Ok(detailed)
 }
 
+fn validate_derived_xiidm_bus_equipment_ids(network: &BalancedNetwork) -> Result<()> {
+    let mut equipment_ids = HashMap::<String, &'static str>::new();
+    macro_rules! register_ids {
+        ($records:expr, $kind:literal) => {
+            for record in $records {
+                if let Some(uid) = record.uid.as_deref() {
+                    equipment_ids.entry(uid.to_owned()).or_insert($kind);
+                }
+            }
+        };
+    }
+    register_ids!(network.loads(), "load");
+    register_ids!(network.generators(), "generator");
+    register_ids!(network.storage(), "storage");
+    register_ids!(network.shunts(), "shunt");
+    register_ids!(network.static_var_compensators(), "static var compensator");
+    register_ids!(network.branches(), "branch");
+    register_ids!(network.switches(), "switch");
+    register_ids!(network.hvdc(), "HVDC line");
+    for line in network.hvdc() {
+        for converter in [line.converter1.as_ref(), line.converter2.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            equipment_ids
+                .entry(converter.component.local_id().to_owned())
+                .or_insert("HVDC converter station");
+        }
+    }
+    register_ids!(network.transformers_3w(), "three-winding transformer");
+
+    for bus in network.buses() {
+        let id = format!("B{}", bus.id);
+        if let Some(kind) = equipment_ids.get(&id) {
+            return Err(Error::Emit {
+                format: FORMAT,
+                message: format!(
+                    "derived XIIDM bus id `{id}` collides with {kind} id `{id}`; rename the equipment uid before emission"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Attach each equipment terminal the stated hierarchy leaves out to its bus
 /// in that hierarchy, so the equipment is written with a terminal.
 ///
@@ -8109,10 +8202,16 @@ struct XiidmWriteIndex<'a> {
     // Track only connectables named by extensions. A terminal in the input
     // is insufficient: its equipment or containing hierarchy may be omitted.
     extension_targets: HashMap<ComponentId, Cell<bool>>,
+    /// The SlackTerminal candidates, computed once per write.
+    slack_terminal: Vec<TerminalReference>,
 }
 
 impl<'a> XiidmWriteIndex<'a> {
-    fn new(network: &'a BalancedNetwork, detailed: &'a DetailedConnectivity) -> Result<Self> {
+    fn new(
+        network: &'a BalancedNetwork,
+        detailed: &'a DetailedConnectivity,
+        slack_terminal: &[TerminalReference],
+    ) -> Result<Self> {
         let metadata = detailed
             .component_metadata
             .iter()
@@ -8245,6 +8344,7 @@ impl<'a> XiidmWriteIndex<'a> {
             boundary_calculation_loads: HashSet::new(),
             boundary_calculation_generators: HashSet::new(),
             extension_targets: HashMap::new(),
+            slack_terminal: slack_terminal.to_vec(),
         };
 
         for generator in network.generators() {
@@ -8263,10 +8363,10 @@ impl<'a> XiidmWriteIndex<'a> {
                     .insert(component_id("storage", id)?, Cell::new(false));
             }
         }
-        if let Some(reference) = slack_terminal_equipment(network) {
+        for reference in slack_terminal {
             index
                 .extension_targets
-                .insert(reference.equipment, Cell::new(false));
+                .insert(reference.equipment.clone(), Cell::new(false));
         }
 
         for value in &detailed.bus_breaker_buses {
@@ -8641,7 +8741,145 @@ fn collapse_cross_substation_transformers(
     Some(projected)
 }
 
+fn register_xiidm_document_id<'a>(
+    ids: &mut HashMap<&'a str, &'static str>,
+    id: &'a str,
+    kind: &'static str,
+) -> Result<()> {
+    if let Some(previous_kind) = ids.insert(id, kind) {
+        return Err(Error::Emit {
+            format: FORMAT,
+            message: format!(
+                "document id `{id}` is used by both {previous_kind} and {kind}; XIIDM document ids must be unique"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_xiidm_equipment_uid_uniqueness(
+    network: &BalancedNetwork,
+    emit_detailed_connectivity: bool,
+) -> Result<()> {
+    let mut omitted_calculation_ids = HashSet::<(&str, &str)>::new();
+    if emit_detailed_connectivity && let Some(detailed) = network.detailed_connectivity() {
+        for boundary in &detailed.boundary_lines {
+            if let Some(id) = &boundary.calculation_load {
+                omitted_calculation_ids.insert(("load", id.local_id()));
+            }
+            if let Some(id) = &boundary.calculation_generator {
+                omitted_calculation_ids.insert(("generator", id.local_id()));
+            }
+        }
+        for tie in &detailed.tie_lines {
+            if let Some(id) = &tie.calculation_branch {
+                omitted_calculation_ids.insert(("branch", id.local_id()));
+            }
+        }
+    }
+
+    let mut equipment_ids = HashMap::<&str, &'static str>::new();
+    if emit_detailed_connectivity && let Some(detailed) = network.detailed_connectivity() {
+        for boundary in &detailed.boundary_lines {
+            register_xiidm_document_id(
+                &mut equipment_ids,
+                boundary.component.local_id(),
+                "boundary line",
+            )?;
+        }
+        for tie in &detailed.tie_lines {
+            register_xiidm_document_id(&mut equipment_ids, tie.component.local_id(), "tie line")?;
+        }
+    }
+
+    macro_rules! register_ids {
+        ($records:expr, $kind:literal) => {
+            let mut observed_calculation_ids = HashSet::<&str>::new();
+            for record in $records {
+                if let Some(uid) = record.uid.as_deref() {
+                    if omitted_calculation_ids.contains(&($kind, uid)) {
+                        if !observed_calculation_ids.insert(uid) {
+                            return Err(Error::Emit {
+                                format: FORMAT,
+                                message: format!(
+                                    "calculation-only {} uid `{uid}` occurs in multiple records; XIIDM emission would omit duplicate equipment",
+                                    $kind
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    register_xiidm_document_id(&mut equipment_ids, uid, $kind)?;
+                }
+            }
+        };
+    }
+    register_ids!(network.loads(), "load");
+    register_ids!(network.generators(), "generator");
+    register_ids!(network.storage(), "storage");
+    register_ids!(network.shunts(), "shunt");
+    register_ids!(network.static_var_compensators(), "static var compensator");
+    register_ids!(network.branches(), "branch");
+    register_ids!(network.switches(), "switch");
+    register_ids!(network.hvdc(), "HVDC line");
+
+    let mut detailed_vsc_ids = HashSet::new();
+    let mut detailed_lcc_ids = HashSet::new();
+    if emit_detailed_connectivity && let Some(detailed) = network.detailed_connectivity() {
+        for node in &detailed.dc_nodes {
+            register_xiidm_document_id(&mut equipment_ids, node.component.local_id(), "DC node")?;
+        }
+        for ground in &detailed.dc_grounds {
+            register_xiidm_document_id(
+                &mut equipment_ids,
+                ground.component.local_id(),
+                "DC ground",
+            )?;
+        }
+        for line in &detailed.dc_lines {
+            register_xiidm_document_id(&mut equipment_ids, line.component.local_id(), "DC line")?;
+        }
+        for switch in &detailed.dc_switches {
+            register_xiidm_document_id(
+                &mut equipment_ids,
+                switch.component.local_id(),
+                "DC switch",
+            )?;
+        }
+        for converter in &detailed.voltage_source_converters {
+            let id = converter.component.local_id();
+            register_xiidm_document_id(&mut equipment_ids, id, "VSC converter station")?;
+            detailed_vsc_ids.insert(id);
+        }
+        for converter in &detailed.line_commutated_converters {
+            let id = converter.component.local_id();
+            register_xiidm_document_id(&mut equipment_ids, id, "LCC converter station")?;
+            detailed_lcc_ids.insert(id);
+        }
+    }
+    for line in network.hvdc() {
+        for converter in [line.converter1.as_ref(), line.converter2.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let id = converter.component.local_id();
+            let already_emitted = match converter.kind {
+                crate::network::HvdcConverterKind::Vsc => detailed_vsc_ids.contains(id),
+                crate::network::HvdcConverterKind::Lcc => detailed_lcc_ids.contains(id),
+            };
+            if !already_emitted {
+                register_xiidm_document_id(&mut equipment_ids, id, "HVDC converter station")?;
+            }
+        }
+    }
+    register_ids!(network.transformers_3w(), "three-winding transformer");
+    Ok(())
+}
+
 pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
+    // Every ohm and siemens value is a per unit value times a base over the
+    // system base; refuse a base none can be formed over.
+    network.check_base_mva()?;
     let unstated_nominal_voltage = super::unstated_nominal_voltage(network);
     let unbounded_reactive_limits = super::unbounded_reactive_limits(network);
     let mut prepared_network = None;
@@ -8667,6 +8905,11 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         format: FORMAT,
         message: format!("network validation failed before XIIDM emission: {error}"),
     })?;
+    let emit_detailed_connectivity = network
+        .detailed_connectivity()
+        .as_deref()
+        .is_some_and(|detailed| network.buses().is_empty() || !detailed.voltage_levels.is_empty());
+    validate_xiidm_equipment_uid_uniqueness(network, emit_detailed_connectivity)?;
     let mut diagnostics = Diagnostics::new();
     diagnose_unwritten_bus_areas(network, &mut diagnostics);
     if (network.base_mva() - DEFAULT_BASE_MVA).abs() > 1e-9 {
@@ -8702,11 +8945,7 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
     // rate_c are written as each terminal's connection and further limit
     // groups when the writer derives the hierarchy; a supplied hierarchy
     // states its own terminals and limit groups.
-    if network
-        .detailed_connectivity()
-        .as_deref()
-        .is_some_and(|detailed| network.buses().is_empty() || !detailed.voltage_levels.is_empty())
-    {
+    if emit_detailed_connectivity {
         super::warn_winding_rating_sets(&codes::EMIT_XIIDM, "XIIDM", network, &mut diagnostics);
         super::warn_winding_status_collapsed(
             &codes::EMIT_XIIDM,
@@ -8793,9 +9032,8 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
     let active_power_control_namespace = active_power_control_namespace.then_some(format!(
         " xmlns:apc=\"{ACTIVE_POWER_CONTROL_NAMESPACE_V1_2}\""
     ));
-    let slack_terminal = slack_terminal_equipment(network);
-    let slack_terminal_namespace = slack_terminal
-        .is_some()
+    let slack_terminal = slack_terminal_candidates(network);
+    let slack_terminal_namespace = (!slack_terminal.is_empty())
         .then_some(format!(" xmlns:slt=\"{SLACK_TERMINAL_NAMESPACE}\""));
     let mut output = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<iidm:network xmlns:iidm=\"{namespace}\"{}{} id=\"{}\" caseDate=\"{}\" forecastDistance=\"{forecast_distance}\" sourceFormat=\"{}\" minimumValidationLevel=\"{}\">\n",
@@ -8819,7 +9057,7 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         validate_xiidm_tap_changers(detailed)?;
         validate_xiidm_reactive_limits(detailed)?;
         validate_xiidm_dc_emission(detailed)?;
-        let index = XiidmWriteIndex::new(network, detailed)?;
+        let index = XiidmWriteIndex::new(network, detailed, &slack_terminal)?;
         let network_component = component_id("balanced_network", network.name())?;
         write_identifiable_children_at(index.metadata(&network_component), 2, &mut output);
         let mut contained = HashSet::new();
@@ -8870,7 +9108,7 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
             &mut diagnostics,
         )?;
         write_slack_terminal_extension(
-            slack_terminal.as_ref(),
+            &slack_terminal,
             &index,
             &root_components,
             2,
@@ -8885,6 +9123,7 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         "the network has no complete substation or voltage level hierarchy; XIIDM hierarchy was derived from buses",
     );
     let mut detailed = derive_detailed_connectivity(network, &mut diagnostics)?;
+    validate_derived_xiidm_bus_equipment_ids(network)?;
     if let Some(supplied) = network.detailed_connectivity() {
         detailed.omitted_fields.clone_from(&supplied.omitted_fields);
         // Supplied metadata wins; the derived bus names fill in the rest.
@@ -8905,7 +9144,7 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
     validate_xiidm_tap_changers(&detailed)?;
     validate_xiidm_reactive_limits(&detailed)?;
     validate_xiidm_dc_emission(&detailed)?;
-    let index = XiidmWriteIndex::new(network, &detailed)?;
+    let index = XiidmWriteIndex::new(network, &detailed, &slack_terminal)?;
     write_detailed_body(
         network,
         &detailed,
@@ -8923,7 +9162,7 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         &mut diagnostics,
     )?;
     write_slack_terminal_extension(
-        slack_terminal.as_ref(),
+        &slack_terminal,
         &index,
         &|_| true,
         2,
@@ -8960,6 +9199,7 @@ pub(crate) fn write_jiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         text,
         diagnostics,
         fidelity: emission.fidelity,
+        element_map: emission.element_map,
     })
 }
 
@@ -8997,9 +9237,9 @@ fn xiidm_to_jiidm(xml: &str) -> Result<String> {
             .read_event()
             .map_err(|error| jiidm_emission_error(format!("fresh XIIDM is malformed: {error}")))?;
         match event {
-            Event::Start(element) => stack.push(open_element(&element, reader.decoder())?),
+            Event::Start(element) => stack.push(open_element(&element)?),
             Event::Empty(element) => {
-                let open = open_element(&element, reader.decoder())?;
+                let open = open_element(&element)?;
                 close_element(open, &mut stack, &mut root)?;
             }
             Event::End(_) => {
@@ -9012,18 +9252,12 @@ fn xiidm_to_jiidm(xml: &str) -> Result<String> {
                 let open = stack.last_mut().ok_or_else(|| {
                     jiidm_emission_error("fresh XIIDM has text outside an element")
                 })?;
-                let text = text
-                    .decode()
-                    .map_err(|error| jiidm_emission_error(error.to_string()))?;
                 open.content.get_or_insert_with(String::new).push_str(&text);
             }
             Event::CData(text) => {
                 let open = stack.last_mut().ok_or_else(|| {
                     jiidm_emission_error("fresh XIIDM has text outside an element")
                 })?;
-                let text = text
-                    .decode()
-                    .map_err(|error| jiidm_emission_error(error.to_string()))?;
                 open.content.get_or_insert_with(String::new).push_str(&text);
             }
             Event::GeneralRef(reference) => {
@@ -9052,24 +9286,20 @@ fn xiidm_to_jiidm(xml: &str) -> Result<String> {
     Ok(output)
 }
 
-fn open_element(
-    element: &BytesStart<'_>,
-    decoder: quick_xml::encoding::Decoder,
-) -> Result<OpenElement> {
-    let tag = local_name(element.name().as_ref())?;
+fn open_element(element: &BytesStart<'_>) -> Result<OpenElement> {
+    let tag = local_name(element.name().into_inner()).to_owned();
     let mut attrs = Vec::new();
     let mut namespaces = Vec::new();
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|error| jiidm_emission_error(error.to_string()))?;
-        let key = std::str::from_utf8(attribute.key.as_ref())
-            .map_err(|error| jiidm_emission_error(error.to_string()))?;
-        let value = super::xml::attribute_value(&attribute, decoder)
+        let key: &str = attribute.key.as_ref();
+        let value = super::xml::attribute_value(&attribute)
             .map_err(|error| jiidm_emission_error(error.to_string()))?
             .into_owned();
         if key == "xmlns" || key.starts_with("xmlns:") {
             namespaces.push(value);
         } else {
-            attrs.push((local_name(key.as_bytes())?, value));
+            attrs.push((local_name(key).to_owned(), value));
         }
     }
     Ok(OpenElement {
@@ -9980,7 +10210,7 @@ fn write_subnetwork(
         diagnostics,
     )?;
     write_slack_terminal_extension(
-        slack_terminal_equipment(network).as_ref(),
+        &index.slack_terminal,
         index,
         &|component| members.contains(component),
         4,
@@ -10054,38 +10284,57 @@ fn write_active_power_control_extensions(
     Ok(())
 }
 
-/// The equipment whose terminal XIIDM states as the network's power flow
-/// reference.
+/// Every equipment terminal at the reference bus, in the order the
+/// SlackTerminal extension prefers them. The writer references the first one
+/// it actually wrote.
 ///
 /// IIDM has no bus type, so `BusType::Ref` rides PowSybl's SlackTerminal
-/// extension, which names one terminal per voltage level. PowSybl's load flow
-/// resolves that terminal's bus, so any connectable at the reference bus states
-/// the same fact; an in-service injection is preferred, and generators come
-/// first because a reference bus regulates through one.
-/// The terminal that states the network's reference bus as a SlackTerminal.
-///
-/// An injection at the reference bus is preferred, then a branch or three
-/// winding transformer terminal there, in service before out of service. A
-/// reference bus that hosts only branches still names one of their terminals,
-/// as PowSybl's PSS/E importer attaches the slack terminal to any terminal
-/// connected at the swing bus (psse-converter `SlackConverter.create`), so the
-/// reference does not move to another bus on readback.
-fn slack_terminal_equipment(network: &BalancedNetwork) -> Option<TerminalReference> {
-    let reference = network
+/// extension. PowSybl's load flow resolves that terminal's bus, so any
+/// connectable at the reference bus states the same fact. An injection is
+/// preferred (generators first, because a reference bus regulates through
+/// one), then a branch or three winding transformer terminal, in service
+/// before out of service. A reference bus that hosts only branches still names
+/// one of their terminals, as PowSybl's PSS/E importer attaches the slack
+/// terminal to any terminal connected at the swing bus (psse-converter
+/// `SlackConverter.create`), so the reference does not move on readback.
+fn slack_terminal_candidates(network: &BalancedNetwork) -> Vec<TerminalReference> {
+    let Some(reference) = network
         .buses()
         .iter()
-        .find(|bus| bus.kind == BusType::Ref)?
-        .id;
-    terminal_at_bus(network, reference)
+        .find(|bus| bus.kind == BusType::Ref)
+        .map(|bus| bus.id)
+    else {
+        return Vec::new();
+    };
+    let mut terminals: Vec<_> = terminals_at_bus(network, reference).collect();
+    // A stable sort keeps the equipment order within each service state.
+    terminals.sort_by_key(|(_, in_service)| !*in_service);
+    terminals
+        .into_iter()
+        .map(|(terminal, _)| terminal)
+        .collect()
 }
 
 /// An equipment terminal at `reference`: an injection before a branch or
 /// three winding transformer terminal, in service before out of service.
 fn terminal_at_bus(network: &BalancedNetwork, reference: BusId) -> Option<TerminalReference> {
-    let one = |kind: &'static str, uid: Option<&str>, bus: BusId, in_service: bool| {
-        (kind, uid.map(str::to_owned), 1_u8, bus, in_service)
+    // `min_by_key` keeps the first of equal keys, so this is the first in
+    // service terminal, else the first out of service one.
+    terminals_at_bus(network, reference)
+        .min_by_key(|(_, in_service)| !*in_service)
+        .map(|(terminal, _)| terminal)
+}
+
+/// The equipment terminals at `reference`, injections before branch and
+/// three winding transformer terminals, each with its service status.
+fn terminals_at_bus<'a>(
+    network: &'a BalancedNetwork,
+    reference: BusId,
+) -> impl Iterator<Item = (TerminalReference, bool)> + 'a {
+    let one = |kind: &'static str, uid: Option<&'a str>, bus: BusId, in_service: bool| {
+        (kind, uid, 1_u8, bus, in_service)
     };
-    let generators = network.generators().iter().map(|value| {
+    let generators = network.generators().iter().map(move |value| {
         one(
             "generator",
             value.uid.as_deref(),
@@ -10096,18 +10345,18 @@ fn terminal_at_bus(network: &BalancedNetwork, reference: BusId) -> Option<Termin
     let storage = network
         .storage()
         .iter()
-        .map(|value| one("storage", value.uid.as_deref(), value.bus, value.in_service));
+        .map(move |value| one("storage", value.uid.as_deref(), value.bus, value.in_service));
     let loads = network
         .loads()
         .iter()
-        .map(|value| one("load", value.uid.as_deref(), value.bus, value.in_service));
+        .map(move |value| one("load", value.uid.as_deref(), value.bus, value.in_service));
     let shunts = network
         .shunts()
         .iter()
-        .map(|value| one("shunt", value.uid.as_deref(), value.bus, value.in_service));
+        .map(move |value| one("shunt", value.uid.as_deref(), value.bus, value.in_service));
     let branches = network.branches().iter().flat_map(|value| {
         [(1, value.from), (2, value.to)]
-            .map(|(side, bus)| ("branch", value.uid.clone(), side, bus, value.in_service))
+            .map(|(side, bus)| ("branch", value.uid.as_deref(), side, bus, value.in_service))
     });
     let transformers = network.transformers_3w().iter().flat_map(|value| {
         let in_service = value.in_service;
@@ -10117,48 +10366,61 @@ fn terminal_at_bus(network: &BalancedNetwork, reference: BusId) -> Option<Termin
             .map(|winding| winding.bus)
             .into_iter()
             .zip(1_u8..)
-            .map(move |(bus, side)| ("transformer_3w", value.uid.clone(), side, bus, in_service))
+            .map(move |(bus, side)| {
+                (
+                    "transformer_3w",
+                    value.uid.as_deref(),
+                    side,
+                    bus,
+                    in_service,
+                )
+            })
     });
-    let mut out_of_service = None;
-    for (kind, uid, terminal, bus, in_service) in generators
+    generators
         .chain(storage)
         .chain(loads)
         .chain(shunts)
         .chain(branches)
         .chain(transformers)
-    {
-        let Some(uid) = uid.filter(|_| bus == reference) else {
-            continue;
-        };
-        let reference = TerminalReference {
-            equipment: component_id(kind, &uid).ok()?,
-            terminal,
-        };
-        if in_service {
-            return Some(reference);
-        }
-        out_of_service = out_of_service.or(Some(reference));
-    }
-    out_of_service
+        .filter_map(move |(kind, uid, terminal, bus, in_service)| {
+            // Filter by bus before the identifier is allocated.
+            let uid = uid.filter(|_| bus == reference)?;
+            let equipment = component_id(kind, uid).ok()?;
+            Some((
+                TerminalReference {
+                    equipment,
+                    terminal,
+                },
+                in_service,
+            ))
+        })
 }
 
 /// Write the SlackTerminal extension for the network's reference bus. Nothing
 /// is written when the reference bus hosts no emitted connectable, because the
 /// extension states a terminal.
 fn write_slack_terminal_extension(
-    slack_terminal: Option<&TerminalReference>,
+    candidates: &[TerminalReference],
     index: &XiidmWriteIndex<'_>,
     included: &dyn Fn(&ComponentId) -> bool,
     indent: usize,
     output: &mut String,
     diagnostics: &mut Diagnostics,
 ) {
-    let Some(reference) = slack_terminal.filter(|reference| included(&reference.equipment)) else {
+    let mut included_candidates = candidates
+        .iter()
+        .filter(|reference| included(&reference.equipment));
+    let Some(preferred) = included_candidates.clone().next() else {
         return;
     };
-    if !extension_target_is_emitted(index, &reference.equipment, "slackTerminal", diagnostics) {
+    // Equipment the writer omitted cannot carry the extension; another
+    // written terminal at the reference bus can.
+    let Some(reference) = included_candidates
+        .find(|reference| index.extension_target_was_emitted(&reference.equipment))
+    else {
+        extension_target_is_emitted(index, &preferred.equipment, "slackTerminal", diagnostics);
         return;
-    }
+    };
     let Some(terminal) = index.terminal(&reference.equipment, reference.terminal) else {
         return;
     };
@@ -12358,19 +12620,21 @@ fn write_storage(
     }
     let terminal = terminal_attributes(index, &component, 1, false, storage.in_service);
     let metadata = index.metadata(&component);
+    // The battery targets and reactive limits are generation, the negated
+    // storage withdrawal (#700).
     let target_active_power = assignment_attribute(
         index,
         &component,
         OmittedFieldName::ActivePower,
         "targetP",
-        storage.ps,
+        -storage.ps,
     );
     let target_reactive_power = assignment_attribute(
         index,
         &component,
         OmittedFieldName::ReactivePower,
         "targetQ",
-        storage.qs,
+        -storage.qs,
     );
     output.push_str(&format!(
         "      <iidm:battery id=\"{}\"{}{target_active_power}{target_reactive_power} minP=\"{}\" maxP=\"{}\"{terminal}>\n",
@@ -12383,8 +12647,8 @@ fn write_storage(
     } else {
         output.push_str(&format!(
             "        <iidm:minMaxReactiveLimits minQ=\"{}\" maxQ=\"{}\"/>\n",
-            number(storage.qmin),
-            number(storage.qmax),
+            number(-storage.qmax),
+            number(-storage.qmin),
         ));
     }
     output.push_str("      </iidm:battery>\n");
@@ -12412,7 +12676,7 @@ fn write_shunt(
     let metadata = index.metadata(&component);
     let conductance_omitted =
         index.is_omitted(&component, OmittedFieldName::ShuntConductancePerSection);
-    let scale = level.nominal_kv * level.nominal_kv;
+    let kv = level.nominal_kv;
     let Some(control) = &shunt.control else {
         let assigned_section_count = shunt
             .section_count
@@ -12427,11 +12691,14 @@ fn write_shunt(
         let conductance = if conductance_omitted {
             String::new()
         } else {
-            format!(" gPerSection=\"{}\"", number(shunt.g / scale))
+            format!(
+                " gPerSection=\"{}\"",
+                number(powerio_core::electrical::calc_rated_admittance(shunt.g, kv))
+            )
         };
         output.push_str(&format!(
             "        <iidm:shuntLinearModel{conductance} bPerSection=\"{}\" maximumSectionCount=\"1\"/>\n      </iidm:shuntCompensator>\n",
-            number(shunt.b / scale),
+            number(powerio_core::electrical::calc_rated_admittance(shunt.b, kv)),
         ));
         return;
     };
@@ -12444,11 +12711,14 @@ fn write_shunt(
         let conductance = if conductance_omitted {
             String::new()
         } else {
-            format!(" gPerSection=\"{}\"", number(shunt.g / scale))
+            format!(
+                " gPerSection=\"{}\"",
+                number(powerio_core::electrical::calc_rated_admittance(shunt.g, kv))
+            )
         };
         output.push_str(&format!(
             "        <iidm:shuntLinearModel{conductance} bPerSection=\"{}\" maximumSectionCount=\"1\"/>\n      </iidm:shuntCompensator>\n",
-            number(shunt.b / scale),
+            number(powerio_core::electrical::calc_rated_admittance(shunt.b, kv)),
         ));
         diagnostics.push(
             &codes::EMIT_XIIDM.field_dropped,
@@ -12498,25 +12768,35 @@ fn write_shunt(
         let conductance = if conductance_omitted {
             String::new()
         } else {
-            format!(" gPerSection=\"{}\"", number(block.g / scale))
+            format!(
+                " gPerSection=\"{}\"",
+                number(powerio_core::electrical::calc_rated_admittance(block.g, kv))
+            )
         };
         output.push_str(&format!(
             "        <iidm:shuntLinearModel{conductance} bPerSection=\"{}\" maximumSectionCount=\"{}\"/>\n",
-            number(block.b / scale),
+            number(powerio_core::electrical::calc_rated_admittance(block.b, kv)),
             block.steps,
         ));
     } else {
         output.push_str("        <iidm:shuntNonLinearModel>\n");
+        // IIDM sections are accumulated: each states the total with it and all previous ones on.
+        let (mut total_g, mut total_b) = (0.0, 0.0);
         for block in &control.blocks {
             for _ in 0..block.steps {
+                total_g += block.g;
+                total_b += block.b;
                 let conductance = if conductance_omitted {
                     String::new()
                 } else {
-                    format!(" g=\"{}\"", number(block.g / scale))
+                    format!(
+                        " g=\"{}\"",
+                        number(powerio_core::electrical::calc_rated_admittance(total_g, kv))
+                    )
                 };
                 output.push_str(&format!(
                     "          <iidm:section{conductance} b=\"{}\"/>\n",
-                    number(block.b / scale),
+                    number(powerio_core::electrical::calc_rated_admittance(total_b, kv)),
                 ));
             }
         }
@@ -12764,6 +13044,16 @@ fn write_three_winding_transformer(
     diagnostics: &mut Diagnostics,
 ) {
     let id = transformer.uid.as_deref().unwrap_or("transformer");
+    if transformer.magnetizing_differs_from(crate::network::MagnetizingConnection::StarPoint) {
+        diagnostics.push(
+            &codes::EMIT_XIIDM.value_substituted,
+            format!(
+                "three winding transformer `{id}` magnetizing admittance stated at winding 1's \
+                 bus was written as leg 1's g1/b1, which IIDM connects at the star bus: the \
+                 two placements are different circuits"
+            ),
+        );
+    }
     let component = component_id("transformer_3w", id).expect("valid stored identity");
     if !equipment_terminals_connect(index, &component, 3, diagnostics) {
         return;
@@ -12782,7 +13072,8 @@ fn write_three_winding_transformer(
         } else {
             buses[0].base_kv
         });
-    let zbase = rated_u0 * rated_u0 / index.base_mva;
+    let zbase =
+        powerio_core::electrical::calc_impedance_base(rated_u0, index.base_mva).unwrap_or(f64::NAN);
     let star = transformer.calc_star_impedances();
     let winding_buses = transformer.windings.each_ref().map(|winding| winding.bus);
     let synthesized: [Option<NetworkTapChanger>; 3] = std::array::from_fn(|side| {
@@ -12799,7 +13090,7 @@ fn write_three_winding_transformer(
             &winding_buses,
             control,
             (winding.tap, winding.shift),
-            |tap| tap / base_ratio,
+            |tap| base_ratio / tap,
             diagnostics,
         )
     });
@@ -12833,7 +13124,7 @@ fn write_three_winding_transformer(
     });
     let limits_attributes = selected_operational_limits_attributes(index, &component, 3, |side| {
         let winding = &transformer.windings[usize::from(side - 1)];
-        winding.rate_a != 0.0 || winding.rate_b != 0.0 || winding.rate_c != 0.0
+        states_a_limit([winding.rate_a, winding.rate_b, winding.rate_c])
     });
     output.push_str(&format!(
         "    <iidm:threeWindingsTransformer id=\"{}\"{} ratedU0=\"{}\" r1=\"{}\" x1=\"{}\" g1=\"{}\" b1=\"{}\" ratedU1=\"{}\" r2=\"{}\" x2=\"{}\" g2=\"0\" b2=\"0\" ratedU2=\"{}\" r3=\"{}\" x3=\"{}\" g3=\"0\" b3=\"0\" ratedU3=\"{}\"{}{}{}{}>\n",
@@ -12879,10 +13170,10 @@ fn write_three_winding_transformer(
         }
         let rated_u = winding_nominal_kv(winding, bus);
         let base_ratio = rated_u / bus.base_kv;
-        let rho = if base_ratio == 0.0 {
+        let rho = if base_ratio == 0.0 || winding.tap == 0.0 {
             1.0
         } else {
-            winding.tap / base_ratio
+            base_ratio / winding.tap
         };
         if synthesized_kind != Some(TapChangerKind::Ratio) && (rho - 1.0).abs() > f64::EPSILON {
             output.push_str(&format!(
@@ -12905,16 +13196,16 @@ fn write_three_winding_transformer(
         write_exact_operational_limit_groups(index, &component, output, diagnostics);
     } else {
         for (side, winding) in transformer.windings.iter().enumerate() {
-            if winding.rate_a != 0.0 || winding.rate_b != 0.0 || winding.rate_c != 0.0 {
+            if states_a_limit([winding.rate_a, winding.rate_b, winding.rate_c]) {
                 output.push_str(&format!(
                     "      <iidm:operationalLimitsGroup{} id=\"powerio\">\n",
                     side + 1
                 ));
                 write_loading_limits(
                     "apparentPowerLimits",
-                    winding.rate_a,
-                    winding.rate_b,
-                    winding.rate_c,
+                    crate::thermal_limit::as_option(winding.rate_a),
+                    crate::thermal_limit::as_option(winding.rate_b),
+                    crate::thermal_limit::as_option(winding.rate_c),
                     output,
                 );
                 output.push_str(&format!(
@@ -12924,7 +13215,18 @@ fn write_three_winding_transformer(
             }
             // Further rating sets (PSS/E RATE4 to RATE12) as unselected
             // groups, as a two winding branch writes them.
-            for (index, rating) in transformer.winding_rating_sets(side).iter().enumerate() {
+            let (unlimited, limited): (Vec<_>, Vec<_>) = transformer
+                .winding_rating_sets(side)
+                .into_iter()
+                .partition(|rating| rating.rate_mva.is_infinite());
+            for rating in unlimited {
+                report_unlimited_rating_set(
+                    &format!("three winding transformer `{id}` winding {}", side + 1),
+                    &rating.name,
+                    diagnostics,
+                );
+            }
+            for (index, rating) in limited.into_iter().enumerate() {
                 output.push_str(&format!(
                     "      <iidm:operationalLimitsGroup{side} id=\"rating-set-{}\">\n        <iidm:apparentPowerLimits permanentLimit=\"{}\" permanentLimitName=\"{}\"/>\n      </iidm:operationalLimitsGroup{side}>\n",
                     index + 1,
@@ -13061,6 +13363,8 @@ fn write_hvdc_converter_stations(
         }
         let metadata = index.metadata(&component);
         let loss_factor = converter.loss_factor_percent;
+        // The terminal p and q are flows from the bus into the station: `pf`
+        // already is one, while `pt`, `qf`, and `qt` are injections (#700).
         let p = if is_from { line.pf } else { -line.pt };
         let (q, qmin, qmax) = if is_from {
             (line.qf, line.qminf, line.qmaxf)
@@ -13076,7 +13380,7 @@ fn write_hvdc_converter_stations(
             {
                 String::new()
             } else {
-                injection_solution_attributes(index, &component, p, q)
+                injection_solution_attributes(index, &component, p, -q)
             };
             output.push_str(&format!(
                     "      <iidm:lccConverterStation id=\"{}\"{} lossFactor=\"{}\" powerFactor=\"{}\"{terminal}{solution}/>\n",
@@ -13100,7 +13404,7 @@ fn write_hvdc_converter_stations(
             {
                 String::new()
             } else {
-                injection_solution_attributes(index, &component, p, q)
+                injection_solution_attributes(index, &component, p, -q)
             };
             // A station that stated a reactive capability curve keeps it: the
             // curve states a reactive minimum and maximum per active power
@@ -13209,8 +13513,14 @@ fn write_line(
     let metadata = index.metadata(&component);
     let from = index.bus(branch.from);
     let to = index.bus(branch.to);
-    let r = branch.r * from.base_kv * to.base_kv / index.base_mva;
-    let x = branch.x * from.base_kv * to.base_kv / index.base_mva;
+    let zbase = powerio_core::electrical::calc_branch_impedance_base(
+        from.base_kv,
+        to.base_kv,
+        index.base_mva,
+    )
+    .unwrap_or(f64::NAN);
+    let r = branch.r * zbase;
+    let x = branch.x * zbase;
     let denominator = r * r + x * x;
     let y_real = if denominator == 0.0 {
         0.0
@@ -13261,8 +13571,17 @@ fn write_transformer(
     let metadata = index.metadata(&component);
     let from = index.bus(branch.from);
     let to = index.bus(branch.to);
-    let zbase = to.base_kv * to.base_kv / index.base_mva;
+    let zbase = powerio_core::electrical::calc_impedance_base(to.base_kv, index.base_mva)
+        .unwrap_or(f64::NAN);
     let charging = branch.calc_terminal_charging();
+    if charging.g_to != 0.0 || charging.b_to != 0.0 {
+        diagnostics.push(
+            &codes::EMIT_XIIDM.value_collapsed,
+            format!(
+                "transformer `{id}` to-side charging combined into the single XIIDM transformer shunt; terminal admittances change"
+            ),
+        );
+    }
     let mut taps = transformer_tap_changers(index, &component, 1);
     let synthesized = if taps.is_empty() {
         branch.control.as_ref().and_then(|control| {
@@ -13308,8 +13627,8 @@ fn write_transformer(
         identifiable_attributes_with_name(metadata, branch.name.as_deref()),
         number(unapply(branch.r * zbase, resistance_factor)),
         number(unapply(branch.x * zbase, reactance_factor)),
-        number(unapply(charging.g_fr / zbase, conductance_factor)),
-        number(unapply(charging.b_fr / zbase, susceptance_factor)),
+        number(unapply(charging.calc_total_g() / zbase, conductance_factor)),
+        number(unapply(charging.calc_total_b() / zbase, susceptance_factor)),
         number(from.base_kv * branch.calc_effective_tap() * rho_factor),
         number(to.base_kv),
         branch_solution_attributes(index, &component, branch.solution),
@@ -13441,12 +13760,29 @@ fn tap_changer_from_control(
     })
 }
 
+/// Whether any of a, b, and c ratings bounds the flow.
+fn states_a_limit(ratings: [f64; 3]) -> bool {
+    ratings.iter().any(|rating| !rating.is_infinite())
+}
+
+/// An XIIDM limits group needs a finite permanent limit, so a rating set that
+/// imposes no bound is reported rather than written.
+fn report_unlimited_rating_set(owner: &str, name: &str, diagnostics: &mut Diagnostics) {
+    diagnostics.push(
+        &codes::EMIT_XIIDM.rating_set_dropped,
+        format!(
+            "{owner} rating set {name} states no limit and was not written: an XIIDM limits group needs a finite permanent limit"
+        ),
+    );
+}
+
 fn has_branch_operational_limits(branch: &Branch) -> bool {
-    branch.rate_a != 0.0
-        || branch.rate_b != 0.0
-        || branch.rate_c != 0.0
+    states_a_limit([branch.rate_a, branch.rate_b, branch.rate_c])
         || branch.current_ratings.is_some()
-        || !branch.rating_sets.is_empty()
+        || branch
+            .rating_sets
+            .iter()
+            .any(|rating| !rating.rate_mva.is_infinite())
 }
 
 fn has_exact_operational_limit_groups(
@@ -13535,6 +13871,13 @@ fn write_branch_operational_limits(
         write_exact_operational_limit_groups(index, equipment, output, diagnostics);
         return;
     }
+    for rating in branch
+        .rating_sets
+        .iter()
+        .filter(|rating| rating.rate_mva.is_infinite())
+    {
+        report_unlimited_rating_set(&format!("branch `{equipment}`"), &rating.name, diagnostics);
+    }
     if !has_branch_operational_limits(branch) {
         return;
     }
@@ -13544,23 +13887,28 @@ fn write_branch_operational_limits(
         ));
         write_loading_limits(
             "apparentPowerLimits",
-            branch.rate_a,
-            branch.rate_b,
-            branch.rate_c,
+            crate::thermal_limit::as_option(branch.rate_a),
+            crate::thermal_limit::as_option(branch.rate_b),
+            crate::thermal_limit::as_option(branch.rate_c),
             output,
         );
         if let Some(current) = branch.current_ratings {
             write_loading_limits(
                 "currentLimits",
-                current.c_rating_a,
-                current.c_rating_b,
-                current.c_rating_c,
+                (current.c_rating_a != 0.0).then_some(current.c_rating_a),
+                (current.c_rating_b != 0.0).then_some(current.c_rating_b),
+                (current.c_rating_c != 0.0).then_some(current.c_rating_c),
                 output,
             );
         }
         output.push_str(&format!("      </iidm:operationalLimitsGroup{side}>\n"));
         if side == 1 {
-            for (index, rating) in branch.rating_sets.iter().enumerate() {
+            for (index, rating) in branch
+                .rating_sets
+                .iter()
+                .filter(|rating| !rating.rate_mva.is_infinite())
+                .enumerate()
+            {
                 output.push_str(&format!(
                     "      <iidm:operationalLimitsGroup{side} id=\"rating-set-{}\">\n        <iidm:apparentPowerLimits permanentLimit=\"{}\" permanentLimitName=\"{}\"/>\n      </iidm:operationalLimitsGroup{side}>\n",
                     index + 1,
@@ -13733,29 +14081,28 @@ fn write_exact_loading_limits(
 
 fn write_loading_limits(
     element: &str,
-    permanent: f64,
-    long_term: f64,
-    short_term: f64,
+    permanent: Option<f64>,
+    long_term: Option<f64>,
+    short_term: Option<f64>,
     output: &mut String,
 ) {
-    if permanent == 0.0 && long_term == 0.0 && short_term == 0.0 {
+    if permanent.is_none() && long_term.is_none() && short_term.is_none() {
         return;
     }
     output.push_str(&format!(
         "        <iidm:{element}{}>\n",
-        if permanent == 0.0 {
-            String::new()
-        } else {
-            format!(" permanentLimit=\"{}\"", number(permanent))
-        },
+        permanent.map_or_else(String::new, |value| format!(
+            " permanentLimit=\"{}\"",
+            number(value)
+        )),
     ));
-    if long_term != 0.0 {
+    if let Some(long_term) = long_term {
         output.push_str(&format!(
             "          <iidm:temporaryLimit name=\"rate_b\" acceptableDuration=\"1200\" value=\"{}\"/>\n",
             number(long_term)
         ));
     }
-    if short_term != 0.0 {
+    if let Some(short_term) = short_term {
         output.push_str(&format!(
             "          <iidm:temporaryLimit name=\"rate_c\" acceptableDuration=\"60\" value=\"{}\"/>\n",
             number(short_term)
@@ -14473,6 +14820,53 @@ mod tests {
         assert_eq!(reparsed.generators()[0].regulated_bus, Some(BusId(2)));
         assert!(!reparsed.generators()[0].voltage_regulation_on);
         assert_f64_close(reparsed.generators()[0].vg, generator.vg);
+    }
+
+    /// #700: an IIDM battery states generation, positive into the network;
+    /// PowerIO storage states withdrawal, positive when charging. A
+    /// discharging battery is a negative `ps` and `qs`, and its reactive
+    /// limits mirror.
+    #[test]
+    fn a_battery_target_is_generation_and_storage_power_is_withdrawal() {
+        let source = POWSYBL_ACTIVE_POWER_CONTROL.replace(
+            r#"<iidm:minMaxReactiveLimits minQ="-50" maxQ="50"/>"#,
+            r#"<iidm:minMaxReactiveLimits minQ="-4" maxQ="6"/>"#,
+        );
+        let mut diagnostics = Diagnostics::new();
+        let network = parse_xiidm_source(&source, &mut diagnostics).unwrap();
+        let storage = &network.storage()[0];
+        assert_f64_close(storage.ps, -100.0);
+        assert_f64_close(storage.qs, -20.0);
+        assert_f64_close(storage.qmin, -6.0);
+        assert_f64_close(storage.qmax, 4.0);
+        let written = write_xiidm(&network).unwrap().text;
+        let battery = written
+            .lines()
+            .find(|line| line.contains("<iidm:battery "))
+            .unwrap();
+        assert!(battery.contains(r#"targetP="100""#), "{battery}");
+        assert!(battery.contains(r#"targetQ="20""#), "{battery}");
+        let reread = parse_xiidm_source(&written, &mut Diagnostics::new()).unwrap();
+        assert_f64_close(reread.storage()[0].ps, -100.0);
+        assert_f64_close(reread.storage()[0].qs, -20.0);
+        assert_f64_close(reread.storage()[0].qmin, storage.qmin);
+        assert_f64_close(reread.storage()[0].qmax, storage.qmax);
+    }
+
+    /// #700: a converter station's terminal `q` flows from the bus into the
+    /// station, its `reactivePowerSetpoint` is injected into the bus, and
+    /// `Hvdc::qf` and `qt` are injected into the bus.
+    #[test]
+    fn a_converter_terminal_q_is_the_negated_hvdc_injection() {
+        let mut diagnostics = Diagnostics::new();
+        let network = parse_xiidm_source(EQUIPMENT_COVERAGE, &mut diagnostics).unwrap();
+        let hvdc = &network.hvdc()[0];
+        assert_f64_close(hvdc.qf, -5.0);
+        assert_f64_close(hvdc.qt, 3.0);
+        let written = write_xiidm(&network).unwrap().text;
+        let reread = parse_xiidm_source(&written, &mut Diagnostics::new()).unwrap();
+        assert_f64_close(reread.hvdc()[0].qf, -5.0);
+        assert_f64_close(reread.hvdc()[0].qt, 3.0);
     }
 
     #[test]
@@ -15215,6 +15609,78 @@ mod tests {
         };
         assert_eq!(artifacts.len(), 1);
         assert_eq!(artifacts[0].bytes(), bytes);
+    }
+
+    #[test]
+    fn a_utf8_byte_order_mark_is_skipped_and_counted_in_offsets() {
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(BUS_BREAKER.as_bytes());
+        parse_xiidm_bytes(&bytes, &mut Diagnostics::new()).unwrap();
+
+        let source = BUS_BREAKER.replacen("nominalV=\"230\"", "nominalX=\"230\"", 1);
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(source.as_bytes());
+        let message = parse_xiidm_bytes(&bytes, &mut Diagnostics::new())
+            .unwrap_err()
+            .to_string();
+        let offset: usize = message
+            .rsplit("at byte ")
+            .next()
+            .and_then(|rest| rest.trim_end_matches(')').parse().ok())
+            .expect("the message ends with the byte offset");
+        assert!(
+            bytes[offset..]
+                .trim_ascii_start()
+                .starts_with(b"<iidm:voltageLevel"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_single_byte_declaration_after_white_space_or_a_comment_still_selects_the_encoding() {
+        let source = BUS_BREAKER
+            .replace("encoding=\"UTF-8\"", "encoding=\"ISO-8859-1\"")
+            .replace("sourceFormat=\"test\"", "sourceFormat=\"Réseau\"");
+        for lead in ["\n  ", "<!-- exported -->", "\n<!-- a -->\n<!-- b -->\n"] {
+            let bytes: Vec<u8> = format!("{lead}{source}")
+                .chars()
+                .map(|value| u8::try_from(u32::from(value)).expect("fixture is ISO-8859-1"))
+                .collect();
+            assert!(std::str::from_utf8(&bytes).is_err());
+            let network = parse_xiidm_bytes(&bytes, &mut Diagnostics::new())
+                .unwrap_or_else(|error| panic!("lead {lead:?}: {error}"));
+            assert_eq!(
+                network.case_metadata().source_model_format.as_deref(),
+                Some("Réseau"),
+                "lead {lead:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf16_is_rejected_with_or_without_a_byte_order_mark() {
+        let utf16le: Vec<u8> = BUS_BREAKER
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let utf16be: Vec<u8> = BUS_BREAKER
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let marked = |mark: [u8; 2]| [&mark[..], BUS_BREAKER.as_bytes()].concat();
+        for (bytes, name) in [
+            (utf16le, "UTF-16LE"),
+            (utf16be, "UTF-16BE"),
+            (marked([0xFF, 0xFE]), "UTF-16LE"),
+            (marked([0xFE, 0xFF]), "UTF-16BE"),
+        ] {
+            let error = parse_xiidm_bytes(&bytes, &mut Diagnostics::new()).unwrap_err();
+            assert!(
+                error.to_string().contains("unsupported XIIDM XML encoding"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]
@@ -15967,6 +16433,27 @@ mod tests {
     }
 
     #[test]
+    fn transformer_shunt_keeps_both_terminal_charging_values() {
+        let source = BUS_BREAKER.replace(
+            "    <iidm:voltageLevel id=\"VL2\"",
+            "  </iidm:substation>\n  <iidm:substation id=\"S2\">\n    <iidm:voltageLevel id=\"VL2\"",
+        );
+        let mut network = parse_xiidm_source(&source, &mut Diagnostics::new()).unwrap();
+        let branch = &mut network.branches_mut()[0];
+        branch.tap = 1.02;
+        branch.b = 0.2;
+        branch.charging = Some(BranchCharging::new(0.0, 0.1, 0.0, 0.1));
+
+        let emission = write_xiidm(&network).unwrap();
+        assert!(emission.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code() == codes::EMIT_XIIDM.value_collapsed.code
+                && diagnostic.message().contains("to-side charging")
+        }));
+        let reparsed = parse_xiidm_source(&emission.text, &mut Diagnostics::new()).unwrap();
+        assert_f64_close(reparsed.branches()[0].calc_total_charging_b(), 0.2);
+    }
+
+    #[test]
     fn fresh_emission_preserves_line_transformer_and_hvdc_names() {
         let transformer = r#"    <iidm:twoWindingsTransformer id="T2" name="Named transformer" r="1" x="10" g="0" b="0" ratedU1="230" ratedU2="230" bus1="B1" connectableBus1="B1" voltageLevelId1="VL1" bus2="B2" connectableBus2="B2" voltageLevelId2="VL2"/>
 "#;
@@ -16322,7 +16809,7 @@ mod tests {
 
         let transformer = &network.transformers_3w()[0];
         assert!((transformer.z[0].r - 0.11).abs() < 1e-12);
-        assert!((transformer.windings[1].tap - 1.05).abs() < 1e-12);
+        assert!((transformer.windings[1].tap - 1.0 / 1.05).abs() < 1e-12);
         assert_f64_close(transformer.windings[0].rate_a, 90.0);
 
         let hvdc = &network.hvdc()[0];
@@ -16467,7 +16954,7 @@ mod tests {
             "",
         );
         let network = parse_xiidm_source(&source, &mut Diagnostics::new()).unwrap();
-        assert_f64_close(network.branches()[0].rate_a, 0.0);
+        assert_eq!(network.branches()[0].rate_a, f64::INFINITY);
         let groups = &network
             .detailed_connectivity()
             .as_ref()
@@ -16666,6 +17153,113 @@ mod tests {
         assert!(error.to_string().contains("reactive limits"));
     }
 
+    /// The reduced-model station states its reactive setpoint as an
+    /// injection into the AC bus (PowSybl `vscConverterStation`), and its
+    /// limits bound that injection: a negative setpoint and asymmetric limits
+    /// read and write back with their signs.
+    #[test]
+    fn a_converter_station_reactive_setpoint_and_limits_keep_the_injection_sign() {
+        let station = r#"<iidm:vscConverterStation id="C2" lossFactor="1" voltageRegulatorOn="false" reactivePowerSetpoint="3" bus="B2" connectableBus="B2"><iidm:minMaxReactiveLimits minQ="-10" maxQ="10"/></iidm:vscConverterStation>"#;
+        let signed = station
+            .replace(
+                r#"reactivePowerSetpoint="3""#,
+                r#"reactivePowerSetpoint="-7""#,
+            )
+            .replace(r#"minQ="-10" maxQ="10""#, r#"minQ="-30" maxQ="12""#);
+        assert_eq!(EQUIPMENT_COVERAGE.matches(station).count(), 1);
+        let source = EQUIPMENT_COVERAGE.replacen(station, &signed, 1);
+        let network = parse_xiidm_source(&source, &mut Diagnostics::new()).unwrap();
+        let hvdc = &network.hvdc()[0];
+        let converter = hvdc.converter2.as_ref().unwrap();
+        assert_eq!(
+            converter.component,
+            component_id("hvdc_converter", "C2").unwrap()
+        );
+        assert_eq!(converter.reactive_power_setpoint_mvar, Some(-7.0));
+        assert_f64_close(hvdc.qt, -7.0);
+        assert_f64_close(hvdc.qmint, -30.0);
+        assert_f64_close(hvdc.qmaxt, 12.0);
+
+        let emission = write_xiidm(&network).unwrap();
+        let written = emission
+            .text
+            .lines()
+            .find(|line| line.contains("<iidm:vscConverterStation id=\"C2\""))
+            .unwrap();
+        assert!(
+            written.contains("reactivePowerSetpoint=\"-7\""),
+            "{written}"
+        );
+        assert!(emission.text.contains("minQ=\"-30\" maxQ=\"12\""));
+        let reparsed = parse_xiidm_source(&emission.text, &mut Diagnostics::new()).unwrap();
+        assert_eq!(reparsed.hvdc()[0].converter2, hvdc.converter2);
+        assert_f64_close(reparsed.hvdc()[0].qt, -7.0);
+    }
+
+    /// The detailed converter states its reactive setpoint in load
+    /// convention at the point of common coupling (PowSybl
+    /// `voltageSourceConverter`, as CGMES `VsConverter.targetQpcc`), and its
+    /// capability curve bounds that withdrawal: a negative setpoint and an
+    /// asymmetric curve read and write back with their signs.
+    #[test]
+    fn a_detailed_converter_reactive_setpoint_and_curve_keep_the_load_sign() {
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<iidm:network xmlns:iidm="http://www.powsybl.org/schema/iidm/1_17" id="converters" caseDate="2026-01-01T00:00:00Z" forecastDistance="0" sourceFormat="test" minimumValidationLevel="STEADY_STATE_HYPOTHESIS">
+  <iidm:dcNode id="N1" nominalV="500"/>
+  <iidm:dcNode id="N2" nominalV="500"/>
+  <iidm:substation id="S">
+    <iidm:voltageLevel id="VL" nominalV="400" topologyKind="BUS_BREAKER">
+      <iidm:busBreakerTopology><iidm:bus id="B1"/><iidm:bus id="B2"/></iidm:busBreakerTopology>
+      <iidm:voltageSourceConverter id="VSC" dcNode1="N1" dcConnected1="true" dcNode2="N2" dcConnected2="false" idleLoss="2" switchingLoss="0.2" resistiveLoss="0.000002" controlMode="P_PCC" targetP="301" bus1="B1" connectableBus1="B1" bus2="B2" connectableBus2="B2" voltageRegulatorOn="false" reactivePowerSetpoint="-7">
+        <iidm:pccTerminal id="VSC" number="ONE"/>
+        <iidm:reactiveCapabilityCurve><iidm:point p="-200" minQ="-190" maxQ="12"/><iidm:point p="200" minQ="-189" maxQ="11"/></iidm:reactiveCapabilityCurve>
+      </iidm:voltageSourceConverter>
+    </iidm:voltageLevel>
+  </iidm:substation>
+</iidm:network>"#;
+        let network = parse_xiidm_source(source, &mut Diagnostics::new()).unwrap();
+        let detailed = network.detailed_connectivity().as_ref().unwrap();
+        let vsc = &detailed.voltage_source_converters[0];
+        assert_eq!(vsc.voltage_regulator_on, Some(false));
+        assert_eq!(vsc.reactive_power_setpoint_mvar, Some(-7.0));
+        let Some(ReactiveLimits::CapabilityCurve(curve)) = &vsc.reactive_limits else {
+            panic!("expected reactive capability curve");
+        };
+        assert_eq!(
+            curve
+                .points
+                .iter()
+                .map(|point| (
+                    point.active_power_mw,
+                    point.minimum_reactive_power_mvar,
+                    point.maximum_reactive_power_mvar,
+                ))
+                .collect::<Vec<_>>(),
+            vec![(-200.0, -190.0, 12.0), (200.0, -189.0, 11.0)]
+        );
+
+        let emission = write_xiidm(&network).unwrap();
+        let written = emission
+            .text
+            .lines()
+            .find(|line| line.contains("<iidm:voltageSourceConverter id=\"VSC\""))
+            .unwrap();
+        assert!(
+            written.contains("reactivePowerSetpoint=\"-7\""),
+            "{written}"
+        );
+        assert!(emission.text.contains("minQ=\"-190\" maxQ=\"12\""));
+        let reparsed = parse_xiidm_source(&emission.text, &mut Diagnostics::new()).unwrap();
+        assert_eq!(
+            reparsed
+                .detailed_connectivity()
+                .as_ref()
+                .unwrap()
+                .voltage_source_converters,
+            detailed.voltage_source_converters
+        );
+    }
+
     #[test]
     fn fresh_emission_does_not_invent_calculated_bus_solution_values() {
         let source = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -16735,6 +17329,261 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.message().contains("is replaced by configured bus id"))
+        );
+    }
+
+    #[test]
+    fn derived_xiidm_bus_ids_reject_equipment_uid_collisions() {
+        let mut network = parse_xiidm_source(BUS_BREAKER, &mut Diagnostics::new()).unwrap();
+        *network.detailed_connectivity_mut() = None;
+        network.loads_mut()[0].uid = Some("B1".to_owned());
+
+        for error in [
+            write_xiidm(&network).unwrap_err(),
+            write_jiidm(&network).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("derived XIIDM bus id `B1` collides with load id `B1`"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn derived_xiidm_bus_ids_reject_hvdc_converter_station_collisions() {
+        let mut network = parse_xiidm_source(EQUIPMENT_COVERAGE, &mut Diagnostics::new()).unwrap();
+        *network.detailed_connectivity_mut() = None;
+        network.hvdc_mut()[0]
+            .converter1
+            .as_mut()
+            .expect("fixture has converter station 1")
+            .component = component_id("voltage_source_converter", "B1").unwrap();
+
+        for error in [
+            write_xiidm(&network).unwrap_err(),
+            write_jiidm(&network).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains(
+                    "derived XIIDM bus id `B1` collides with HVDC converter station id `B1`"
+                ),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn derived_xiidm_bus_ids_ignore_detailed_converter_stations_not_emitted() {
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<iidm:network xmlns:iidm="http://www.powsybl.org/schema/iidm/1_17" id="detailed-vsc" caseDate="2026-01-01T00:00:00Z" forecastDistance="0" sourceFormat="test" minimumValidationLevel="STEADY_STATE_HYPOTHESIS">
+  <iidm:dcNode id="N1" nominalV="500"/>
+  <iidm:dcNode id="N2" nominalV="500"/>
+  <iidm:substation id="S">
+    <iidm:voltageLevel id="VL" nominalV="400" topologyKind="BUS_BREAKER">
+      <iidm:busBreakerTopology><iidm:bus id="B1"/><iidm:bus id="B2"/></iidm:busBreakerTopology>
+      <iidm:voltageSourceConverter id="VSC" dcNode1="N1" dcConnected1="true" dcNode2="N2" dcConnected2="false" idleLoss="2" switchingLoss="0.2" resistiveLoss="0.000002" controlMode="P_PCC" voltageRegulatorOn="false" reactivePowerSetpoint="0" targetP="301" bus1="B1" connectableBus1="B1" bus2="B2" connectableBus2="B2">
+        <iidm:minMaxReactiveLimits minQ="-10" maxQ="10"/>
+        <iidm:pccTerminal id="VSC" number="ONE"/>
+      </iidm:voltageSourceConverter>
+    </iidm:voltageLevel>
+  </iidm:substation>
+</iidm:network>"#;
+        let mut network = parse_xiidm_source(source, &mut Diagnostics::new()).unwrap();
+        let detailed = Arc::make_mut(network.detailed_connectivity_mut().as_mut().unwrap());
+        assert_eq!(detailed.voltage_source_converters.len(), 1);
+        let original_id = component_id("voltage_source_converter", "VSC").unwrap();
+        let collision_id = component_id("voltage_source_converter", "B1").unwrap();
+        let converter = &mut detailed.voltage_source_converters[0];
+        converter.component = collision_id.clone();
+        converter
+            .pcc_terminal
+            .as_mut()
+            .expect("fixture has a PCC terminal")
+            .equipment = collision_id.clone();
+        let terminal = detailed
+            .terminals
+            .iter_mut()
+            .find(|terminal| terminal.equipment == original_id && terminal.terminal == 1)
+            .expect("fixture has the converter's AC terminal");
+        terminal.equipment = collision_id;
+        detailed.voltage_levels.clear();
+
+        let xiidm =
+            write_xiidm(&network).expect("omitted detailed converter must not block bus B1");
+        assert!(xiidm.text.contains("<iidm:bus id=\"B1\""), "{}", xiidm.text);
+        assert!(
+            !xiidm.text.contains("<iidm:voltageSourceConverter"),
+            "derived XIIDM must omit the detailed-only converter"
+        );
+
+        let jiidm =
+            write_jiidm(&network).expect("omitted detailed converter must not block bus B1");
+        assert!(
+            !jiidm.text.contains("voltageSourceConverter"),
+            "derived JIIDM must omit the detailed-only converter"
+        );
+    }
+
+    #[test]
+    fn xiidm_emission_rejects_duplicate_equipment_uids_across_types() {
+        let mut network = parse_xiidm_source(BUS_BREAKER, &mut Diagnostics::new()).unwrap();
+        let duplicate = network.branches()[0].uid.as_deref().unwrap().to_owned();
+        network.loads_mut()[0].uid = Some(duplicate.clone());
+
+        let expected = format!(
+            "document id `{duplicate}` is used by both load and branch; XIIDM document ids must be unique"
+        );
+        for error in [
+            write_xiidm(&network).unwrap_err(),
+            write_jiidm(&network).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(&expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn xiidm_emission_rejects_hvdc_converter_station_id_collisions() {
+        let mut first = parse_xiidm_source(EQUIPMENT_COVERAGE, &mut Diagnostics::new()).unwrap();
+        let first_id = first.hvdc()[0]
+            .converter1
+            .as_ref()
+            .expect("fixture has converter station 1")
+            .component
+            .local_id()
+            .to_owned();
+        first.generators_mut()[0].uid = Some(first_id.clone());
+        let expected = format!(
+            "document id `{first_id}` is used by both generator and HVDC converter station; XIIDM document ids must be unique"
+        );
+        for error in [
+            write_xiidm(&first).unwrap_err(),
+            write_jiidm(&first).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(&expected), "{message}");
+        }
+
+        let mut second = parse_xiidm_source(EQUIPMENT_COVERAGE, &mut Diagnostics::new()).unwrap();
+        *second.detailed_connectivity_mut() = None;
+        let second_id = second.hvdc()[0]
+            .converter2
+            .as_ref()
+            .expect("fixture has converter station 2")
+            .component
+            .local_id()
+            .to_owned();
+        second.branches_mut()[0].uid = Some(second_id.clone());
+        let expected = format!(
+            "document id `{second_id}` is used by both branch and HVDC converter station; XIIDM document ids must be unique"
+        );
+        for error in [
+            write_xiidm(&second).unwrap_err(),
+            write_jiidm(&second).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(&expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn xiidm_emission_rejects_duplicate_detailed_dc_equipment_ids() {
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<iidm:network xmlns:iidm="http://www.powsybl.org/schema/iidm/1_17" id="dc-only" caseDate="2026-01-01T00:00:00Z" forecastDistance="0" sourceFormat="test" minimumValidationLevel="STEADY_STATE_HYPOTHESIS">
+  <iidm:dcNode id="N1" nominalV="500"/>
+  <iidm:dcNode id="N2" nominalV="500"/>
+  <iidm:dcSwitch id="S" dcNode1="N1" dcNode2="N2" kind="BREAKER" open="false" r="0"/>
+</iidm:network>"#;
+        let mut network = parse_xiidm_source(source, &mut Diagnostics::new()).unwrap();
+        let detailed = Arc::make_mut(network.detailed_connectivity_mut().as_mut().unwrap());
+        detailed.dc_switches[0].component = component_id("dc_switch", "N1").unwrap();
+
+        let message = write_xiidm(&network).unwrap_err().to_string();
+        assert!(
+            message.contains(
+                "document id `N1` is used by both DC node and DC switch; XIIDM document ids must be unique"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn xiidm_uid_validation_only_counts_detailed_equipment_when_emitted() {
+        let boundary = |id: &str, calculation_load: Option<ComponentId>| BoundaryLine {
+            component: component_id("boundary_line", id).unwrap(),
+            voltage_level: component_id("voltage_level", "VL1").unwrap(),
+            active_power_setpoint_mw: 0.0,
+            reactive_power_setpoint_mvar: 0.0,
+            resistance_ohm: 1.0,
+            reactance_ohm: 1.0,
+            conductance_siemens: 0.0,
+            susceptance_siemens: 0.0,
+            pairing_key: None,
+            generation: None,
+            calculation_load,
+            calculation_generator: None,
+        };
+
+        let mut omitted = parse_xiidm_source(BUS_BREAKER, &mut Diagnostics::new()).unwrap();
+        let detailed = Arc::make_mut(omitted.detailed_connectivity_mut().as_mut().unwrap());
+        detailed.voltage_levels.clear();
+        detailed.boundary_lines.push(boundary("BL", None));
+        omitted.loads_mut()[0].uid = Some("BL".to_owned());
+        validate_xiidm_equipment_uid_uniqueness(&omitted, false)
+            .expect("a boundary line omitted by derived emission does not own an emitted ID");
+        let error = validate_xiidm_equipment_uid_uniqueness(&omitted, true).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "document id `BL` is used by both boundary line and load; XIIDM document ids must be unique"
+            ),
+            "{error}"
+        );
+
+        let mut projection = parse_xiidm_source(BUS_BREAKER, &mut Diagnostics::new()).unwrap();
+        let detailed = Arc::make_mut(projection.detailed_connectivity_mut().as_mut().unwrap());
+        detailed.voltage_levels.clear();
+        detailed
+            .boundary_lines
+            .push(boundary("U", Some(component_id("load", "U").unwrap())));
+        projection.loads_mut()[0].uid = Some("U".to_owned());
+        projection.branches_mut()[0].uid = Some("U".to_owned());
+        let error = validate_xiidm_equipment_uid_uniqueness(&projection, false).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "document id `U` is used by both load and branch; XIIDM document ids must be unique"
+            ),
+            "{error}"
+        );
+
+        let mut shared_projection =
+            parse_xiidm_source(BUS_BREAKER, &mut Diagnostics::new()).unwrap();
+        let calculation_id = component_id("load", "U").unwrap();
+        let detailed = Arc::make_mut(
+            shared_projection
+                .detailed_connectivity_mut()
+                .as_mut()
+                .unwrap(),
+        );
+        detailed
+            .boundary_lines
+            .push(boundary("BL1", Some(calculation_id.clone())));
+        detailed
+            .boundary_lines
+            .push(boundary("BL2", Some(calculation_id)));
+        shared_projection.loads_mut()[0].uid = Some("U".to_owned());
+        validate_xiidm_equipment_uid_uniqueness(&shared_projection, true)
+            .expect("one calculation record may be referenced by multiple boundaries");
+
+        let duplicate = shared_projection.loads()[0].clone();
+        shared_projection.loads_mut().push(duplicate);
+        let error = validate_xiidm_equipment_uid_uniqueness(&shared_projection, true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("calculation-only load uid `U` occurs in multiple records"),
+            "{error}"
         );
     }
 
@@ -16847,6 +17696,10 @@ mod tests {
         assert_eq!(network.areas()[0].area_type.as_deref(), Some("ControlArea"));
         assert_f64_close(network.areas()[0].net_interchange, 12.5);
         assert_eq!(network.buses()[0].area, 7);
+        // IIDM sections are accumulated, so sectionCount 2 is the second section alone
+        // and the second block is the increment from the first section to the second.
+        assert_f64_close(network.shunts()[0].g, 30.0);
+        assert_f64_close(network.shunts()[0].b, 40.0);
         let control = network.shunts()[0].control.as_ref().unwrap();
         assert_eq!(control.blocks.len(), 2);
         assert_eq!(
@@ -16855,7 +17708,7 @@ mod tests {
         );
         assert_eq!(
             control.blocks[1],
-            ShuntBlock::with_admittance(1, 30.0, 40.0)
+            ShuntBlock::with_admittance(1, 20.0, 20.0)
         );
         assert_eq!(
             control
@@ -16867,6 +17720,11 @@ mod tests {
 
         let emission = write_xiidm(&network).unwrap();
         assert!(emission.text.contains("<iidm:shuntNonLinearModel>"));
+        assert!(
+            emission
+                .text
+                .contains("<iidm:section g=\"0.003\" b=\"0.004\"/>")
+        );
         assert!(emission.text.contains("<iidm:area id=\"A7\""));
         assert!(emission.text.contains("<iidm:voltageLevelRef id=\"VL\"/>"));
         assert!(!emission.text.contains("load-model-source"));
@@ -16959,6 +17817,50 @@ mod tests {
         assert_eq!(
             reparsed_detail.operational_limit_groups,
             detailed.operational_limit_groups
+        );
+    }
+
+    #[test]
+    fn the_slack_terminal_skips_equipment_the_writer_omits() {
+        // A boundary line's calculation load and generator are not written.
+        // When one came first at the reference bus, the extension was dropped
+        // even though an ordinary generator there was written.
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<iidm:network xmlns:iidm="http://www.powsybl.org/schema/iidm/1_17" id="slack" caseDate="2026-01-01T00:00:00Z" forecastDistance="0" sourceFormat="test" minimumValidationLevel="STEADY_STATE_HYPOTHESIS">
+  <iidm:substation id="S">
+    <iidm:voltageLevel id="VL1" nominalV="100" topologyKind="BUS_BREAKER">
+      <iidm:busBreakerTopology><iidm:bus id="B1"/></iidm:busBreakerTopology>
+      <iidm:generator id="G" energySource="OTHER" minP="0" maxP="200" voltageRegulatorOn="true" targetP="100" targetQ="10" targetV="100" bus="B1" connectableBus="B1">
+        <iidm:minMaxReactiveLimits minQ="-50" maxQ="50"/>
+      </iidm:generator>
+      <iidm:boundaryLine id="U" p0="5" q0="6" r="7" x="8" generationVoltageRegulationOn="true" generationMinP="0" generationMaxP="20" generationTargetP="10" generationTargetV="100" bus="B1" connectableBus="B1"/>
+    </iidm:voltageLevel>
+  </iidm:substation>
+</iidm:network>"#;
+        let mut network = parse_xiidm_source(source, &mut Diagnostics::new()).unwrap();
+        for bus in network.buses_mut() {
+            bus.kind = BusType::Ref;
+        }
+        // The calculation generator precedes the ordinary one.
+        let calculation = network
+            .generators()
+            .iter()
+            .position(|generator| generator.uid.as_deref() == Some("U"))
+            .unwrap();
+        network.generators_mut().swap(0, calculation);
+        let emission = write_xiidm(&network).unwrap();
+        assert!(
+            emission.text.contains("<slt:slackTerminal id=\"G\"/>"),
+            "{}",
+            emission.text
+        );
+        assert!(
+            !emission
+                .diagnostics
+                .iter()
+                .any(|d| d.message().contains("slackTerminal extension")),
+            "{:?}",
+            emission.render_diagnostics()
         );
     }
 

@@ -28,6 +28,42 @@ The grades are `lossless`, `exact`, `restated`, `approximate`, `dropped`, and
 `not_run_by_this_suite`: self round trips do not establish native tool acceptance.
 These are CI artifact versions, independent of PowerIO IR document versions.
 
+## Reading the results
+
+The overview combines `lossless` and `exact` as **Preserved**: no reported loss
+or typed-model change within the tested coverage. `exact` also records that
+the original source can be replayed byte for byte and that a fresh write is
+lossless. That extra evidence remains in the original grade and
+`verification.byte_echo_exact`; combining the display does not remove a check.
+
+| Display | Original grade | Meaning |
+| --- | --- | --- |
+| Preserved | `lossless`, `exact` | No reported loss or typed-model change in the tested projection. |
+| Representation / defaults | `restated` | A different representation, generated default, relabeled identifier, or informational remark is reported. |
+| Adjusted / partly checked | `approximate` | An adjustment is reported, or some electrical comparison remains unverified. Inspect the findings and limitations to distinguish these. |
+| Data omitted | `dropped` | At least one piece of source data has no corresponding target field. |
+| Failed checks | `failed` | An error, invariant failure, or baseline mismatch needs attention. |
+
+The **Original bytes** column reports whether the retained input was reproduced
+byte for byte. The diagonal grades a new file written from the parsed model.
+For BMOPF and PMD ENGINEERING, the IEEE13 fixture declares one phase on
+transformer `xfm2` but lists three ungrounded terminals on each winding.
+The test identifies that unchecked winding connection directly in the cell.
+
+PMD can store a line's impedance directly on its record. PowerIO keeps those
+values in a named line code and writes them back on the line when exporting
+PMD. The blue finding reports this change in representation. An adjustment changes or infers a value; an omission leaves
+some source data out. A limited comparison is uncertainty about verification
+and must remain visible separately from a known adjustment.
+
+Each cell reports its most serious finding. A single omitted metadata field
+can therefore give a cell the same `dropped` grade as several omitted fields.
+The grade is not a percentage of the case preserved or a calibrated 1–10
+fidelity score. Counts must distinguish conversions from source parses, and
+comparisons must retain fixture identities and coverage. Native-consumer
+acceptance is a separate check. Display grouping does not change JSON grades,
+the baseline, diagnostic severity, or any acceptance rule.
+
 A website can display this evidence, filter by format pair and diagnostic, and
 link to the exact workflow run. Imported JSON is evidence to inspect, not proof
 of its origin. Match repository, tested commit, run and artifact identity before

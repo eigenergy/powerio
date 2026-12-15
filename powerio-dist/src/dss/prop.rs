@@ -676,6 +676,35 @@ class!(
     ]
 );
 
+// TSData inherits CableData and then ConductorData in the pinned engine.
+class!(
+    TS_DATA,
+    "tsdata",
+    [
+        "diashield",
+        "tapelayer",
+        "tapelap",
+        "epsr",
+        "inslayer",
+        "diains",
+        "diacable",
+        "rdc",
+        "rac",
+        "runits",
+        "gmrac",
+        "gmrunits",
+        "radius",
+        "radunits",
+        "normamps",
+        "emergamps",
+        "diam",
+        "seasons",
+        "ratings",
+        "capradius",
+        "like"
+    ]
+);
+
 class!(
     LINE_GEOMETRY,
     "linegeometry",
@@ -709,16 +738,26 @@ class!(
     ["nconds", "nphases", "x", "h", "units", "like"]
 );
 
+class!(
+    GROWTHSHAPE,
+    "growthshape",
+    [
+        "npts", "year", "mult", "csvfile", "sngfile", "dblfile", "like"
+    ]
+);
+
 /// Classes with ordered property tables; other classes remain untyped.
 static CLASSES: &[&DssClass] = &[
     &LINE,
     &LINECODE,
     &WIRE_DATA,
     &CN_DATA,
+    &TS_DATA,
     &LINE_GEOMETRY,
     &LINE_SPACING,
     &LOAD,
     &LOADSHAPE,
+    &GROWTHSHAPE,
     &TRANSFORMER,
     &XFMR_CODE,
     &VSOURCE,

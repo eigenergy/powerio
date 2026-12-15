@@ -49,7 +49,7 @@ there, and reads them back, for data the standard fields cannot hold:
 
 | Data | PowerModels JSON | egret JSON |
 |---|---|---|
-| area records | top-level `areas` table: `area_i`, `price_ref_bus`, and `name`, `net_interchange_mw`, `tolerance_mw`, `area_type`, `uid` | one `elements.area` entry per area number: `slack_bus`, `net_interchange_mw`, `tolerance_mw`, `name`, `area_type`, `uid` |
+| area records | top-level `areas` table: `area_i`, `price_ref_bus`, and `name`, `net_interchange_mw`, `tolerance_mw`, `area_type`, `uid`; the reader also takes the `col_1`/`col_2` rows PowerModels.jl writes for `mpc.areas` | one `elements.area` entry per area number: `slack_bus`, `net_interchange_mw`, `tolerance_mw`, `name`, `area_type`, `uid`; egret's own name-keyed areas are skipped |
 | case metadata from a grid exchange format | top-level `case_metadata` | `system.case_metadata` |
 | system frequency | top-level `base_frequency` | `system.base_frequency` |
 | a source-assigned element identity | `uid` in the element row | `uid` in the element entry |
@@ -73,6 +73,59 @@ PowerModels and egret compute with their own fields only: a transformer or
 switched shunt control, a remote regulated bus, and an HVDC converter's detail
 ride along for PowerIO and do not change what either tool solves.
 
+## Element maps
+
+An emission to one of seven balanced targets returns an element map: for each
+bus, branch, and generator `uid`, in module order, the row the writer wrote
+for it. The writers that record one are `matpower`, `psse`, `pandapower-json`,
+`pypsa-csv`, `surge-json`, `egret-json`, and `powersystems-json`; `serialize`
+returns the identity map over the PowerIO IR network. Rust reads it with
+`EmitResult::element_map()` (its sections through `bus()`, `branch()`, and
+`generator()`), C with `pio_emit_result_element_map`, the CLI with
+`convert --id-map PATH`, and Python as `EmitResult.id_map`. The JSON is the
+same everywhere:
+
+```json
+{"format": "surge-json", "powerio": "0.12.5",
+ "bus":    {"10": {"table": "buses", "index": 0, "key": "10"}},
+ "branch": {"10-20": {"table": "branches", "index": 0, "flip": false}},
+ "gen":    {"bus-10": {"table": "generators", "index": 0, "key": "gen_10_1"}}}
+```
+
+The generator section is `"gen"` in JSON and `generator()` in Rust. `index`
+is the 0-based row position in `table` as written, and `key` is the target's
+own name for the row where it has one; `key` is always a JSON string, even
+when it spells a number. `flip`, on branches only, is true when the row's
+first end is the element's `to` bus; no writer in this release flips a row,
+so it is always `false`. An element the target writes no row for maps to
+`null` with an `EMIT.ELEMENT_MAP.UNMAPPED` diagnostic. Rows a writer adds
+with no element behind them (a pandapower `ext_grid`, a Surge generator
+written for a storage unit) are absent. No two elements share a `(table, index)` or a
+`(table, key)`.
+
+| Target | Tables (bus, branch, generator) | What `index` counts | `key` |
+| --- | --- | --- | --- |
+| `matpower` | `bus`, `branch`, `gen` | rows of the matrix | bus: `BUS_I`; branch and generator: none |
+| `psse` | `bus`, `branch` or `transformer`, `generator` | records of the section; a two winding transformer record spans four lines and counts once | bus: `I`; branch and transformer: `I,J,CKT`; generator: `I,ID` |
+| `pandapower-json` | `bus`, `line` or `trafo`, `gen` | rows of the frame as written | bus: the frame's index label (the bus number less one), omitted when two buses share a label; others: none |
+| `pypsa-csv` | `buses`, `lines` or `transformers`, `generators` (the CSV file stems) | data rows of the CSV | the `name` column: the bus name when it is unique, else the bus number; `line_N`, `transformer_N`, `gen_N` |
+| `surge-json` | `buses`, `branches`, `generators` | entries of the `network` array | bus: its number; generator: its `id`; branch: none |
+| `egret-json` | `bus`, `branch`, `generator` | position in the written key order, which sorts keys as strings (`"10"` before `"2"`) | the `elements` dictionary key: the bus number, or a 1-based ordinal for branches and generators |
+| `powersystems-json` | the component's `__metadata__.type` (`ACBus`, `Line`, `TapTransformer`, `ThermalStandard`, ...) | components of that type in `data.components` | the component `name`, omitted when another component of the type has the same name |
+| PowerIO IR (`serialize`) | `buses`, `branches`, `generators` | the element's own position | none |
+
+Look an egret or pandapower row up by its key: an egret `index` follows the
+sorted key order, not the module order, and a pandapower bus row is addressed
+by its index label. PSS/E keys follow the circuit id the writer allocates,
+which can repeat for a reversed parallel branch or for a line and a
+transformer on one bus pair; that allocation is tracked separately.
+
+An emission that returns the retained source bytes (an unchanged module
+written to its own format) runs no writer and has no map, because the source
+file's row order is not known in general. Emitting to another format, or
+emitting a changed module, runs a writer and returns a map. Other targets
+return no map.
+
 ## Validation
 
 The harness script `evals/validation/run_validation.sh` checks powerio against
@@ -82,11 +135,14 @@ all five legacy text targets, each PowerWorld output is read back and bridged
 to PowerModels JSON, and the PMread leg covers the PowerModels JSON read side.
 pandapower JSON and PyPSA CSV folders have dedicated import validators, because
 pandapower has its own JSON schema and PyPSA is a directory format; both
-validate the write direction only, since the pandapower JSON and PyPSA readers
-have no external oracle. DOE GO Challenge 3 has a separate pinned reference
-job, described below. Surge JSON and the remaining source and target pairs
-(PowerModels JSON and PowerWorld sources into the targets other than
-PowerModels) rest on the Rust round trip suite.
+validate the write direction only, since the balanced pandapower JSON and PyPSA
+readers have no external oracle. The three-phase pandapower reader has one.
+`validate_pandapower_3ph.py` solves each case with pandapower `runpp_3ph`. It
+compares the phase voltages with OpenDSS solving PowerIO's converted deck. It
+runs by hand with pandapower 3.5.6 from `requirements.txt`. DOE GO Challenge 3
+has a separate pinned reference job, described below. Surge JSON and the
+remaining source and target pairs (PowerModels JSON and PowerWorld sources into
+the targets other than PowerModels) rest on the Rust round trip suite.
 
 - **PowerModels.jl** (`validate_powermodels.jl`, `validate_psse.jl`,
   `core_json.jl`) reads MATPOWER, PowerModels JSON, and PSS/E. The MATPOWER to
@@ -101,7 +157,8 @@ PowerModels) rest on the Rust round trip suite.
 - **pandapower** (`validate_pandapower.py`, `validate_pandapower_converter.py`)
   cross checks the MATPOWER parse and \\(Y_{\mathrm{bus}}\\), then imports
   powerio's pandapower JSON output back into pandapower and compares counts and
-  \\(Y_{\mathrm{bus}}\\).
+  \\(Y_{\mathrm{bus}}\\). `validate_pandapower_3ph.py` checks the three-phase
+  reader per phase against `runpp_3ph`.
 - **PyPSA** (`validate_pypsa.py`) imports powerio's PyPSA CSV folder output and
   checks counts, totals, line r/x/b rebased from ohms on the bus0 voltage, and
   transformer r/x/tap_ratio/s_nom rebased from the transformer `s_nom` base. A
@@ -415,6 +472,28 @@ impedance and tap control range are referred across \\(t_2\\): the impedance
 scales by \\(t_2^2\\) and the range divides by \\(t_2\\), so the branch states
 the same two port admittance as the PSS/E circuit.
 
+Because the transformer record states its one magnetizing admittance at
+winding 1's bus, fresh output writes a branch with a tap of exactly 1, no
+phase shift, no tap control, no impedance correction table, and charging at
+its to end (MATPOWER's `b` included) as a BRANCH record, which states the
+charging at both ends, and lists those branches under
+`EMIT.PSSE.ELEMENT_RELABELED`. A transformer with any other ratio or a phase
+shift that states charging at its to end keeps the total at winding 1's bus,
+which moves the to end's part to the from bus; `EMIT.PSSE.VALUE_COLLAPSED`
+lists those transformers.
+
+PSS/E names a non-transformer branch and a two winding transformer alike by
+`(I, J, CKT)`, with the two buses in either order. Fresh output therefore
+allocates circuit ids per unordered bus pair across the BRANCH and
+TRANSFORMER sections. Every retained id is reserved on its pair first, so a
+branch without one never takes it; when two records retain one id, the one
+written first keeps it and `EMIT.PSSE.VALUE_SUBSTITUTED` names the other,
+its retained id, and the id it was written with. Every other branch then takes the lowest free number
+in the order the records are written, and RAWX states a detailed source id
+only where the record kept it. Two MATPOWER branches listed in opposite directions, or
+a line beside a transformer, become circuits `1` and `2`. The contingency and
+monitored element binding reads the same ids.
+
 ### PSS/E DYR dynamics
 
 PSS/E `.dyr` is parsed separately from `.raw`/RAWX because it describes
@@ -424,12 +503,15 @@ keeps original source text for exact write-back and retains unknown/custom
 model names and ordered parameter tokens. `DynamicStudy::new(network,
 dynamics)` explicitly pairs that data with a parsed `BalancedNetwork`.
 
-The current study link check only reports DYR bus IDs absent from the static
-case. It intentionally does not infer that a record's second key is a
-generator ID, and does not claim model-specific device references are
-resolved. Typed model schemas, dynamic-device linking, DYR-to-AUX/DYD/SWI
-conversion, and transient simulation are not provided yet. See
-[Dynamics and DYR](dynamics.md) for the API definition.
+The generic study link check only reports DYR bus IDs absent from the static
+case. It does not infer that a record's second key is a generator ID.
+`typed_model` reads the machine, exciter, governor and stabilizer models in
+`SUPPORTED_MODELS` through their PSS/E parameter schemas, and
+`DynamicStudy::machines()` attaches those records to generators by
+`(bus, machine id)`; other records stay raw and are reported, not dropped.
+Typed views for further models, load and dc-line model linking,
+DYR-to-AUX/DYD/SWI conversion, and transient simulation are not provided yet.
+See [Dynamics and DYR](dynamics.md) for the API definition.
 
 ### UCTE-DEF
 
@@ -498,11 +580,26 @@ frequency other than 50 Hz are reported as dropped.
 
 ### PowerWorld
 
-`.aux` is read and written, `.pwb` binary cases are read only, and a `.pwd`
+`.aux` is read and written, `.pwb` binary cases are read (the Python package
+writes them through Simulator, see [PowerWorld binary
+cases](python.md#powerworld-binary-cases)), and a `.pwd`
 display file parses to a `GeoLayer`
-([Geographic and display data](geo-and-display.md)). `.aux` has no system base,
-so the reader defaults to 100 MVA. No third party `.aux` reader exists, so the
-writer is validated by PowerIO's own read back plus a PowerModels JSON bridge.
+([Geographic and display data](geo-and-display.md)). The writer states the
+system base as Simulator's `SBase` solution option, which the reader reads
+back; an `.aux` that states no base reads at 100 MVA. The writer uses the
+field names Simulator defines and requires to create each object, so
+Simulator loads every bus, load, shunt, generator, and branch it writes.
+Simulator refuses a blank bus name, so an unnamed bus is written under its
+number, and both PowerWorld readers read a name equal to the bus number as no
+name. Simulator's device IDs are two characters, so loads, shunts, and
+generators are numbered per bus. A case with a near zero impedance branch
+states Simulator's lowest zero impedance threshold, so Simulator does not
+merge the voltage control of the buses it joins. Simulator substitutes 138 kV
+for a nominal voltage that is not positive and area or zone 1 for 0, and the
+writer reports both. Simulator is the writer's oracle:
+`evals/validation/validate_powerworld_simauto.py` loads each written case
+through SimAuto and checks Simulator's load log, the object counts, every
+written field, and a power flow against PowerIO's own network.
 The `.pwb` layouts are reverse engineered; the decode evidence and coverage
 matrix are maintainer notes at
 [`powerio-tx/src/format/powerworld/FORMAT.md`](https://github.com/eigenergy/powerio/blob/main/powerio-tx/src/format/powerworld/FORMAT.md).
@@ -559,15 +656,18 @@ the original literals and conversion statements. Edited/canonical MATPOWER
 output and cross-format writers use the interpreted network values and do not
 append the original conversions, so the conversions are not applied twice.
 
-Canonical MATPOWER output, for a case that did not start as MATPOWER, omits
-dcline; the byte exact echo path keeps it when the case was read from MATPOWER.
-Storage is written as an `mpc.storage` block.
+Canonical MATPOWER output writes aggregate HVDC terminal data as
+`mpc.dcline`, including powers, voltage setpoints, limits, and affine loss
+coefficients. When any line carries a cost, `mpc.dclinecost` covers every
+line, with zero-cost rows for lines without a stated cost. Storage is written
+as an `mpc.storage` block. These aggregate terminal records do not represent
+a physical DC network or the PowerModelsACDC extension's converter model.
 
 ### egret
 
 egret output writes HVDC as `dc_branch`, the element its reader already reads,
-so the power, voltage, and loss fields survive a round trip; a dcline cost
-curve and storage are the only things dropped. The reader takes the power flow
+so the power, voltage, and loss fields survive a round trip, and a dcline cost
+travels as the `p_cost` extension above; storage is dropped. The reader takes the power flow
 ModelData subset (numeric bus ids, scalar values). A document whose
 `system.time_keys` vary the scalar profile parses to
 `TimeSeries<BalancedNetwork>` through `powerio::parse`, whereas the component
@@ -582,17 +682,31 @@ set to \\(1\\) (warned) so the per unit impedances survive. A branch with a
 tap, a shift, or terminals on two voltage levels becomes a `trafo` row with
 `tap_changer_type = "Ratio"`; because pandapower's magnetizing model is
 inductive only, its MATPOWER charging b goes out as one bus shunt per terminal
-(warned, \\(Y_{\mathrm{bus}}\\) exact). The file is labeled with `f_hz` set to
-\\(50\\) and `c_nf_per_km` compensated, so a 60 Hz source keeps its exact
-\\(Y_{\mathrm{bus}}\\). A reference bus without a generator gets an `ext_grid`
+(warned, \\(Y_{\mathrm{bus}}\\) exact). The file states the network's
+`base_frequency` as `f_hz`, and computes `c_nf_per_km` at that frequency.
+A reference bus without a generator gets an `ext_grid`
 row, which reads back as a Ref generator. The writer also warns on dropped
-HVDC, storage, capability columns, angle limits, rate B/C, nonfinite values
-(written as JSON null), and costs `poly_cost` cannot carry. The reader models
-ratio, ideal, and pandapower 2.x tap changers, off nominal
-`vn_hv_kv`/`vn_lv_kv`, lv side taps, and shunt `vn_kv` scaling; ZIP load
-composition, line shunt conductance, magnetizing branches, tabular tap
-changers, reactive cost coefficients, and any other table with rows warn with
-row counts.
+storage, capability columns, angle limits, rate B/C, nonfinite values
+(written as JSON null), and costs outside the supported polynomial and
+piecewise-linear mappings. The reader maps ZIP load composition, line shunt
+conductance, transformer magnetizing parameters, ratio/ideal and pandapower
+2.x tap changers, off-nominal `vn_hv_kv`/`vn_lv_kv`, lv-side taps, and shunt
+`vn_kv` scaling. Tabular or unrecognized tap changers, reactive cost
+coefficients, and unsupported nonempty tables are diagnosed with row counts.
+The three-phase profile is described in
+[Distribution networks](distribution.md#pandapower-three-phase-json). When the
+balanced reader reads a three-phase document, it warns that it drops the
+per-phase detail.
+
+The writer emits aggregate HVDC links in a `dcline` table. It reports
+unmapped sending-power floors, reactive flows, received powers that disagree
+with the affine loss model, and DC-line costs; conflicting terminal voltage
+targets are aligned with the bus controller and diagnosed. This is not full
+AC/DC support: native DC buses, lines, and converter-station tables are not
+mapped. Reverse and zero-transfer terminal errors, and the difference between
+native pandapower PF and OPF loss equations, remain tracked in
+[#843](https://github.com/eigenergy/powerio/issues/843); successful self-round
+trips do not establish native equivalence for those cases.
 
 ### PyPSA CSV folders
 
@@ -607,6 +721,14 @@ falling back to the numeric id when names collide (warned), and warns on
 dropped HVDC, q limits, mbase, transformer angle limits, rate B/C, isolated
 buses, nonfinite p limits, and slackless or normalized networks. Nonnumeric bus
 names read back as dense synthetic ids with the originals on `Bus.name`.
+A PV or slack bus's `v_mag_pu_set` is its first in service generator's Vg,
+because PyPSA holds those buses at the bus setpoint; a bus with a zero base
+voltage is written at `v_nom = 1` kV with its lines and shunts rebased on it
+(`EMIT.PYPSA.VALUE_SUBSTITUTED`); transformers state `model = pi`. The bus
+voltage state of the one snapshot goes to `buses-v_mag_pu.csv` and
+`buses-v_ang.csv` (radians), and the reader takes bus voltages and angles from
+them. A folder with one snapshot whose only series files are those two reads as
+one network rather than a sequence.
 
 ### DOE GO Challenge 3 JSON
 
@@ -650,6 +772,25 @@ received power (the reader derives it from the setpoint and the loss model), so
 those are warned. A link with converter or control detail beyond the neutral
 converter this writer emits (firing angles, converter transformer taps,
 commutation impedance, a DC voltage schedule) is warned on the way in.
+
+Shunts and branch charging follow Surge's own model. A bus record states the
+bus's whole in service shunt admittance; a `fixed_shunts` record names
+equipment whose admittance is already in that total (a shunt with its own id,
+switching control, or out of service status, a second shunt on one bus, or
+any shunt on a bus whose shunts cancel to zero), and the reader keeps it as its
+own shunt with the bus holding the rest. A
+branch states its total charging as `b` and `g_pi`, half at each end, and
+`b_shunt_*` / `g_shunt_*` add any asymmetry on top, so a plain pi branch writes
+zero end shunts. Every branch has a circuit; parallel branches get distinct
+ones. PowerIO 0.12.4 and earlier wrote every bus shunt only as a
+`fixed_shunts` record and each end's whole charging in `b_shunt_*`. A document
+in that layout (all bus shunts zero with in service `fixed_shunts`, or every
+charged branch with `b_shunt_from + b_shunt_to == b`) reads with its old
+meaning and `READ.SURGE.LEGACY_LAYOUT`. A Surge document whose end shunt
+additions happen to sum to `b` on every charged branch reads the same way. A
+fresh file whose only shunts cancel on their buses also states every bus at
+zero and reports the warning, but each such shunt has its own record, so both
+readings give the same shunts.
 
 ### DeepMind OPFData JSON
 

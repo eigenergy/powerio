@@ -4,12 +4,15 @@
 //! `DataFrame` encoded inside a JSON string. This module implements that small
 //! table codec directly so the Rust core stays Python-free.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use powerio_core::__implementation::ElementMapBuilder;
+use powerio_core::RowRef;
 use serde_json::{Map, Value};
 
 use super::{
-    TextEmission, bus_kv, finish, jnum, set_bus_kind, warn_extra_branch_rating_sets, zbase,
+    TargetFormat, TextEmission, bus_kv, element_map, finish, jnum, set_bus_kind,
+    warn_extra_branch_rating_sets, zbase,
 };
 use crate::diagnostics::codes::EMIT_PANDAPOWER as F;
 use crate::diagnostics::{Diagnostics, codes};
@@ -22,7 +25,8 @@ use crate::{Error, Result};
 
 const FMT: &str = "pandapower JSON";
 const F_HZ: f64 = 50.0;
-const MAX_I_KA: f64 = 99_999.0;
+/// pandapower's marker for an unlimited line current (converter from_ppc MAX_VAL).
+pub const MAX_I_KA: f64 = 99_999.0;
 
 #[allow(clippy::too_many_lines)] // direct table-to-BalancedNetwork mapper; split helpers obscure column mapping
 pub(crate) fn parse_pandapower_source(
@@ -30,27 +34,17 @@ pub(crate) fn parse_pandapower_source(
     name_hint: Option<&str>,
     warnings: &mut Diagnostics,
 ) -> Result<BalancedNetwork> {
-    let content: &str = source;
-    let root: Value = serde_json::from_str(content).map_err(|e| bad(e.to_string()))?;
-    let root = root
-        .as_object()
-        .ok_or_else(|| bad("top level is not a JSON object"))?;
-    if root.get("_class").and_then(Value::as_str) != Some("pandapowerNet") {
-        return Err(bad("top level `_class` is not `pandapowerNet`"));
+    let obj = &network_object(source)?;
+    // 0.12.0 read a three-phase network here, and this reader keeps doing
+    // so. It names what it drops.
+    if has_three_phase_tables(obj) {
+        warnings.push(
+            &codes::READ_PANDAPOWER_TABLE_UNSUPPORTED,
+            "the network carries asymmetric_load, asymmetric_sgen or res_bus_3ph rows, so it is \
+             a three-phase (runpp_3ph) network. The balanced reader drops the per-phase \
+             detail. powerio_tnd::formats::pandapower reads it into a MulticonductorNetwork",
+        );
     }
-    let object_from_string;
-    let obj = match root.get("_object") {
-        Some(Value::Object(obj)) => obj,
-        Some(Value::String(raw)) => {
-            object_from_string = serde_json::from_str::<Value>(raw)
-                .map_err(|e| bad(format!("top level `_object`: {e}")))?;
-            object_from_string
-                .as_object()
-                .ok_or_else(|| bad("top level `_object` string is not a network map"))?
-        }
-        Some(_) => return Err(bad("top level `_object` is not a network map")),
-        None => return Err(bad("missing `_object` network map")),
-    };
 
     // Present-but-unparseable would silently rescale the whole per unit
     // system (sn_mva) or every line charging value (f_hz), so both are errors;
@@ -128,6 +122,7 @@ pub(crate) fn parse_pandapower_source(
         });
     }
     let bus_pos: HashMap<BusId, usize> = buses.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    read_bus_results(obj, &mut buses, &bus_pos, warnings)?;
 
     let mut loads = Vec::new();
     if let Some(load_frame) = read_frame(obj, "load")? {
@@ -398,12 +393,15 @@ pub(crate) fn parse_pandapower_source(
                     b_to: b / 2.0,
                 }),
                 rate_a: if max_i_ka >= MAX_I_KA {
-                    0.0
+                    f64::INFINITY
                 } else {
-                    max_i_ka * v_from * 3.0_f64.sqrt() * par
+                    crate::thermal_limit::scaled(
+                        crate::thermal_limit::from_zero_unlimited(max_i_ka)?,
+                        powerio_core::electrical::calc_wye_line_voltage(v_from) * par,
+                    )?
                 },
-                rate_b: 0.0,
-                rate_c: 0.0,
+                rate_b: f64::INFINITY,
+                rate_c: f64::INFINITY,
                 rating_sets: Vec::new(),
                 // The line states one rating: `max_i_ka`, carried as `rate_a`
                 // through the file's own vn_kv (the writer inverts the same
@@ -566,9 +564,12 @@ pub(crate) fn parse_pandapower_source(
                     g_to: 0.0,
                     b_to: 0.0,
                 }),
-                rate_a: sn * par,
-                rate_b: 0.0,
-                rate_c: 0.0,
+                rate_a: crate::thermal_limit::scaled(
+                    crate::thermal_limit::from_zero_unlimited(sn)?,
+                    par,
+                )?,
+                rate_b: f64::INFINITY,
+                rate_c: f64::INFINITY,
                 rating_sets: Vec::new(),
                 current_ratings: None,
                 tap,
@@ -781,6 +782,7 @@ pub(crate) fn parse_pandapower_source(
         base_frequency: f_hz,
         geo: super::geographic_meta(&buses),
         case_metadata: crate::network::CaseMetadata::default(),
+        ac_dc_equivalent: None,
         detailed_connectivity: None,
         generated_uids: std::sync::Arc::default(),
         buses: buses.into(),
@@ -801,7 +803,105 @@ pub(crate) fn parse_pandapower_source(
     Ok(net)
 }
 
-/// Every `_object` table key the reader consumes or warns about by name; any
+#[derive(Default)]
+struct BusResultRows {
+    count: usize,
+    examples: Vec<usize>,
+}
+
+impl BusResultRows {
+    fn record(&mut self, index: usize) {
+        self.count += 1;
+        if self.examples.len() < 3 {
+            self.examples.push(index);
+        }
+    }
+}
+
+/// Native voltage results are indexed like `bus`, independently of the
+/// generator/ext_grid voltage targets. See pandapower's bus result definitions:
+/// <https://pandapower.readthedocs.io/en/v3.2.1/elements/bus.html#result-parameters>.
+fn read_bus_results(
+    obj: &Map<String, Value>,
+    buses: &mut [Bus],
+    bus_pos: &HashMap<BusId, usize>,
+    warnings: &mut Diagnostics,
+) -> Result<()> {
+    let Some(frame) = read_frame(obj, "res_bus")? else {
+        return Ok(());
+    };
+    let mut seen = HashSet::with_capacity(frame.data.len());
+    let mut unmapped = BTreeMap::<&str, usize>::new();
+    let mut unmatched = BusResultRows::default();
+    let mut unavailable = BTreeMap::<(&str, &str), BusResultRows>::new();
+    for row in frame.rows() {
+        let index = row.index_usize()?;
+        if !seen.insert(index) {
+            return Err(bad(format!("`res_bus` table: duplicate index {index}")));
+        }
+        let Some(&position) = bus_pos.get(&BusId(index + 1)) else {
+            unmatched.record(index);
+            continue;
+        };
+        let bus = &mut buses[position];
+        for (column, state) in [("vm_pu", &mut bus.vm), ("va_degree", &mut bus.va)] {
+            if let Some(value) = row.f_finite(column) {
+                *state = value;
+            } else {
+                let reason = match row.get(column) {
+                    None => "absent",
+                    Some(Value::Null) => "null",
+                    Some(_) => "non-numeric or non-finite",
+                };
+                unavailable
+                    .entry((column, reason))
+                    .or_default()
+                    .record(index);
+            }
+        }
+        for (column, value) in frame.columns.iter().zip(&frame.data[row.i]) {
+            if !matches!(column.as_str(), "vm_pu" | "va_degree") && !value.is_null() {
+                *unmapped.entry(column).or_default() += 1;
+            }
+        }
+    }
+    if unmatched.count > 0 {
+        warnings.push(
+            &codes::READ_PANDAPOWER_FIELD_DROPPED,
+            format!(
+                "`res_bus`: {} row(s) ignored with no matching `bus` index; examples {:?}",
+                unmatched.count, unmatched.examples
+            ),
+        );
+    }
+    for ((column, reason), rows) in unavailable {
+        let default = i32::from(column == "vm_pu");
+        warnings.push(
+            &codes::READ_PANDAPOWER_VALUE_INFERRED,
+            format!("`res_bus.{column}`: {} {reason} value(s); bus states keep default {default}; row examples {:?}", rows.count, rows.examples),
+        );
+    }
+    for (column, count) in unmapped {
+        warnings.push(
+            &codes::READ_PANDAPOWER_FIELD_DROPPED,
+            format!("`res_bus.{column}`: {count} value(s) have no typed bus result field"),
+        );
+    }
+    if !frame.data.is_empty() {
+        let missing = buses
+            .iter()
+            .filter(|bus| !seen.contains(&(bus.id.0 - 1)))
+            .count();
+        if missing > 0 {
+            warnings.push(
+                &codes::READ_PANDAPOWER_VALUE_INFERRED,
+                format!("`res_bus` has no row for {missing} bus(es); their voltage states keep the defaults vm = 1 and va = 0"),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The solved (p_mw, q_mvar) per row index of a result table, empty when the
 /// net carries no results. See the `res_gen`/`res_ext_grid` notes at the gen
 /// reader: pandapower states reactive output only here.
@@ -818,8 +918,9 @@ fn read_result_powers(obj: &Map<String, Value>, table: &str) -> Result<HashMap<u
     Ok(out)
 }
 
+/// Every `_object` table key the reader consumes or warns about by name; any
 /// other non-empty DataFrame gets the generic ignored-table warning.
-const HANDLED_TABLES: [&str; 20] = [
+const HANDLED_TABLES: [&str; 21] = [
     "bus",
     "load",
     "sgen",
@@ -840,6 +941,7 @@ const HANDLED_TABLES: [&str; 20] = [
     "pwl_cost",
     "res_gen",
     "res_ext_grid",
+    "res_bus",
 ];
 
 /// The pandapower tap changer kinds the trafo reader distinguishes: ratio
@@ -879,10 +981,18 @@ fn warn_nonempty_table(
     Ok(())
 }
 
+/// Write `net` as a pandapower JSON network.
+///
+/// The element map names, for each bus, branch, and generator, the frame row
+/// that carries it: buses in `bus` keyed on the pandapower index label (the
+/// bus number less one), branches in `line` or `trafo`, generators in `gen`.
+/// Row indices are positions in the frame as written. A branch row's
+/// `from_bus`/`hv_bus` is always the network's `from` end, so no row flips.
 #[must_use]
 pub fn write_pandapower_json(net: &BalancedNetwork) -> TextEmission {
     let mut warnings = Diagnostics::new();
     warn_pandapower_writer_losses(net, &mut warnings);
+    let mut map = element_map::builder(net, TargetFormat::PandapowerJson);
 
     let mut object = Map::new();
     // The written vn_kv per bus, shared by every frame that rebases impedances
@@ -892,15 +1002,16 @@ pub fn write_pandapower_json(net: &BalancedNetwork) -> TextEmission {
         .iter()
         .map(|b| (b.id, written_kv(b.base_kv)))
         .collect();
-    let (line, trafo, charging) = branch_frames(net, &kv_of, &mut warnings);
+    let (line, trafo, charging) = branch_frames(net, &kv_of, &mut map, &mut warnings);
     warn_pandapower_charging_shunts(charging.len(), &mut warnings);
-    object.insert("bus".into(), bus_frame(net, &mut warnings));
+    object.insert("bus".into(), bus_frame(net, &mut map, &mut warnings));
+    object.insert("res_bus".into(), res_bus_frame(net, &mut warnings));
     object.insert("load".into(), load_frame(net, &mut warnings));
     object.insert(
         "shunt".into(),
         shunt_frame(net, &charging, &kv_of, &mut warnings),
     );
-    object.insert("gen".into(), gen_frame(net, &mut warnings));
+    object.insert("gen".into(), gen_frame(net, &mut map, &mut warnings));
     if net.generators().iter().any(|g| g.qg != 0.0) {
         object.insert("res_gen".into(), res_gen_frame(net, &mut warnings));
     }
@@ -933,23 +1044,10 @@ pub fn write_pandapower_json(net: &BalancedNetwork) -> TextEmission {
     );
     root.insert("_class".into(), Value::String("pandapowerNet".into()));
     root.insert("_object".into(), Value::Object(object));
-    finish(&F, root, warnings)
+    finish(&F, root, warnings).with_element_map(map)
 }
 
 fn warn_pandapower_writer_losses(net: &BalancedNetwork, warnings: &mut Diagnostics) {
-    let voltage_states = net
-        .buses()
-        .iter()
-        .filter(|bus| (bus.vm - 1.0).abs() > 1e-12 || bus.va.abs() > 1e-12)
-        .count();
-    if voltage_states > 0 {
-        warnings.push(
-            &F.field_dropped,
-            format!(
-                "{voltage_states} bus voltage state(s) (vm/va) dropped: this writer emits no bus result table, so a reparse starts at vm = 1 and va = 0"
-            ),
-        );
-    }
     if !net.transformers_3w().is_empty() {
         warnings.push(&F.record_dropped, format!(
             "{} 3-winding transformer(s) dropped: the pandapower JSON writer emits no trafo3w table",
@@ -1010,7 +1108,7 @@ fn warn_pandapower_branch_losses(net: &BalancedNetwork, warnings: &mut Diagnosti
         .iter()
         // These fields read back as zero even when their source values equal
         // rate_a, so equal ratings still lose their separate assignments.
-        .filter(|b| b.rate_b != 0.0 || b.rate_c != 0.0)
+        .filter(|b| !b.rate_b.is_infinite() || !b.rate_c.is_infinite())
         .count();
     if rate_bc > 0 {
         warnings.push(&F.field_dropped, format!(
@@ -1054,7 +1152,11 @@ fn warn_pandapower_charging_shunts(count: usize, warnings: &mut Diagnostics) {
     }
 }
 
-fn bus_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
+fn bus_frame(
+    net: &BalancedNetwork,
+    map: &mut ElementMapBuilder,
+    warnings: &mut Diagnostics,
+) -> Value {
     let columns = [
         "name",
         "vn_kv",
@@ -1065,9 +1167,26 @@ fn bus_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
         "min_vm_pu",
         "max_vm_pu",
     ];
+    // `pp_bus` folds bus 0 onto bus 1's label; a label two rows share keys
+    // neither of them, so the map never names an ambiguous key.
+    let label = |id: BusId| id.0.saturating_sub(1);
+    let mut label_count: HashMap<usize, usize> = HashMap::new();
+    for b in net.buses() {
+        *label_count.entry(label(b.id)).or_default() += 1;
+    }
     let mut index = Vec::with_capacity(net.buses().len());
     let mut data = Vec::with_capacity(net.buses().len());
-    for b in net.buses() {
+    for (position, b) in net.buses().iter().enumerate() {
+        let row = RowRef::new("bus", position);
+        let written = label(b.id);
+        map.bus(
+            position,
+            if label_count[&written] == 1 {
+                row.with_key(written.to_string())
+            } else {
+                row
+            },
+        );
         index.push(pp_bus(b.id));
         data.push(vec![
             b.name.clone().map_or(Value::Null, Value::String),
@@ -1081,6 +1200,19 @@ fn bus_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
         ]);
     }
     frame("bus", &columns, index, data, warnings)
+}
+
+/// State already stored in the network, without claiming convergence or
+/// inventing the aggregate bus powers that `res_bus` can also carry.
+fn res_bus_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
+    let columns = ["vm_pu", "va_degree"];
+    let mut index = Vec::with_capacity(net.buses().len());
+    let mut data = Vec::with_capacity(net.buses().len());
+    for bus in net.buses() {
+        index.push(pp_bus(bus.id));
+        data.push(vec![jnum(bus.vm), jnum(bus.va)]);
+    }
+    frame("res_bus", &columns, index, data, warnings)
 }
 
 #[derive(Clone, Copy)]
@@ -1307,7 +1439,11 @@ fn shunt_frame(
     frame("shunt", &columns, index, data, warnings)
 }
 
-fn gen_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
+fn gen_frame(
+    net: &BalancedNetwork,
+    map: &mut ElementMapBuilder,
+    warnings: &mut Diagnostics,
+) -> Value {
     let columns = [
         "name",
         "bus",
@@ -1328,7 +1464,9 @@ fn gen_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
     let bus_kind: HashMap<BusId, BusType> = net.buses().iter().map(|b| (b.id, b.kind)).collect();
     let mut index = Vec::with_capacity(net.generators().len());
     let mut data = Vec::with_capacity(net.generators().len());
-    for g in net.generators() {
+    for (position, g) in net.generators().iter().enumerate() {
+        // The index label is the row position, so the row needs no key.
+        map.generator(position, RowRef::new("gen", data.len()));
         index.push(Value::from(data.len() as u64));
         data.push(vec![
             Value::Null,
@@ -1362,6 +1500,7 @@ fn gen_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
 fn branch_frames(
     net: &BalancedNetwork,
     kv_of: &HashMap<BusId, f64>,
+    map: &mut ElementMapBuilder,
     warnings: &mut Diagnostics,
 ) -> (Value, Value, Vec<(BusId, f64, f64, bool)>) {
     let line_columns = [
@@ -1402,6 +1541,9 @@ fn branch_frames(
         // pandapower 3.x only applies the tap when tap_changer_type is "Ratio";
         // without the column every written tap silently reads back as 1.0.
         "tap_changer_type",
+        // pandapower 3.0 warns, and may later fail, when the column is
+        // missing. No written transformer takes its tap from a table.
+        "tap_dependency_table",
         "parallel",
         "df",
         "in_service",
@@ -1412,7 +1554,9 @@ fn branch_frames(
     let mut trafo_data = Vec::new();
     let mut charging = Vec::new();
     let mut negative_x_trafos = 0usize;
-    for br in net.branches() {
+    let mut unrated_transformers = 0usize;
+    let mut unrated_transformer_examples = Vec::with_capacity(5);
+    for (position, br) in net.branches().iter().enumerate() {
         let v_from = *kv_of.get(&br.from).unwrap_or(&1.0);
         let v_to = *kv_of.get(&br.to).unwrap_or(&1.0);
         // pandapower refers line ohms and max_i_ka to the FROM bus voltage
@@ -1424,13 +1568,15 @@ fn branch_frames(
         // a pandapower line lives on one voltage level, so its ohmic values
         // would be rebased to the wrong vn on import.
         if br.is_transformer() || v_from != v_to {
-            let sn = if br.rate_a > 0.0 {
-                br.rate_a
+            let sn = if let Some(value) =
+                crate::thermal_limit::as_option(br.rate_a).filter(|value| *value > 0.0)
+            {
+                value
             } else {
-                warnings.push(&F.value_substituted, format!(
-                    "transformer branch {}-{} rate_a = {} replaced by sn_mva = {}: this writer uses the system base for an unrated transformer, so its unlimited rating is not preserved",
-                    br.from, br.to, br.rate_a, net.base_mva()
-                ));
+                unrated_transformers += 1;
+                if unrated_transformer_examples.len() < 5 {
+                    unrated_transformer_examples.push(format!("{}-{}", br.from, br.to));
+                }
                 net.base_mva()
             };
             let z = (br.r * br.r + br.x * br.x).sqrt();
@@ -1462,6 +1608,9 @@ fn branch_frames(
             if br.x < 0.0 {
                 negative_x_trafos += 1;
             }
+            // hv_bus is always the branch's from end, whichever side has the
+            // higher voltage, so the row never flips.
+            map.branch(position, RowRef::new("trafo", trafo_data.len()), false);
             trafo_index.push(Value::from(trafo_data.len() as u64));
             trafo_data.push(vec![
                 Value::Null,
@@ -1482,6 +1631,7 @@ fn branch_frames(
                 jnum(0.0),
                 jnum(tap_delta.signum()),
                 Value::String("Ratio".into()),
+                Value::Bool(false),
                 Value::from(1_u64),
                 jnum(1.0),
                 Value::Bool(br.in_service),
@@ -1497,6 +1647,7 @@ fn branch_frames(
                     br.from, br.to
                 ));
             }
+            map.branch(position, RowRef::new("line", line_data.len()), false);
             line_index.push(Value::from(line_data.len() as u64));
             line_data.push(vec![
                 Value::Null,
@@ -1513,11 +1664,15 @@ fn branch_frames(
                         * 1e9,
                 ),
                 jnum((terminal.g_fr + terminal.g_to) / zb * 1e6),
-                jnum(if br.rate_a == 0.0 {
-                    0.0
-                } else {
-                    br.rate_a / (v_from * 3.0_f64.sqrt())
-                }),
+                jnum(
+                    crate::thermal_limit::as_option(br.rate_a).map_or(0.0, |value| {
+                        powerio_core::electrical::calc_line_current(
+                            value,
+                            v_from,
+                            powerio_core::electrical::SQRT_3,
+                        )
+                    }),
+                ),
                 jnum(1.0),
                 Value::from(1_u64),
                 Value::Null,
@@ -1525,6 +1680,22 @@ fn branch_frames(
                 Value::Null,
             ]);
         }
+    }
+    if unrated_transformers > 0 {
+        let examples = unrated_transformer_examples.join(", ");
+        let remaining = unrated_transformers - unrated_transformer_examples.len();
+        let remaining = if remaining > 0 {
+            format!(", and {remaining} more")
+        } else {
+            String::new()
+        };
+        warnings.push(
+            &F.value_substituted,
+            format!(
+                "sn_mva = {} substituted for {unrated_transformers} transformer(s) with no positive rate_a ({examples}{remaining}): pandapower requires a positive impedance base; these ratings are not preserved",
+                net.base_mva()
+            ),
+        );
     }
     if negative_x_trafos > 0 {
         warnings.push(&F.value_substituted, format!(
@@ -1907,14 +2078,14 @@ fn frame(
 fn dtype_for(column: &str) -> &'static str {
     match column {
         "bus" | "from_bus" | "to_bus" | "hv_bus" | "lv_bus" | "parallel" | "element" => "uint32",
-        "in_service" | "slack" | "controllable" => "bool",
+        "in_service" | "slack" | "controllable" | "tap_dependency_table" => "bool",
         "name" | "type" | "std_type" | "geo" | "et" | "tap_side" | "tap_changer_type" => "object",
         _ => "float64",
     }
 }
 
 #[derive(Debug)]
-struct DataFrame {
+pub struct DataFrame {
     /// Table name, for error messages.
     name: String,
     columns: Vec<String>,
@@ -1923,7 +2094,7 @@ struct DataFrame {
 }
 
 impl DataFrame {
-    fn rows(&self) -> impl Iterator<Item = Row<'_>> {
+    pub fn rows(&self) -> impl Iterator<Item = Row<'_>> {
         (0..self.data.len()).map(|i| Row { frame: self, i })
     }
     fn col(&self, key: &str) -> Option<usize> {
@@ -1931,7 +2102,7 @@ impl DataFrame {
     }
 }
 
-struct Row<'a> {
+pub struct Row<'a> {
     frame: &'a DataFrame,
     i: usize,
 }
@@ -1941,7 +2112,7 @@ impl Row<'_> {
     /// ids live in the index, so a bad value is an error, never a default.
     /// The shared id ceiling keeps the float cast exact and lets the bus
     /// loop's `+ 1` never overflow.
-    fn index_usize(&self) -> Result<usize> {
+    pub fn index_usize(&self) -> Result<usize> {
         let v = &self.frame.index[self.i];
         value_usize(v)
             .or_else(|| {
@@ -1960,25 +2131,25 @@ impl Row<'_> {
     }
     /// Row label for error messages: the pandas index value verbatim, else the
     /// row position.
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self.frame.index.get(self.i) {
             Some(Value::Number(n)) => n.to_string(),
             Some(Value::String(s)) => s.clone(),
             _ => format!("position {}", self.i),
         }
     }
-    fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         self.frame
             .col(key)
             .and_then(|c| self.frame.data.get(self.i).and_then(|r| r.get(c)))
     }
-    fn f_or(&self, key: &str, default: f64) -> f64 {
+    pub fn f_or(&self, key: &str, default: f64) -> f64 {
         self.get(key).and_then(value_f64).unwrap_or(default)
     }
     /// Required numeric column: a missing, null, or non-numeric cell is an
     /// error, never a default. For columns whose default would silently change
     /// the electrical model (`vn_kv` -> zbase 1.0 reads ohms as per unit).
-    fn req_f(&self, key: &str) -> Result<f64> {
+    pub fn req_f(&self, key: &str) -> Result<f64> {
         self.get(key).and_then(value_f64).ok_or_else(|| {
             bad(format!(
                 "`{}` row {}: required column `{key}` is missing or not numeric",
@@ -1987,16 +2158,16 @@ impl Row<'_> {
             ))
         })
     }
-    fn f_finite(&self, key: &str) -> Option<f64> {
+    pub fn f_finite(&self, key: &str) -> Option<f64> {
         self.get(key).and_then(value_f64).filter(|v| v.is_finite())
     }
     fn usize_or(&self, key: &str, default: usize) -> usize {
         self.get(key).and_then(value_usize).unwrap_or(default)
     }
-    fn bool_or(&self, key: &str, default: bool) -> bool {
+    pub fn bool_or(&self, key: &str, default: bool) -> bool {
         self.get(key).and_then(value_bool).unwrap_or(default)
     }
-    fn string(&self, key: &str) -> Option<String> {
+    pub fn string(&self, key: &str) -> Option<String> {
         self.get(key)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -2009,7 +2180,7 @@ impl Row<'_> {
     /// behind them (`type`, `std_type`, `df`, ...), so a powerio-written file
     /// reads back extras-free. A null cell is pandas' "unset" marker, not
     /// source data, and is skipped.
-    fn extras_excluding(&self, known: &[&str]) -> Extras {
+    pub fn extras_excluding(&self, known: &[&str]) -> Extras {
         self.frame
             .columns
             .iter()
@@ -2042,7 +2213,7 @@ fn write_bus_geo(location: Option<crate::geo::Location>) -> Value {
 /// The bus `geo` cell: a GeoJSON Point, serialized as a string (pandapower 3)
 /// or carried as an object. Anything else (null, LineStrings, malformed
 /// JSON) reads as no location.
-fn read_bus_geo(cell: Option<&Value>) -> Option<crate::geo::Location> {
+pub fn read_bus_geo(cell: Option<&Value>) -> Option<crate::geo::Location> {
     let cell = cell?;
     let owned;
     let geometry = match cell {
@@ -2062,7 +2233,42 @@ fn read_bus_geo(cell: Option<&Value>) -> Option<crate::geo::Location> {
     (x.is_finite() && y.is_finite()).then_some(crate::geo::Location { x, y, kind: None })
 }
 
-fn read_frame(root: &Map<String, Value>, name: &str) -> Result<Option<DataFrame>> {
+/// The `_object` network map of a `pandapowerNet` document. pandapower
+/// writes it as a JSON object or as a JSON string holding one.
+pub fn network_object(content: &str) -> Result<Map<String, Value>> {
+    let root: Value = serde_json::from_str(content).map_err(|e| bad(e.to_string()))?;
+    let Value::Object(mut root) = root else {
+        return Err(bad("top level is not a JSON object"));
+    };
+    if root.get("_class").and_then(Value::as_str) != Some("pandapowerNet") {
+        return Err(bad("top level `_class` is not `pandapowerNet`"));
+    }
+    match root.remove("_object") {
+        Some(Value::Object(obj)) => Ok(obj),
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(obj)) => Ok(obj),
+            Ok(_) => Err(bad("top level `_object` string is not a network map")),
+            Err(e) => Err(bad(format!("top level `_object`: {e}"))),
+        },
+        Some(_) => Err(bad("top level `_object` is not a network map")),
+        None => Err(bad("missing `_object` network map")),
+    }
+}
+
+/// Whether a pandapower document is a three-phase (`runpp_3ph`) network: its
+/// `asymmetric_load`, `asymmetric_sgen` or `res_bus_3ph` table has rows. Text
+/// that is not a pandapower document is not one.
+pub fn is_three_phase_pandapower(content: &str) -> bool {
+    network_object(content).is_ok_and(|obj| has_three_phase_tables(&obj))
+}
+
+pub fn has_three_phase_tables(obj: &Map<String, Value>) -> bool {
+    ["asymmetric_load", "asymmetric_sgen", "res_bus_3ph"]
+        .iter()
+        .any(|name| matches!(read_frame(obj, name), Ok(Some(frame)) if !frame.data.is_empty()))
+}
+
+pub fn read_frame(root: &Map<String, Value>, name: &str) -> Result<Option<DataFrame>> {
     let Some(v) = root.get(name) else {
         return Ok(None);
     };
@@ -2631,6 +2837,163 @@ mod tests {
     }
 
     #[test]
+    fn bus_results_follow_indices_without_changing_voltage_targets_or_status() {
+        let parsed = parse_pandapower_json(&pp_net(vec![
+            (
+                "bus",
+                pp_frame(
+                    &["vn_kv", "in_service", "vm_pu", "va_degree"],
+                    json!([42, 7, 19]),
+                    json!([[110, true, 9, 90], [110, true, 8, 80], [110, false, 7, 70]]),
+                ),
+            ),
+            (
+                "gen",
+                pp_frame(&["bus", "vm_pu"], json!([5]), json!([[42, 1.05]])),
+            ),
+            (
+                "ext_grid",
+                pp_frame(
+                    &["bus", "vm_pu", "va_degree"],
+                    json!([3]),
+                    json!([[7, 1.04, 4.0]]),
+                ),
+            ),
+            (
+                "res_bus",
+                pp_frame(
+                    &["vm_pu", "va_degree"],
+                    json!([19, 7, 42]),
+                    json!([[0.0, 0.0], [1.02, -3.5], [0.98, 2.5]]),
+                ),
+            ),
+        ]))
+        .unwrap();
+        let buses = parsed.network.buses();
+        assert_eq!((buses[0].vm, buses[0].va), (0.98, 2.5));
+        assert_eq!((buses[1].vm, buses[1].va), (1.02, -3.5));
+        assert_eq!((buses[2].vm, buses[2].va), (0.0, 0.0));
+        assert_eq!(buses[2].kind, BusType::Isolated);
+        assert_eq!(parsed.network.generators()[0].vg, 1.05);
+        assert_eq!(parsed.network.generators()[1].vg, 1.04);
+        assert_eq!(buses[0].extras.get("vm_pu"), Some(&json!(9)));
+        assert!(
+            !parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.message().contains("res_bus"))
+        );
+    }
+
+    #[test]
+    fn bus_result_gaps_are_reported_without_inventing_finite_results() {
+        let parsed = parse_pandapower_json(&pp_net(vec![
+            bus_table(json!([2, 8, 10])),
+            (
+                "res_bus",
+                pp_frame(
+                    &["vm_pu", "va_degree", "p_mw", "vendor_result"],
+                    json!([8, 2, 999]),
+                    json!([
+                        [null, "NaN", 0, null],
+                        [0.97, "inf", 3, "kept in source"],
+                        [1, 0, 9, null]
+                    ]),
+                ),
+            ),
+        ]))
+        .unwrap();
+        let buses = parsed.network.buses();
+        assert_eq!((buses[0].vm, buses[0].va), (0.97, 0.0));
+        assert_eq!((buses[1].vm, buses[1].va), (1.0, 0.0));
+        assert_eq!((buses[2].vm, buses[2].va), (1.0, 0.0));
+        let messages = parsed.render_diagnostics().join("\n");
+        for expected in [
+            "`res_bus.vm_pu`: 1 null value(s)",
+            "`res_bus.va_degree`: 2 non-numeric or non-finite value(s)",
+            "1 row(s) ignored with no matching `bus` index; examples [999]",
+            "no row for 1 bus(es)",
+            "`res_bus.p_mw`: 2 value(s)",
+            "`res_bus.vendor_result`: 1 value(s)",
+        ] {
+            assert!(messages.contains(expected), "{expected}: {messages}");
+        }
+    }
+
+    #[test]
+    fn unavailable_bus_results_have_bounded_diagnostics() {
+        let buses: Vec<_> = (0..100).collect();
+        let indices: Vec<_> = (0..200).collect();
+        let data = vec![json!([null, null]); indices.len()];
+        let parsed = parse_pandapower_json(&pp_net(vec![
+            bus_table(json!(buses)),
+            (
+                "res_bus",
+                pp_frame(&["vm_pu", "va_degree"], json!(indices), json!(data)),
+            ),
+        ]))
+        .unwrap();
+        let results: Vec<_> = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.message().contains("res_bus"))
+            .collect();
+        assert_eq!(results.len(), 3);
+        for finding in results {
+            if finding.code() == codes::READ_PANDAPOWER_VALUE_INFERRED.code {
+                assert!(finding.message().contains("100 null value(s)"));
+                assert!(finding.message().contains("row examples [0, 1, 2]"));
+            } else {
+                assert!(finding.message().contains("100 row(s) ignored"));
+                assert!(finding.message().contains("examples [100, 101, 102]"));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_bus_result_indices_are_rejected() {
+        let error = parse_pandapower_json(&pp_net(vec![
+            bus_table(json!([0])),
+            (
+                "res_bus",
+                pp_frame(
+                    &["vm_pu", "va_degree"],
+                    json!([0, 0]),
+                    json!([[1, 0], [0.9, 5]]),
+                ),
+            ),
+        ]))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`res_bus` table: duplicate index 0")
+        );
+    }
+
+    #[test]
+    fn empty_bus_results_keep_unsolved_defaults_without_result_warnings() {
+        let parsed = parse_pandapower_json(&pp_net(vec![
+            bus_table(json!([0])),
+            (
+                "res_bus",
+                pp_frame(&["vm_pu", "va_degree"], json!([]), json!([])),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (parsed.network.buses()[0].vm, parsed.network.buses()[0].va),
+            (1.0, 0.0)
+        );
+        assert!(
+            !parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.message().contains("res_bus"))
+        );
+    }
+
+    #[test]
     fn unrecognized_columns_are_preserved_as_extras() {
         // The fidelity policy for handled tables: a column the reader has no
         // model slot for must survive as element extras. Consumed columns and
@@ -2684,6 +3047,42 @@ mod tests {
         let parsed = parse_pandapower_json(&root.to_string()).unwrap();
 
         assert_eq!(parsed.network.buses().len(), 2);
+    }
+
+    #[test]
+    fn a_three_phase_network_reads_balanced_with_a_warning() {
+        for (name, column) in [
+            ("asymmetric_load", "p_a_mw"),
+            ("asymmetric_sgen", "p_a_mw"),
+            ("res_bus_3ph", "vm_a_pu"),
+        ] {
+            let full = pp_frame(&["bus", column], json!([0]), json!([[0, 0.01]]));
+            let text = pp_net(vec![bus_table(json!([0])), (name, full)]);
+            assert!(is_three_phase_pandapower(&text), "{name}");
+            // 0.12.0 read it, so the balanced reader still does.
+            let parsed = parse_pandapower_json(&text).unwrap();
+            assert_eq!(parsed.network.buses().len(), 1, "{name}");
+            assert!(
+                parsed
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("three-phase (runpp_3ph) network")),
+                "{name}: {:?}",
+                parsed.diagnostics
+            );
+
+            // A table without rows does not make the network three-phase.
+            let empty = pp_frame(&["bus", column], json!([]), json!([]));
+            let text = pp_net(vec![bus_table(json!([0])), (name, empty)]);
+            assert!(
+                !is_three_phase_pandapower(&text),
+                "empty {name} must not count"
+            );
+            assert!(
+                parse_pandapower_json(&text).is_ok(),
+                "empty {name} must parse"
+            );
+        }
     }
 
     #[test]
@@ -3097,7 +3496,7 @@ mod tests {
         let x0 = (z0 * z0 - r0 * r0).sqrt();
         assert!((br.r - r0 / 2.0).abs() < 1e-12);
         assert!((br.x - x0 / 2.0).abs() < 1e-12);
-        assert_eq!(br.rate_a, 100.0);
+        assert_eq!(br.rate_a, (100.0));
     }
 
     #[test]
@@ -3602,6 +4001,7 @@ mod tests {
             base_frequency: crate::network::DEFAULT_BASE_FREQUENCY,
             geo: None,
             case_metadata: crate::network::CaseMetadata::default(),
+            ac_dc_equivalent: None,
             detailed_connectivity: None,
             generated_uids: std::sync::Arc::default(),
             buses: buses.into(),
@@ -3652,9 +4052,9 @@ mod tests {
             x: 0.1,
             b: 0.0,
             charging: None,
-            rate_a: 0.0,
-            rate_b: 0.0,
-            rate_c: 0.0,
+            rate_a: f64::INFINITY,
+            rate_b: f64::INFINITY,
+            rate_c: f64::INFINITY,
             rating_sets: Vec::new(),
             current_ratings: None,
             tap,
@@ -3740,6 +4140,8 @@ mod tests {
         let conv = write_pandapower_json(&net);
         let trafo = written_frame(&conv.text, "trafo");
         assert_eq!(col(&trafo, "tap_changer_type"), vec![json!("Ratio")]);
+        // pandapower 3.0 warns when the column is missing.
+        assert_eq!(col(&trafo, "tap_dependency_table"), vec![json!(false)]);
         let rt = parse_pandapower_json(&conv.text).unwrap();
         assert!((rt.network.branches()[0].tap - 1.05).abs() < 1e-12);
     }
@@ -3883,35 +4285,93 @@ mod tests {
     }
 
     #[test]
-    fn writer_reports_voltage_states_and_unrated_transformer_substitution() {
+    fn writer_preserves_voltage_states_and_reports_unrated_transformer_substitution() {
         let mut net = test_net(vec![test_bus(1, BusType::Ref), test_bus(2, BusType::Pq)]);
         net.buses_mut()[0].vm = 1.06;
         net.buses_mut()[1].va = -5.0;
         net.branches_mut().push(test_branch(1, 2, 1.05));
         let emitted = write_pandapower_json(&net);
-        for (code, message) in [
-            (
-                F.field_dropped.code,
-                "2 bus voltage state(s) (vm/va) dropped",
-            ),
-            (
-                F.value_substituted.code,
-                "rate_a = 0 replaced by sn_mva = 100",
-            ),
-        ] {
-            assert!(
-                emitted.diagnostics.iter().any(|finding| {
-                    finding.code() == code && finding.message().contains(message)
-                }),
-                "{:?}",
-                emitted.render_diagnostics()
-            );
-        }
+        assert!(emitted.diagnostics.iter().any(|finding| {
+            finding.code() == F.value_substituted.code
+                && finding.message().contains(
+                    "sn_mva = 100 substituted for 1 transformer(s) with no positive rate_a (1-2)",
+                )
+        }));
+        assert!(
+            !emitted
+                .diagnostics
+                .iter()
+                .any(|finding| finding.message().contains("bus voltage state(s)"))
+        );
         let restored = parse_pandapower_json(&emitted.text).unwrap();
-        for bus in restored.network.buses() {
-            assert!((bus.vm - 1.0).abs() < 1e-12 && bus.va.abs() < 1e-12);
-        }
+        assert_eq!(
+            (
+                restored.network.buses()[0].vm,
+                restored.network.buses()[0].va
+            ),
+            (1.06, 3.0)
+        );
+        assert_eq!(
+            (
+                restored.network.buses()[1].vm,
+                restored.network.buses()[1].va
+            ),
+            (1.02, -5.0)
+        );
         assert!((restored.network.branches()[0].rate_a - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn writer_aggregates_unrated_transformer_substitutions() {
+        let buses = (1..=8)
+            .map(|id| test_bus(id, if id == 1 { BusType::Ref } else { BusType::Pq }))
+            .collect();
+        let mut net = test_net(buses);
+        for from in 1..=7 {
+            net.branches_mut().push(test_branch(from, from + 1, 1.05));
+        }
+
+        let emitted = write_pandapower_json(&net);
+        let findings: Vec<_> = emitted
+            .diagnostics
+            .iter()
+            .filter(|finding| finding.code() == F.value_substituted.code)
+            .collect();
+        assert_eq!(findings.len(), 1, "{:?}", emitted.render_diagnostics());
+        let message = findings[0].message();
+        assert!(
+            message
+                .contains("sn_mva = 100 substituted for 7 transformer(s) with no positive rate_a",)
+        );
+        for pair in ["1-2", "2-3", "3-4", "4-5", "5-6"] {
+            assert!(message.contains(pair), "missing {pair} in {message}");
+        }
+        assert!(
+            !message.contains("6-7"),
+            "unexpected extra example: {message}"
+        );
+        assert!(message.contains("and 2 more"), "{message}");
+
+        let trafo = written_frame(&emitted.text, "trafo");
+        assert_eq!(trafo.data.len(), 7);
+        assert!(
+            col(&trafo, "sn_mva")
+                .iter()
+                .all(|value| value.as_f64() == Some(100.0))
+        );
+    }
+
+    #[test]
+    fn writer_reports_nonfinite_bus_results() {
+        let mut net = test_net(vec![test_bus(1, BusType::Pq)]);
+        net.buses_mut()[0].vm = f64::NAN;
+        net.buses_mut()[0].va = f64::INFINITY;
+        let emitted = write_pandapower_json(&net);
+        assert!(emitted.diagnostics.iter().any(|finding| {
+            finding.code() == F.not_a_number.code
+                && finding.message().contains("`res_bus`")
+                && finding.message().contains("`vm_pu` (1), `va_degree` (1)")
+        }));
     }
 
     #[test]
@@ -3934,7 +4394,33 @@ mod tests {
         let restored = parse_pandapower_json(&emitted.text).unwrap();
         let branch = &restored.network.branches()[0];
         assert!((branch.rate_a - 250.0).abs() < 1e-9);
-        assert!(branch.rate_b.abs() < 1e-12 && branch.rate_c.abs() < 1e-12);
+        assert_eq!(branch.rate_b, f64::INFINITY);
+        assert_eq!(branch.rate_c, f64::INFINITY);
+    }
+
+    /// Bus 0 and bus 1 both write index label 0. The map still names each
+    /// row, keys neither, and the emission does not fail on a shared key.
+    #[test]
+    fn element_map_leaves_a_shared_bus_label_unkeyed() {
+        let net = test_net(vec![
+            test_bus(0, BusType::Pq),
+            test_bus(1, BusType::Pq),
+            test_bus(3, BusType::Pq),
+        ]);
+        let emitted = write_pandapower_json(&net);
+        let mut diagnostics = Vec::new();
+        let map = element_map::finish(emitted.element_map, &mut diagnostics)
+            .unwrap()
+            .unwrap();
+        let rows: Vec<(usize, Option<&str>)> = map
+            .bus()
+            .map(|(_, row)| {
+                let row = row.unwrap();
+                assert_eq!(row.table, "bus");
+                (row.index, row.key.as_deref())
+            })
+            .collect();
+        assert_eq!(rows, vec![(0, None), (1, None), (2, Some("2"))]);
     }
 
     #[test]

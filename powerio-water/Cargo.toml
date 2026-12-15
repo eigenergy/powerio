@@ -1,0 +1,32 @@
+[package]
+name = "powerio-water"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Water distribution network model with a lossless EPANET .inp reader and writer and an SI hydraulic view for solvers."
+readme = "README.md"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/powerio-water"
+keywords = ["epanet", "water", "hydraulics", "parser"]
+categories = ["science", "parsing"]
+
+[features]
+# `test_data_dir()`: the networks this crate tests against, for downstream
+# solver tests.
+test-data = []
+# JSON Schema of the public records (`schemars::JsonSchema`), for consumers
+# that generate types from them.
+schema = ["dep:schemars", "powerio-core/schema"]
+
+[dependencies]
+powerio-core = { workspace = true }
+serde.workspace = true
+schemars = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

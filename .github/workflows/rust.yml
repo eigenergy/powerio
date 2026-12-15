@@ -7,6 +7,19 @@ on:
   # and retargeting to main after the parent merges fires only `edited`, which
   # never re-triggers filtered workflows. Run on every PR instead.
   pull_request:
+    # Skip pull requests that touch none of this workflow's inputs: the evaluation
+    # harnesses, the pure Python package (python.yml), other workflows and the npm
+    # release scripts. Pushes to main still run everything.
+    paths:
+      - '**'
+      - '!evals/**'
+      - '!python/**'
+      - '!pyproject.toml'
+      - '!.github/**'
+      - '.github/workflows/rust.yml'
+      - '!scripts/npm-bootstrap.sh'
+      - '!scripts/build-npm-package.sh'
+      - '!scripts/test-npm-workflow.py'
 
 # One run per workflow per branch. A force push to a stacked pull request
 # otherwise leaves the superseded run going: it finishes, it fails or it
@@ -110,7 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
       with:
         command: check advisories
 
@@ -153,6 +166,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+    # This job builds every test binary of the workspace in four feature sets,
+    # which outgrew the free space of the hosted runner image: the linker died
+    # with SIGBUS (`ld terminated with signal 7`) and the runner with "No space
+    # left on device". Drop the preinstalled SDKs this job never uses.
+    - name: Free runner disk space
+      run: |
+        df -h /
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+          /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell
+        df -h /
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       with:
@@ -182,7 +205,7 @@ jobs:
     # Bare `cargo test` only covers the default-members; name the C ABI crate
     # explicitly so its end-to-end ABI tests run in CI too.
     - name: Run tests
-      run: cargo test -p powerio -p powerio-tx -p powerio-core -p powerio-synth -p powerio-matrix -p powerio-prob -p powerio-cli -p powerio-capi -p powerio-dist -p powerio-tnd --verbose
+      run: cargo test -p powerio -p powerio-tx -p powerio-core -p powerio-archive -p powerio-synth -p powerio-water -p powerio-matrix -p powerio-prob -p powerio-cli -p powerio-capi -p powerio-dist -p powerio-tnd --verbose
     - name: Test problem matrix feature
       run: cargo test -p powerio --features matrix --verbose
     - name: Test gridfm reader feature
@@ -205,6 +228,9 @@ jobs:
       run: |
         bash scripts/ci-clippy.sh matrix-gridfm
         cargo test -p powerio-matrix --features gridfm --verbose
+    - name: Disk usage
+      if: always()
+      run: df -h /
 
   # The no-replace output commit has one implementation per platform
   # (renamex_np, renameat2, MoveFileExW); its refusal tests and the C smoke's
@@ -265,7 +291,7 @@ jobs:
     - name: Check wasm32 component crates
       run: |
         cargo check --target wasm32-unknown-unknown -p powerio -p powerio-tx -p powerio-dist \
-          -p powerio-core -p powerio-prob -p powerio-matrix
+          -p powerio-core -p powerio-archive -p powerio-prob -p powerio-matrix
         cargo check --target wasm32-unknown-unknown -p powerio --features matrix
     # A browser consumer that sets `default-features = false` builds with no C
     # compiler: SQLite enters only through the default-on `sincal` feature.
@@ -300,8 +326,8 @@ jobs:
     # of sync with include/powerio.h.
     - name: Header symbol parity
       run: bash scripts/capi-header-parity.sh
-    - name: ABI 7 surface
-      run: POWERIO_JL_OPTIONAL=1 bash scripts/check-capi-v7.sh
+    - name: C entry point names
+      run: POWERIO_JL_OPTIONAL=1 bash scripts/check-capi.sh
     - name: Structural value type parity
       run: bash scripts/check-value-types.sh
     - name: Diagnostic parity
@@ -326,8 +352,8 @@ jobs:
         cc -I powerio-capi/include powerio-capi/examples/smoke.c \
            -L target/release -lpowerio_capi -o pio_smoke
         LD_LIBRARY_PATH=target/release ./pio_smoke tests/data/case9.m
-    # The same smoke under address and undefined behavior sanitizers: the ABI
-    # v6 ownership paths (retain/release orders, spans after parent release)
+    # The same smoke under address and undefined behavior sanitizers: the C
+    # ABI ownership paths (retain/release orders, spans after parent release)
     # must be clean, not merely not crash.
     - name: C smoke test under ASan and UBSan
       run: |
@@ -337,7 +363,7 @@ jobs:
         LD_LIBRARY_PATH=target/release ./pio_smoke_san tests/data/case9.m
     # A small Go client drives the same ownership paths through cgo, so the
     # handle rules hold from a third runtime.
-    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: stable
     - name: Go client exercises the ABI ownership paths
@@ -367,7 +393,7 @@ jobs:
       with:
         components: miri
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-    # The unsafe ownership helpers behind every ABI v6 handle, under Miri.
+    # The unsafe ownership helpers behind every C ABI handle, under Miri.
     # FFI entry points cannot run under Miri; the pure handle core can.
     - name: Miri over the handle lifecycle
       run: cargo +nightly miri test -p powerio-capi module_records_are_typed_and_structured_values_keep_the_owner_alive
@@ -383,11 +409,11 @@ jobs:
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
     - name: Build powerio-capi --features matrix,gridfm,dist,prob
       run: cargo build -p powerio-capi --release --features matrix,gridfm,dist,prob
-    # ABI 7 has one fixed symbol set, including in the release build.
+    # The C ABI has one fixed symbol set, including in the release build.
     - name: Header symbol parity
       run: bash scripts/capi-header-parity.sh
     # Match the release tooling's define list. Only PIO_GRIDFM selects
-    # additional smoke-test behavior; ABI 7's symbol set is fixed.
+    # additional smoke-test behavior; the C ABI's symbol set is fixed.
     - name: Compile and run the C smoke test (release features)
       run: |
         rm -rf /tmp/pio-gridfm-smoke
