@@ -287,6 +287,9 @@ def pandapower(path, three_phase=False, lightsim=False):
             raise RuntimeError("pandapower did not use the LightSim2Grid solver")
         answer.update(solver=package("lightsim2grid"), reader=f"{package('pandapower')} file reader")
     if not three_phase:
+        # The neutral reader assigns BusId(index + 1). Keep raw labels for
+        # terminal flows and matrix rows, even for noncontiguous indices.
+        answer["powerio_bus_ids"] = {label: str(int(label) + 1) for label in answer["voltage"]}
         powers = []
         for devices, table, a, b, ports in (
             (network.line, network.res_line, "from_bus", "to_bus", ("from", "to")),

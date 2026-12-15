@@ -99,6 +99,32 @@ class Comparisons(unittest.TestCase):
         self.assertEqual(evidence["target_vs_return"]["changed_fields"], ["/b", "/x"])
         self.assertEqual(len(evidence["target_vs_return"]["changed_fields_by_readback"]), 2)
 
+    def test_pandapower_source_indices_are_not_ir_bus_ids(self):
+        with TemporaryDirectory() as directory:
+            ir = Path(directory) / "source.json"
+            buses = [{"id": 1, "uid": "a"}, {"id": 2, "uid": "b"}]
+            ir.write_text(json.dumps({"value": {"type": "balanced", "data": {"buses": buses}}}))
+            source = solution({"0": [1, 0], "1": [0.99, -1]}, [[0, 0, 2, 0], [1, 1, 1, 0]],
+                              branches=[["0", "1", 2, 1, -1.9, -0.9]])
+            source["powerio_bus_ids"] = {"0": "1", "1": "2"}
+            direct = compare(source, self.original, ir)
+            self.assertEqual(direct["matched_labels"], {"0": "1", "1": "2"})
+            self.assertEqual(direct["status"], "agree")
+            self.assertEqual(compare(source, source, ir)["status"], "agree")
+
+    def test_lost_nominal_samples_reduce_coverage_even_if_schedules_agree(self):
+        def report(samples):
+            result = {"status": "agree", "metrics": {"schedule_samples": {"status": "agree", "samples": samples}}}
+            cell = {"direct": result}
+            case = {"input": {}, "source": {}, "conversions": {"bmopf-json": cell}}
+            return {"git_revision": "test", "solvers": [], "tolerances": {}, "cases": {"test": case}}
+
+        changes = report_changes(report(30), report(0))["changes"]
+        self.assertEqual(len(changes), 1)
+        self.assertTrue(changes[0]["coverage_reduced"])
+        self.assertEqual(changes[0]["before"], ("agree", None, 30))
+        self.assertEqual(changes[0]["after"], ("agree", None, 0))
+
     def test_zero_reference_admittance_has_no_relative_error(self):
         empty = solution({"1": [1, 0]}, [])
         self.assertEqual(compare_admittance(empty, empty, {"1": "1"})["status"], "not_comparable")

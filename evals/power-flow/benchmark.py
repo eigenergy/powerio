@@ -204,7 +204,8 @@ def match_labels(source, target, original_ir, element_map):
     expected, actual = source["voltage"], target["voltage"]
     by_uid = json.loads(element_map.read_text()).get("bus", {}) if element_map else {}
     identity_map = {name: name for name in expected} if expected.keys() == actual.keys() else None
-    if not by_uid and identity_map:
+    source_ids = source.get("powerio_bus_ids")
+    if not by_uid and identity_map and (not original_ir or not source_ids):
         return identity_map
     if not original_ir:
         return None
@@ -225,12 +226,19 @@ def match_labels(source, target, original_ir, element_map):
     mapped = False
     for bus in original["buses"]:
         labels = {str(bus[key]) for key in ("id", "uid", "name") if bus.get(key)}
-        identity = ({str(bus["id"])} if str(bus["id"]) in expected
-                    else unique_labels(expected, source.get("aliases", {}), labels))
+        bus_id = str(bus["id"])
+        if source_ids is not None:
+            identity = {name for name in expected if source_ids.get(name) == bus_id}
+        elif bus_id in expected:
+            identity = {bus_id}
+        else:
+            identity = unique_labels(expected, source.get("aliases", {}), labels)
         output = by_uid.get(bus["uid"])
         if output and output.get("key") is not None:
             other = unique_labels(actual, target.get("aliases", {}), {str(output["key"])})
             mapped |= bool(other)
+        elif source_ids and "powerio_bus_ids" in target:
+            other = {name for name in actual if target["powerio_bus_ids"].get(name) == bus_id}
         else:
             other = unique_labels(actual, target.get("aliases", {}), labels)
         if not other and bus.get("name"):
@@ -239,7 +247,7 @@ def match_labels(source, target, original_ir, element_map):
             result[identity.pop()] = other.pop()
     # Some readers expose only numeric IDs while the writer keys rows by
     # name. Fall back only when no writer key identifies a solver bus.
-    if not mapped and identity_map:
+    if not mapped and identity_map and not source_ids:
         return identity_map
     return result if (len(result) == len(actual) and result.keys() == expected.keys()
                       and set(result.values()) == actual.keys()) else None
@@ -672,11 +680,10 @@ def report_changes(previous, current):
                     "agree" if result["independent_readers"] else "not_applicable")
             for metric, reading in result.get("metrics", {}).items():
                 error = reading.get("maximum_difference", reading.get("relative_error"))
-                checks[(case, target, direction, metric)] = (
-                    reading["status"], error, reading.get("branches_compared",
-                                                          reading.get("order", result["nodes_compared"]))
-                    if error is not None else None,
-                )
+                count = reading.get("samples")
+                if error is not None:
+                    count = reading.get("branches_compared", reading.get("order", result.get("nodes_compared")))
+                checks[(case, target, direction, metric)] = (reading["status"], error, count)
 
         for case, spec in report["cases"].items():
             for check in ("recover_original_files", "upstream_companion_comparison", "same_file_in_pmd",
