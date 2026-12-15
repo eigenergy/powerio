@@ -12,6 +12,10 @@
 
 - XIIDM/JIIDM emission rejects duplicate document-global equipment identifiers, including boundary, tie-line, and DC equipment records.
 
+- PowerWorld `.pwb` and `.aux` preserve remote generator targets. AUX also
+  preserves disabled voltage control and warns before falling back to
+  the terminal bus for an unknown target (#868, #876).
+
 - OpenDSS emission bounds stashed phase counts to the available terminal map and reports invalid counts instead of emitting an overflowing conductor count.
 
 - `serde_json` 1.0.157 is now the minimum required version, and the lockfile
