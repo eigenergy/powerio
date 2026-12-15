@@ -108,6 +108,10 @@
 - The Python Sienna and PyPSA file readers share HDF5 link and storage checks
   and report unsupported null datasets before loading their contents (#918).
 
+- The conversion benchmark compares AC power flow and admittance for
+  original, converted, and converted-back files using external solvers
+  ([#957](https://github.com/eigenergy/powerio/issues/957)).
+
 ## 0.12.5
 
 - Surge JSON output gives parallel branches distinct circuits. Every branch
