@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add the `powerio-gas` crate with typed transmission-network data and
+  interval schedules, using SI units and explicit signed link orientation.
+- Add a fixed-topology MATGAS reader for gas snapshots, with SI and per-unit
+  bases, conversion diagnostics, and retained source bytes.
+
 ## 0.12.6
 
 - The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` when
