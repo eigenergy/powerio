@@ -1,16 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.12.7
 
 - BMOPF export keeps three-phase delta–delta transformers as two `DELTA`
   windings in `n_winding`, preserving the connection between buses (#993).
 
 - MATPOWER export reports each omitted static var compensator with
-  `EMIT.MATPOWER.RECORD_DROPPED` and the device bus.
+  `EMIT.MATPOWER.RECORD_DROPPED`, its identity and its bus.
 
-- The PSS/E reader follows the section order after a bare zero in RAW files.
-  RAW and RAWX now reject a missing FACTS bus J and identify each unsupported
-  series device by name and buses.
+- PSS/E RAW revisions 32–35 retain loads and later equipment after bare
+  zero section terminators. RAW and RAWX reject missing FACTS terminals
+  and identify each unsupported series device by name and buses.
 
 ## 0.12.6
 

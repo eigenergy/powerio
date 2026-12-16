@@ -42,7 +42,9 @@ change in the linked pull request.
   remains experimental. The [series reactor report](https://github.com/eigenergy/powerio/issues/992)
   reproduced an unstated OpenDSS current limit that constrained BMOPF
   optimizations. [#1001](https://github.com/eigenergy/powerio/pull/1001)
-  preserves an absent emergency rating through that conversion.
+  preserves an absent emergency rating through that conversion. The
+  [delta–delta reproducer and winding mapping](https://github.com/eigenergy/powerio/issues/993)
+  led to [preserving three-phase delta–delta transformers in BMOPF](https://github.com/eigenergy/powerio/commit/9c9d9093c4f208597b505f9ae12ed99d64292da1).
 - [jd-foster](https://github.com/jd-foster) reported that the same PSS/E file
   parsed with a lowercase suffix but failed with an uppercase suffix
   ([#97](https://github.com/eigenergy/powerio/issues/97)), leading to
