@@ -105,7 +105,7 @@ else
 fi
 
 run cargo test -p powerio -p powerio-tx -p powerio-core -p powerio-archive -p powerio-synth -p powerio-water -p powerio-matrix -p powerio-prob -p powerio-cli \
-    -p powerio-capi -p powerio-dist -p powerio-tnd
+    -p powerio-capi -p powerio-dist -p powerio-tnd -p powerio-study
 run cargo test -p powerio --features matrix
 run cargo test -p powerio --features gridfm
 run cargo test -p powerio-matrix --features gridfm
@@ -169,7 +169,7 @@ run bash scripts/check-examples.sh
 package_cargo_home=$(mktemp -d)
 rm -rf target/package-verify
 run env CARGO_HOME="$package_cargo_home" CARGO_TARGET_DIR=target/package-verify \
-    cargo package --workspace --exclude powerio-capi --exclude powerio-py --allow-dirty
+    cargo package --workspace --exclude powerio-capi --exclude powerio-py --exclude powerio-study --allow-dirty
 run python3 scripts/audit-release-archives.py target/package-verify/package/*.crate
 run bash scripts/check-release-versions.sh
 

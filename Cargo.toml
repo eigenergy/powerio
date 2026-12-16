@@ -8,6 +8,7 @@ members = [
     "powerio-matrix",
     "powerio-synth",
     "powerio-prob",
+    "powerio-study",
     "powerio-cli",
     "powerio-py",
     "powerio-capi",
