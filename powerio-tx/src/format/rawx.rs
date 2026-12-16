@@ -452,6 +452,13 @@ pub(super) fn parse_rawx_source(
     if let Some(table) = Table::parse(network, "facts")? {
         table.warn_unknown_fields(FACTS_FIELDS, warnings);
         for (index, row) in table.rows.iter().enumerate() {
+            // A generated RAW line would point outside the original table.
+            if matches!(table.value(row, "jbus"), None | Some(Value::Null)) {
+                let name = table_text(&table, row, "name", "")?;
+                return Err(malformed(format!(
+                    "PSS/E FACTS device {name:?} is missing J at RAWX row {index} (use 0 for a shunt)"
+                )));
+            }
             // Record a series key before adapting a name to RAW quoting.
             // Keep validating all columns even for omitted devices.
             let mut substitutions = 0;

@@ -711,26 +711,46 @@ fn an_unknown_marker_cannot_hide_the_next_populated_section() {
 }
 
 #[test]
-fn facts_require_j_before_projecting_a_shunt() {
+fn facts_require_j_at_the_original_raw_line() {
     for fields in ["'A',2", "'A',2,", "'A',2, ,1,0,0,1,50"] {
-        let raw = raw_case(33, &format!("0 / BEGIN FACTS DEVICE DATA\n{fields}"));
-        let error = helpers::parse_str(&raw, "psse").unwrap_err();
-        assert!(
-            error.to_string().contains("FACTS") && error.to_string().contains('J'),
-            "{error}"
-        );
+        for eol in ["\n", "\r\n"] {
+            let raw = raw_case(33, &format!("0 / BEGIN FACTS DEVICE DATA\n\n  {fields}"))
+                .replace('\n', eol);
+            let error = helpers::parse_str(&raw, "psse").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("FACTS device \"A\" is missing J at line 8 "),
+                "{error}"
+            );
+            let spans = error.diagnostics()[0].spans();
+            assert_eq!(spans.len(), 1);
+            let start = u64::try_from(raw.find(fields).unwrap()).unwrap();
+            assert_eq!(spans[0].byte_start(), start);
+            assert_eq!(
+                spans[0].byte_end(),
+                start + u64::try_from(fields.len()).unwrap()
+            );
+        }
     }
-    for facts in [
-        json!({"fields":["name","ibus"],"data":[["F1",1]]}),
-        json!({"fields":["name","ibus","jbus"],"data":[["F1",1,null]]}),
+}
+
+#[test]
+fn facts_require_j_at_the_original_rawx_row() {
+    for (facts, index) in [
+        (json!({"fields":["name","ibus"],"data":[["F1",1]]}), 0),
+        (
+            json!({"fields":["name","ibus","jbus"],"data":[["S",1,2],["F1",1,null]]}),
+            1,
+        ),
     ] {
         let mut doc = source();
         doc["network"]["facts"] = facts;
         let error = helpers::parse_str(&doc.to_string(), "rawx").unwrap_err();
-        assert!(
-            error.to_string().contains("FACTS") && error.to_string().contains('J'),
-            "{error}"
-        );
+        let expected = format!("FACTS device \"F1\" is missing J at RAWX row {index} ");
+        assert!(error.to_string().contains(&expected), "{error}");
+        assert!(!error.to_string().contains("line "), "{error}");
+        assert_eq!(error.diagnostics()[0].spans(), []);
     }
 }
 

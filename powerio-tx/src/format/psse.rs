@@ -3984,6 +3984,17 @@ fn parse_psse_source_inner(
                 }
             }
             Section::Facts => {
+                // A missing J cannot distinguish a shunt from a series device.
+                if f.get(2).is_none_or(|j| j.trim().is_empty()) {
+                    let name = f.first().map_or("", |name| name.trim());
+                    let number = source[..start].lines().count() + 1;
+                    return Err(Error::FormatRead {
+                        format: FMT,
+                        message: format!(
+                            "PSS/E FACTS device {name:?} is missing J at line {number} (use 0 for a shunt)"
+                        ),
+                    });
+                }
                 let index = static_var_compensators.len();
                 if let Some((svc, node)) = read_shunt_facts(&f, raw_rev, &bus_base_kv, warnings)? {
                     static_var_compensators.push(svc);
@@ -5512,20 +5523,6 @@ pub(super) fn series_facts_diagnostic(
     .expect("four fixed FACTS detail keys fit the diagnostic bounds")
 }
 
-/// J distinguishes a shunt from a series device. Its absence cannot
-/// establish that the device is connected to ground.
-fn facts_buses(f: &[Cow<'_, str>], name: &str) -> Result<(BusId, usize)> {
-    if f.get(2).is_none_or(|j| j.trim().is_empty()) {
-        return Err(Error::FormatRead {
-            format: FMT,
-            message: format!("PSS/E FACTS device {name:?} is missing J (use 0 for a shunt)"),
-        });
-    }
-    let bus = BusId(id_at(f, 1, 0)?);
-    let j = id_at(f, 2, 0)?;
-    Ok((bus, j))
-}
-
 /// Read a FACTS device record. A shunt device (`J = 0`) becomes a
 /// [`StaticVarCompensator`] with its regulating node, or `None` for a series
 /// device, which the model has no element for.
@@ -5547,7 +5544,8 @@ fn read_shunt_facts(
     // LINX, RMPCT, OWNER, SET1, SET2, VSREF, then REMOT and MNAME before
     // revision 34 (which appends NREG), then FCREG, NREG, MNAME in 35.
     let name = f.first().map_or("", |name| name.trim());
-    let (bus, j) = facts_buses(f, name)?;
+    let bus = BusId(id_at(f, 1, 0)?);
+    let j = id_at(f, 2, 0)?;
     if j != 0 {
         warnings.record(series_facts_diagnostic(name, bus.0, j, raw_rev, None));
         return Ok(None);
