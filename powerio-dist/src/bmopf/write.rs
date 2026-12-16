@@ -3357,6 +3357,8 @@ fn classify(t: &DistTransformer) -> Kind {
         }
         (3, [DistWindingConn::Wye, DistWindingConn::Delta]) => Kind::WyeDelta,
         (3, [DistWindingConn::Delta, DistWindingConn::Wye]) => Kind::DeltaWye,
+        // A closed delta pair needs both coil rings and their shared orientation.
+        (3, [DistWindingConn::Delta, DistWindingConn::Delta]) => Kind::NWinding,
         // The decomposition indexes terminal_map[phase] and takes the last
         // entry as the neutral; anything else is not safely decomposable.
         (3, [DistWindingConn::Wye, DistWindingConn::Wye])
