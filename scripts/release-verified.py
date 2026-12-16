@@ -47,6 +47,7 @@ CRATE_OWNER = "samtalki"
 CRATES = (
     "powerio-core",
     "powerio-water",
+    "powerio-gas",
     "powerio-archive",
     "powerio-tx",
     "powerio-dist",
