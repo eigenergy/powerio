@@ -122,6 +122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "approx"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b26ef1abb587d09002f7f3167b3fffc877cbcbb4639fb6c1a701579b4510757a"
+dependencies = [
+ "paste",
+]
+
+[[package]]
 name = "ar_archive_writer"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -697,7 +706,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -2149,7 +2158,7 @@ version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddeed8580d347d2abf3dcf06a5f0b3dc020258338526b277847cd4248a70fc64"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "libm",
  "palette_derive",
  "palette_math",
@@ -2449,7 +2458,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "walkdir",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -2490,7 +2499,7 @@ dependencies = [
 name = "powerio-matrix"
 version = "0.12.7"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "arrow",
  "criterion",
  "faer",
@@ -2501,7 +2510,7 @@ dependencies = [
  "powerio-prob",
  "powerio-synth",
  "powerio-tx",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_chacha",
  "rustc-hash",
  "serde",
@@ -2549,7 +2558,7 @@ name = "powerio-synth"
 version = "0.12.7"
 dependencies = [
  "powerio-tx",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_chacha",
  "serde",
 ]
@@ -2787,9 +2796,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "getrandom 0.4.3",
  "rand_core 0.10.1",
@@ -3131,9 +3140,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -3141,18 +3150,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3401,7 +3410,7 @@ dependencies = [
  "enum-as-inner",
  "libc",
  "thiserror 1.0.69",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -3777,6 +3786,18 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys",
 ]
 
 [[package]]

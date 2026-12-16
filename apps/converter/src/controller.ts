@@ -63,18 +63,25 @@ export class ConverterController {
     }
     return { version: this.state.engine.version, formats: this.state.formats };
   }
+  private enqueue(task: () => Promise<void>) {
+    const result = this.chain.then(task);
+    this.chain = result.catch(() => undefined);
+    return result;
+  }
   private run(task: (epoch: number) => Promise<void>) {
     const epoch = this.epoch;
-    const result = this.chain.then(async () => {
+    return this.enqueue(async () => {
       await this.initialize();
       if (epoch !== this.epoch) return;
       this.state.error = ''; this.state.message = '';
-      try { await this.engine(); await task(epoch); }
+      if (!this.client) { this.state.phase = 'loading'; this.publish(); }
+      try {
+        await this.engine();
+        if (epoch === this.epoch) await task(epoch);
+      }
       catch (error) { if (epoch === this.epoch) this.state.error = message(error); }
       finally { if (epoch === this.epoch) { this.state.phase = 'idle'; this.state.activeName = ''; this.publish(); } }
     });
-    this.chain = result.catch(() => undefined);
-    return result;
   }
   addFiles(files: File[]) {
     return this.addEntries(files.map(file => ({ file, path: file.webkitRelativePath || file.name })));
@@ -346,10 +353,12 @@ export class ConverterController {
     }
     job.outputs = [];
   }
-  async clear() {
-    this.cancel(); await this.chain;
-    await this.store.clear(); this.inputs.clear(); this.discoveryFailures.clear(); this.artifacts.clear();
-    this.state.jobs = []; this.state.error = ''; this.state.message = ''; this.publish();
+  clear() {
+    this.cancel();
+    return this.enqueue(async () => {
+      await this.store.clear(); this.inputs.clear(); this.discoveryFailures.clear(); this.artifacts.clear();
+      this.state.jobs = []; this.state.error = ''; this.state.message = ''; this.publish();
+    });
   }
   private report() {
     return JSON.stringify({ engine: this.state.engine, cases: this.state.jobs.map(job => ({ name: job.name, format: job.format, valueType: job.valueType, status: job.status, diagnostics: job.diagnostics, outputs: job.outputs })) }, null, 2);

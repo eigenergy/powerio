@@ -1,5 +1,5 @@
-# Minor and patch updates arrive grouped, one pull request per ecosystem per
-# week. Major updates stay ungrouped so each one gets its own review.
+# Stagger routine checks on the first of each month, in UTC. Security
+# updates keep their own schedule and pull request limit.
 version: 2
 updates:
   # `/` and `/fuzz` are the cargo manifest roots outside `evals/`. Only `/` has a
@@ -10,8 +10,9 @@ updates:
       - "/"
       - "/fuzz"
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "06:00"
+    open-pull-requests-limit: 2
     groups:
       cargo-minor-and-patch:
         patterns:
@@ -19,6 +20,13 @@ updates:
         update-types:
           - minor
           - patch
+      # Cargo treats a change from 0.x to 0.y as a breaking update.
+      # Review these together, separate from compatible updates.
+      cargo-major:
+        patterns:
+          - "*"
+        update-types:
+          - major
 
   - package-ecosystem: pip
     directories:
@@ -26,8 +34,9 @@ updates:
       - "/evals/validation"
       - "/evals/powsybl"
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "10:00"
+    open-pull-requests-limit: 1
     # pandapower holds at its exact pin because the oracles call private
     # pandapower functions. A bump reruns every pandapower oracle first.
     ignore:
@@ -47,8 +56,9 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "14:00"
+    open-pull-requests-limit: 1
     # The three dtolnay/rust-toolchain pins point at branch tips that each
     # default to their own channel, so they are refreshed by hand.
     ignore:
