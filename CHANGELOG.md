@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The PSS/E reader follows the section order after a bare zero in RAW files.
+  RAW and RAWX now reject a missing FACTS bus J and identify each unsupported
+  series device by name and buses.
+
 ## 0.12.6
 
 - The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` when

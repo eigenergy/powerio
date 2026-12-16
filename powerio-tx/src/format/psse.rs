@@ -3679,13 +3679,12 @@ fn parse_psse_source_inner(
     let mut impedance_tables: BTreeMap<u32, Vec<ImpedanceCorrectionPoint>> = BTreeMap::new();
     let mut impedance_references = Vec::new();
     let mut static_var_compensators = Vec::new();
-    let mut series_facts = 0usize;
 
     // Sections appear in fixed order, each ended by a record whose first field is
     // `0`. We read the ones we model and treat the rest as skipped.
     let mut section = Section::Bus;
     let mut saw_bus_marker = false;
-    let mut skipped_section_name: Option<String> = None;
+    let mut section_name = String::from("BUS");
     while let Some((start, raw)) = lines.next_line() {
         let line = raw.trim();
         if line.is_empty() {
@@ -3699,14 +3698,23 @@ fn parse_psse_source_inner(
         }
         if is_terminator(line) {
             warnings.leave_record();
-            // The terminator names the section that begins next ("…, BEGIN
-            // SWITCHED SHUNT DATA"); read that rather than counting, so the many
-            // unmodeled sections between transformers and switched shunts don't
-            // throw off the position.
-            let next_section = section_after_marker(line, raw_rev);
-            skipped_section_name =
-                introduced_section_name(line).filter(|_| matches!(next_section, Section::Skip));
-            section = next_section;
+            // Labels can jump over empty sections. An unlabelled zero
+            // advances by one section, including sections we do not model.
+            section_name = introduced_section_name(line).unwrap_or_else(|| {
+                let ended = ended_section_name(line);
+                // An empty system-wide block can precede the first bus.
+                let current = if raw_rev >= 34
+                    && buses.is_empty()
+                    && !saw_bus_marker
+                    && matches!(section, Section::Bus)
+                {
+                    "SYSTEM-WIDE"
+                } else {
+                    &section_name
+                };
+                following_section(ended.as_deref().unwrap_or(current), raw_rev).to_owned()
+            });
+            section = section_from_name(&section_name);
             saw_bus_marker |= matches!(section, Section::Bus);
             continue;
         }
@@ -3728,6 +3736,7 @@ fn parse_psse_source_inner(
                 // The v34+ system-wide block precedes the bus data; capture its
                 // solver keyword lines (this is the first one that triggered).
                 section = Section::SystemWide;
+                "SYSTEM-WIDE".clone_into(&mut section_name);
                 parse_solver_line(&f, &mut solver, warnings);
             }
             Section::Bus => {
@@ -3976,24 +3985,25 @@ fn parse_psse_source_inner(
             }
             Section::Facts => {
                 let index = static_var_compensators.len();
-                match read_shunt_facts(&f, raw_rev, &bus_base_kv, warnings)? {
-                    Some((svc, node)) => {
-                        static_var_compensators.push(svc);
-                        if node != 0 {
-                            regulating_nodes.push(PendingRegulatingNode {
-                                target: RegulatingNodeTarget::StaticVarCompensator(index),
-                                node,
-                            });
-                        }
+                if let Some((svc, node)) = read_shunt_facts(&f, raw_rev, &bus_base_kv, warnings)? {
+                    static_var_compensators.push(svc);
+                    if node != 0 {
+                        regulating_nodes.push(PendingRegulatingNode {
+                            target: RegulatingNodeTarget::StaticVarCompensator(index),
+                            node,
+                        });
                     }
-                    None => series_facts += 1,
                 }
             }
             Section::SystemWide => parse_solver_line(&f, &mut solver, warnings),
             Section::Skip => {
-                if let Some(name) = skipped_section_name.as_ref() {
-                    *unmodeled_sections.entry(name.clone()).or_default() += 1;
+                if section_name.is_empty() {
+                    return Err(Error::FormatRead {
+                        format: FMT,
+                        message: "cannot determine the section of a populated PSS/E record".into(),
+                    });
                 }
+                *unmodeled_sections.entry(section_name.clone()).or_default() += 1;
             }
         }
     }
@@ -4011,15 +4021,6 @@ fn parse_psse_source_inner(
         &mut transformers_3w,
         warnings,
     );
-    if series_facts > 0 {
-        warnings.push(
-            &codes::READ_PSSE_SECTION_UNSUPPORTED,
-            format!(
-                "PSS/E FACTS DEVICE section: {series_facts} series device record(s) (J nonzero) are not modeled: {}",
-                unmodeled_retention(raw_rev)
-            ),
-        );
-    }
 
     let mut net = BalancedNetwork::from_tables(BalancedNetworkTables {
         name,
@@ -4075,39 +4076,42 @@ enum Section {
     Skip,
 }
 
-/// The section a terminator introduces. Sections we don't model map to
-/// [`Section::Skip`]. Case-insensitive on the marker text, so the number of
-/// skipped sections between the modeled ones doesn't matter.
-fn section_after_marker(line: &str, rev: u32) -> Section {
-    if let Some(name) = introduced_section_name(line) {
-        return section_from_name(&name);
-    }
-
-    // Older RAW writers commonly label only the section that ended. Follow
-    // the published record order instead of discarding every later section.
-    match ended_section_name(line).as_deref() {
-        Some("SYSTEM-WIDE") => Section::Bus,
-        Some("BUS") => Section::Load,
-        Some("LOAD") => Section::FixedShunt,
-        Some("FIXED SHUNT" | "FIXED BUS SHUNT") => Section::Generator,
-        Some("GENERATOR" | "GEN") => Section::Branch,
-        Some("BRANCH" | "NON TRANSFORMER BRANCH" | "NON-TRANSFORMER BRANCH") => {
+/// The successor of a section in the revision's record order. Keep names
+/// for skipped sections too. An unknown predecessor needs a new label
+/// before any more data can be interpreted safely.
+fn following_section(name: &str, rev: u32) -> &'static str {
+    match name {
+        "SYSTEM-WIDE" => "BUS",
+        "BUS" => "LOAD",
+        "LOAD" => "FIXED SHUNT",
+        "FIXED SHUNT" | "FIXED BUS SHUNT" => "GENERATOR",
+        "GENERATOR" | "GEN" => "BRANCH",
+        "BRANCH" | "NON TRANSFORMER BRANCH" | "NON-TRANSFORMER BRANCH" => {
             if rev >= 34 {
-                Section::SystemSwitch
+                "SYSTEM SWITCHING DEVICE"
             } else {
-                Section::Transformer
+                "TRANSFORMER"
             }
         }
-        Some("SYSTEM SWITCHING DEVICE") => Section::Transformer,
-        Some("TRANSFORMER" | "TRANSFORMER BRANCH") => Section::Area,
-        Some("AREA" | "AREA INTERCHANGE") => Section::TwoTerminalDc,
-        Some("TWO-TERMINAL DC" | "TWO TERMINAL DC" | "2-TERMINAL DC" | "2 TERMINAL DC") => {
-            Section::VscDc
-        }
-        Some("VSC DC LINE" | "VOLTAGE SOURCE CONVERTER") => Section::ImpedanceCorrection,
-        Some("OWNER") => Section::Facts,
-        Some("FACTS DEVICE" | "FACTS CONTROL DEVICE") => Section::SwitchedShunt,
-        _ => Section::Skip,
+        "SYSTEM SWITCHING DEVICE" => "TRANSFORMER",
+        "TRANSFORMER" | "TRANSFORMER BRANCH" => "AREA",
+        "AREA" | "AREA INTERCHANGE" => "TWO-TERMINAL DC",
+        "TWO-TERMINAL DC" | "TWO TERMINAL DC" | "2-TERMINAL DC" | "2 TERMINAL DC" => "VSC DC LINE",
+        "VSC DC LINE" | "VSC DC" | "VOLTAGE SOURCE CONVERTER" => "IMPEDANCE CORRECTION",
+        "IMPEDANCE CORRECTION" | "TRANSFORMER IMPEDANCE CORRECTION" => "MULTI-TERMINAL DC",
+        "MULTI-TERMINAL DC" | "MULTI TERMINAL DC" => "MULTI-SECTION LINE",
+        "MULTI-SECTION LINE" | "MULTI SECTION LINE" => "ZONE",
+        "ZONE" => "INTER-AREA TRANSFER",
+        "INTER-AREA TRANSFER" | "INTER AREA TRANSFER" => "OWNER",
+        "OWNER" => "FACTS DEVICE",
+        "FACTS DEVICE" | "FACTS CONTROL DEVICE" | "FACTS" => "SWITCHED SHUNT",
+        "SWITCHED SHUNT" => "GNE DEVICE",
+        "GNE DEVICE" => "INDUCTION MACHINE",
+        // Nested substation records are decoded in the connectivity pass.
+        "SUBSTATION NODE" => "SUBSTATION SWITCHING DEVICE",
+        "SUBSTATION SWITCHING DEVICE" => "SUBSTATION EQUIPMENT TERMINAL",
+        "SUBSTATION EQUIPMENT TERMINAL" | "SUBSTATION TERMINAL" => "SUBSTATION",
+        _ => "",
     }
 }
 
@@ -4115,12 +4119,12 @@ fn section_from_name(name: &str) -> Section {
     match name {
         "BUS" => Section::Bus,
         "LOAD" => Section::Load,
-        "FIXED SHUNT" => Section::FixedShunt,
+        "FIXED SHUNT" | "FIXED BUS SHUNT" => Section::FixedShunt,
         "SWITCHED SHUNT" => Section::SwitchedShunt,
         "GENERATOR" | "GEN" => Section::Generator,
-        "BRANCH" => Section::Branch,
+        "BRANCH" | "NON TRANSFORMER BRANCH" | "NON-TRANSFORMER BRANCH" => Section::Branch,
         "SYSTEM SWITCHING DEVICE" => Section::SystemSwitch,
-        "TRANSFORMER" => Section::Transformer,
+        "TRANSFORMER" | "TRANSFORMER BRANCH" => Section::Transformer,
         "TWO-TERMINAL DC" | "TWO TERMINAL DC" | "2-TERMINAL DC" | "2 TERMINAL DC" => {
             Section::TwoTerminalDc
         }
@@ -4132,9 +4136,10 @@ fn section_from_name(name: &str) -> Section {
     }
 }
 
-/// A record line's first field is `0` (the section terminator).
-fn is_terminator(line: &str) -> bool {
-    fields(line).first().map(Cow::as_ref) == Some("0")
+/// A section terminator starts with an unquoted zero. A quoted '0'
+/// can be a device name, which the field decoder would also return as 0.
+pub(super) fn is_terminator(line: &str) -> bool {
+    line.trim_start().starts_with('0') && fields(line).first().map(Cow::as_ref) == Some("0")
 }
 
 /// The lines of the RAW text, each with the byte offset of its first
@@ -4538,7 +4543,7 @@ fn ended_section_name(line: &str) -> Option<String> {
 
 /// Warn about non-empty PSS/E sections the reader does not model
 /// (multi-terminal DC, substation/node, multi-section line, induction machine,
-/// series FACTS, GNE, owner/zone, ...). Counts come from the parser
+/// GNE, owner/zone, ...). Counts come from the parser
 /// pass itself, so bare `0` terminators and malformed continuation boundaries are
 /// classified the same way as the records that get skipped. No emission target
 /// names revision 32, so a revision 32 source is never written back as its own
@@ -5480,6 +5485,47 @@ fn facts_regulated_bus(extras: &Extras) -> Option<BusId> {
         .map(BusId)
 }
 
+/// Series devices have no typed element. Keep each source key in its
+/// own diagnostic. RAW has a byte span, RAWX has a zero-based table row.
+pub(super) fn series_facts_diagnostic(
+    name: &str,
+    i: usize,
+    j: usize,
+    rev: u32,
+    rawx_row: Option<usize>,
+) -> crate::Diagnostic {
+    let mut details = serde_json::Map::new();
+    details.insert("name".into(), Value::from(name));
+    details.insert("ibus".into(), Value::from(i));
+    details.insert("jbus".into(), Value::from(j));
+    let retention = if let Some(row) = rawx_row {
+        details.insert("row".into(), Value::from(row));
+        "preserved only in a same-format RAWX echo, dropped on any other write"
+    } else {
+        unmodeled_retention(rev)
+    };
+    crate::Diagnostic::of(
+        &codes::READ_PSSE_SECTION_UNSUPPORTED,
+        format!("PSS/E FACTS DEVICE section: series device {name:?} (I={i}, J={j}) is not modeled: {retention}"),
+    )
+    .with_details(details)
+    .expect("four fixed FACTS detail keys fit the diagnostic bounds")
+}
+
+/// J distinguishes a shunt from a series device. Its absence cannot
+/// establish that the device is connected to ground.
+fn facts_buses(f: &[Cow<'_, str>], name: &str) -> Result<(BusId, usize)> {
+    if f.get(2).is_none_or(|j| j.trim().is_empty()) {
+        return Err(Error::FormatRead {
+            format: FMT,
+            message: format!("PSS/E FACTS device {name:?} is missing J (use 0 for a shunt)"),
+        });
+    }
+    let bus = BusId(id_at(f, 1, 0)?);
+    let j = id_at(f, 2, 0)?;
+    Ok((bus, j))
+}
+
 /// Read a FACTS device record. A shunt device (`J = 0`) becomes a
 /// [`StaticVarCompensator`] with its regulating node, or `None` for a series
 /// device, which the model has no element for.
@@ -5500,11 +5546,12 @@ fn read_shunt_facts(
     // NAME, I, J, MODE, PDES, QDES, VSET, SHMX, TRMX, VTMN, VTMX, VSMX, IMX,
     // LINX, RMPCT, OWNER, SET1, SET2, VSREF, then REMOT and MNAME before
     // revision 34 (which appends NREG), then FCREG, NREG, MNAME in 35.
-    if id_at(f, 2, 0)? != 0 {
+    let name = f.first().map_or("", |name| name.trim());
+    let (bus, j) = facts_buses(f, name)?;
+    if j != 0 {
+        warnings.record(series_facts_diagnostic(name, bus.0, j, raw_rev, None));
         return Ok(None);
     }
-    let bus = BusId(id_at(f, 1, 0)?);
-    let name = f.first().map_or("", |name| name.trim());
     let kv = bus_base_kv.get(&bus).copied().unwrap_or(0.0);
     let kv = if kv.is_finite() && kv > 0.0 {
         kv
@@ -12498,7 +12545,7 @@ Q
             lines
                 .iter()
                 .any(|line| line.contains("READ.PSSE.SECTION_UNSUPPORTED")
-                    && line.contains("1 series device record(s)")),
+                    && line.contains("series device \"SERIES 1\" (I=2, J=3)")),
             "{lines:?}"
         );
 

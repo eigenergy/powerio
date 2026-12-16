@@ -449,15 +449,35 @@ pub(super) fn parse_rawx_source(
     raw.push_str("0 / END OF ZONE DATA, BEGIN INTER-AREA TRANSFER DATA\n");
     raw.push_str("0 / END OF INTER-AREA TRANSFER DATA, BEGIN OWNER DATA\n");
     raw.push_str("0 / END OF OWNER DATA, BEGIN FACTS DEVICE DATA\n");
-    append_simple_table(
-        network,
-        "facts",
-        FACTS_FIELDS,
-        &["name", "mname"],
-        &mut raw,
-        warnings,
-        &mut substituted_strings,
-    )?;
+    if let Some(table) = Table::parse(network, "facts")? {
+        table.warn_unknown_fields(FACTS_FIELDS, warnings);
+        for (index, row) in table.rows.iter().enumerate() {
+            // Record a series key before adapting a name to RAW quoting.
+            // Keep validating all columns even for omitted devices.
+            let mut substitutions = 0;
+            let line = record_line(
+                &table,
+                row,
+                FACTS_FIELDS,
+                &["name", "mname"],
+                &mut substitutions,
+            )?;
+            let j = table_bus(&table, row, "jbus")?;
+            if j == 0 {
+                substituted_strings += substitutions;
+                raw.push_str(&line);
+                raw.push('\n');
+            } else {
+                warnings.record(super::psse::series_facts_diagnostic(
+                    &table_text(&table, row, "name", "")?,
+                    table_bus(&table, row, "ibus")?,
+                    j,
+                    35,
+                    Some(index),
+                ));
+            }
+        }
+    }
     raw.push_str("0 / END OF FACTS DEVICE DATA, BEGIN SWITCHED SHUNT DATA\n");
     append_simple_table(
         network,
@@ -1879,7 +1899,7 @@ pub(super) fn read_raw_detailed_connectivity(
         if line.is_empty() || line.starts_with('@') || line.starts_with('/') {
             continue;
         }
-        if super::psse::fields(line).first().map(AsRef::as_ref) == Some("0") {
+        if super::psse::is_terminator(line) {
             let upper = line.to_ascii_uppercase();
             if upper.contains("END OF SUBSTATION NODE DATA") {
                 stage = Stage::Switch;
@@ -2305,7 +2325,7 @@ fn split_raw(raw: &str) -> Result<SplitRaw> {
 }
 
 fn section_after_marker(line: &str) -> Option<String> {
-    if super::psse::fields(line).first().map(AsRef::as_ref) != Some("0") {
+    if !super::psse::is_terminator(line) {
         return None;
     }
     let upper = line.to_ascii_uppercase();
