@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 use powerio_core::{Error, FormatId, IntoSource, PioModule};
 use serde::{Deserialize, Serialize};
 
+mod matgas;
+pub use matgas::read_matgas;
+
 pub const FORMAT: &str = "powerio-gas-v1";
 
 powerio_core::diagnostic_codes! {
