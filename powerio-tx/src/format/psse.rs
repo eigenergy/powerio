@@ -3685,6 +3685,12 @@ fn parse_psse_source_inner(
     let mut section = Section::Bus;
     let mut saw_bus_marker = false;
     let mut section_name = String::from("BUS");
+    // The substation pass needs the original equipment records. Remember
+    // the boundaries identified here, including bare zeros, so it need not
+    // guess them a second time or treat a continuation as a section break.
+    let mut section_start = lines.offset;
+    let mut equipment = Vec::new();
+    let mut substations = None;
     while let Some((start, raw)) = lines.next_line() {
         let line = raw.trim();
         if line.is_empty() {
@@ -3698,6 +3704,13 @@ fn parse_psse_source_inner(
         }
         if is_terminator(line) {
             warnings.leave_record();
+            if raw_rev >= 34
+                && start > section_start
+                && let Some(name) = section.equipment_table()
+            {
+                equipment.push((name, &source[section_start..start]));
+            }
+            section_start = lines.offset;
             // Labels can jump over empty sections. An unlabelled zero
             // advances by one section, including sections we do not model.
             section_name = introduced_section_name(line).unwrap_or_else(|| {
@@ -3984,19 +3997,22 @@ fn parse_psse_source_inner(
                 }
             }
             Section::Facts => {
-                // A missing J cannot distinguish a shunt from a series device.
-                if f.get(2).is_none_or(|j| j.trim().is_empty()) {
-                    let name = f.first().map_or("", |name| name.trim());
-                    let number = source[..start].lines().count() + 1;
-                    return Err(Error::FormatRead {
-                        format: FMT,
-                        message: format!(
-                            "PSS/E FACTS device {name:?} is missing J at line {number} (use 0 for a shunt)"
-                        ),
-                    });
-                }
+                let name = f.first().map_or("", |value| value.trim());
+                let terminals = facts_terminals(
+                    f.get(1).map_or("", Cow::as_ref),
+                    f.get(2).map_or("", Cow::as_ref),
+                )
+                .map_err(|problem| Error::FormatRead {
+                    format: FMT,
+                    message: format!(
+                        "PSS/E FACTS device {name:?} {problem} at line {} (use 0 for a shunt)",
+                        source[..start].lines().count() + 1
+                    ),
+                })?;
                 let index = static_var_compensators.len();
-                if let Some((svc, node)) = read_shunt_facts(&f, raw_rev, &bus_base_kv, warnings)? {
+                if let Some((svc, node)) =
+                    read_shunt_facts(&f, terminals, raw_rev, &bus_base_kv, warnings)?
+                {
                     static_var_compensators.push(svc);
                     if node != 0 {
                         regulating_nodes.push(PendingRegulatingNode {
@@ -4007,6 +4023,11 @@ fn parse_psse_source_inner(
                 }
             }
             Section::SystemWide => parse_solver_line(&f, &mut solver, warnings),
+            Section::Skip if raw_rev >= 34 && section_name == "SUBSTATION" => {
+                // Each header opens a nested block of nodes, switches and terminals.
+                substations.get_or_insert(&source[start..]);
+                "SUBSTATION NODE".clone_into(&mut section_name);
+            }
             Section::Skip => {
                 if section_name.is_empty() {
                     return Err(Error::FormatRead {
@@ -4057,8 +4078,8 @@ fn parse_psse_source_inner(
         source_format: SourceFormat::Psse,
     });
     attach_generator_source_metadata(&mut net, generator_source_metadata)?;
-    if raw_rev >= 34 {
-        super::rawx::read_raw_detailed_connectivity(source, &mut net, warnings)?;
+    if let Some(records) = substations {
+        super::rawx::read_raw_detailed_connectivity(records, &equipment, &mut net, warnings)?;
     }
     if !defer_regulating_nodes {
         apply_pending_regulating_nodes(&mut net, &regulating_nodes, warnings);
@@ -4085,6 +4106,24 @@ enum Section {
     Facts,
     SystemWide,
     Skip,
+}
+
+impl Section {
+    /// Canonical RAW section keys used to resolve substation terminals.
+    fn equipment_table(self) -> Option<&'static str> {
+        match self {
+            Self::Bus => Some("BUS"),
+            Self::Load => Some("LOAD"),
+            Self::FixedShunt => Some("FIXED SHUNT"),
+            Self::SwitchedShunt => Some("SWITCHED SHUNT"),
+            Self::Generator => Some("GENERATOR"),
+            Self::Branch => Some("BRANCH"),
+            Self::Transformer => Some("TRANSFORMER"),
+            Self::TwoTerminalDc => Some("TWO-TERMINAL DC"),
+            Self::Facts => Some("FACTS DEVICE"),
+            _ => None,
+        }
+    }
 }
 
 /// The successor of a section in the revision's record order. Keep names
@@ -4117,7 +4156,8 @@ fn following_section(name: &str, rev: u32) -> &'static str {
         "OWNER" => "FACTS DEVICE",
         "FACTS DEVICE" | "FACTS CONTROL DEVICE" | "FACTS" => "SWITCHED SHUNT",
         "SWITCHED SHUNT" => "GNE DEVICE",
-        "GNE DEVICE" => "INDUCTION MACHINE",
+        "GNE DEVICE" | "GNE" => "INDUCTION MACHINE",
+        "INDUCTION MACHINE" if rev >= 34 => "SUBSTATION",
         // Nested substation records are decoded in the connectivity pass.
         "SUBSTATION NODE" => "SUBSTATION SWITCHING DEVICE",
         "SUBSTATION SWITCHING DEVICE" => "SUBSTATION EQUIPMENT TERMINAL",
@@ -5496,6 +5536,28 @@ fn facts_regulated_bus(extras: &Extras) -> Option<BusId> {
         .map(BusId)
 }
 
+/// Both terminals must be stated, even for devices the reader will omit.
+/// Accept integer-valued decimals, but never truncate a series bus to zero.
+pub(super) fn facts_terminals(i: &str, j: &str) -> std::result::Result<(usize, usize), String> {
+    let terminal = |label: &str, value: &str| {
+        if value.trim().is_empty() {
+            return Err(format!("is missing {label}"));
+        }
+        let number = value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.fract() == 0.0)
+            .ok_or_else(|| format!("has invalid {label} {value:?}"))?;
+        crate::format::id_from_f64(number, label)
+    };
+    let ibus = terminal("I", i)?;
+    if ibus == 0 {
+        return Err("has zero bus I".into());
+    }
+    Ok((ibus, terminal("J", j)?))
+}
+
 /// Series devices have no typed element. Keep each source key in its
 /// own diagnostic. RAW has a byte span, RAWX has a zero-based table row.
 pub(super) fn series_facts_diagnostic(
@@ -5536,6 +5598,7 @@ pub(super) fn series_facts_diagnostic(
 #[allow(clippy::float_cmp)] // exact: a retained field is restated only when it maps to the typed value
 fn read_shunt_facts(
     f: &[Cow<'_, str>],
+    (i, j): (usize, usize),
     raw_rev: u32,
     bus_base_kv: &BTreeMap<BusId, f64>,
     warnings: &mut Diagnostics,
@@ -5544,10 +5607,9 @@ fn read_shunt_facts(
     // LINX, RMPCT, OWNER, SET1, SET2, VSREF, then REMOT and MNAME before
     // revision 34 (which appends NREG), then FCREG, NREG, MNAME in 35.
     let name = f.first().map_or("", |name| name.trim());
-    let bus = BusId(id_at(f, 1, 0)?);
-    let j = id_at(f, 2, 0)?;
+    let bus = BusId(i);
     if j != 0 {
-        warnings.record(series_facts_diagnostic(name, bus.0, j, raw_rev, None));
+        warnings.record(series_facts_diagnostic(name, i, j, raw_rev, None));
         return Ok(None);
     }
     let kv = bus_base_kv.get(&bus).copied().unwrap_or(0.0);

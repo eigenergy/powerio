@@ -452,13 +452,16 @@ pub(super) fn parse_rawx_source(
     if let Some(table) = Table::parse(network, "facts")? {
         table.warn_unknown_fields(FACTS_FIELDS, warnings);
         for (index, row) in table.rows.iter().enumerate() {
-            // A generated RAW line would point outside the original table.
-            if matches!(table.value(row, "jbus"), None | Some(Value::Null)) {
-                let name = table_text(&table, row, "name", "")?;
-                return Err(malformed(format!(
-                    "PSS/E FACTS device {name:?} is missing J at RAWX row {index} (use 0 for a shunt)"
-                )));
-            }
+            // Validate the original row before adapting its fields to RAW.
+            let text = |field| {
+                table_text(&table, row, field, "")
+                    .map_err(|error| malformed(format!("{error} at RAWX row {index}")))
+            };
+            let name = text("name")?;
+            let (i, j) = super::psse::facts_terminals(&text("ibus")?, &text("jbus")?)
+                .map_err(|problem| malformed(format!(
+                    "PSS/E FACTS device {name:?} {problem} at RAWX row {index} (use 0 for a shunt)"
+                )))?;
             // Record a series key before adapting a name to RAW quoting.
             // Keep validating all columns even for omitted devices.
             let mut substitutions = 0;
@@ -468,16 +471,16 @@ pub(super) fn parse_rawx_source(
                 FACTS_FIELDS,
                 &["name", "mname"],
                 &mut substitutions,
-            )?;
-            let j = table_bus(&table, row, "jbus")?;
+            )
+            .map_err(|error| malformed(format!("{error} at RAWX row {index}")))?;
             if j == 0 {
                 substituted_strings += substitutions;
                 raw.push_str(&line);
                 raw.push('\n');
             } else {
                 warnings.record(super::psse::series_facts_diagnostic(
-                    &table_text(&table, row, "name", "")?,
-                    table_bus(&table, row, "ibus")?,
+                    &name,
+                    i,
                     j,
                     35,
                     Some(index),
@@ -1874,7 +1877,8 @@ fn read_detailed_connectivity(
 /// attach the same detailed connectivity produced by the RAWX tables.
 #[allow(clippy::too_many_lines)]
 pub(super) fn read_raw_detailed_connectivity(
-    source: &str,
+    records: &str,
+    equipment: &[(&str, &str)],
     parsed: &mut BalancedNetwork,
     warnings: &mut Diagnostics,
 ) -> Result<bool> {
@@ -1886,14 +1890,6 @@ pub(super) fn read_raw_detailed_connectivity(
         Terminal,
     }
 
-    let lines = source.lines().collect::<Vec<_>>();
-    let Some(start) = lines
-        .iter()
-        .position(|line| section_after_marker(line.trim()).as_deref() == Some("SUBSTATION"))
-    else {
-        return Ok(false);
-    };
-
     let mut substation_rows = Vec::new();
     let mut node_rows = Vec::new();
     let mut switch_rows = Vec::new();
@@ -1901,24 +1897,42 @@ pub(super) fn read_raw_detailed_connectivity(
     let mut current_substation = None;
     let mut stage = Stage::Substation;
 
-    for raw_line in &lines[start + 1..] {
+    for raw_line in records.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('@') || line.starts_with('/') {
             continue;
         }
+        if line.eq_ignore_ascii_case("q") {
+            break;
+        }
         if super::psse::is_terminator(line) {
             let upper = line.to_ascii_uppercase();
-            if upper.contains("END OF SUBSTATION NODE DATA") {
-                stage = Stage::Switch;
-            } else if upper.contains("END OF SUBSTATION SWITCHING DEVICE DATA") {
-                stage = Stage::Terminal;
+            if upper.contains("END OF SUBSTATION DATA") {
+                break;
+            }
+            // Explicit transitions can skip an empty block. A bare zero
+            // always advances one step within this substation.
+            stage = if upper.contains("BEGIN SUBSTATION EQUIPMENT TERMINAL DATA")
+                || upper.contains("BEGIN SUBSTATION TERMINAL DATA")
+                || upper.contains("END OF SUBSTATION SWITCHING DEVICE DATA")
+            {
+                Stage::Terminal
+            } else if upper.contains("END OF SUBSTATION NODE DATA") {
+                Stage::Switch
             } else if upper.contains("END OF SUBSTATION EQUIPMENT TERMINAL DATA")
                 || upper.contains("END OF SUBSTATION TERMINAL DATA")
             {
-                stage = Stage::Substation;
+                Stage::Substation
+            } else {
+                match stage {
+                    Stage::Substation => break,
+                    Stage::Node => Stage::Switch,
+                    Stage::Switch => Stage::Terminal,
+                    Stage::Terminal => Stage::Substation,
+                }
+            };
+            if matches!(stage, Stage::Substation) {
                 current_substation = None;
-            } else if upper.contains("END OF SUBSTATION DATA") {
-                break;
             }
             continue;
         }
@@ -1998,7 +2012,16 @@ pub(super) fn read_raw_detailed_connectivity(
         return Ok(false);
     }
 
-    let (_, _, sections) = split_raw(source)?;
+    let mut sections = RawSections::new();
+    for &(name, block) in equipment {
+        sections.entry(name.to_owned()).or_default().extend(
+            block
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with(['@', '/']))
+                .map(str::to_owned),
+        );
+    }
     let mut network = Map::new();
     add_simple_output_table(&mut network, "bus", BUS_FIELDS, &["name"], &sections);
     add_simple_output_table(

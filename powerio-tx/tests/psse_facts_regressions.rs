@@ -884,3 +884,88 @@ fn matpower_reports_the_loss_of_shunt_facts_even_when_out_of_service() {
         );
     }
 }
+
+#[test]
+fn bare_markers_retain_the_powsybl_revision_32_equipment() {
+    let raw = include_str!("../../tests/data/psse/ExampleVersion32_exported.raw")
+        .lines()
+        .map(|line| {
+            if line.starts_with("0 / END OF") {
+                "0"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = helpers::parse_str(&raw, "psse").unwrap();
+    let net = &parsed.network;
+    assert_eq!(net.loads().len(), 2);
+    assert!((net.loads().iter().map(|load| load.p).sum::<f64>() - 23.631).abs() < 1e-10);
+    assert_eq!(net.generators().len(), 1);
+    assert_eq!(net.branches().len(), 8);
+    assert_eq!(net.shunts().len(), 2);
+}
+
+#[test]
+fn bare_markers_keep_substation_terminals_linked_to_their_equipment() {
+    for rev in [34, 35] {
+        let raw = raw_case(
+            rev,
+            "0\n2,'L1',1,1,1,42,13\n0 / BEGIN OWNER DATA\n0\n\
+             'F1',1,0,1,0,0,1,50\n0\n0\n0\n0\n\
+             1,'SUB',0,0,0\n1,'REMOTE',2,1,1,0\n2,'LOCAL',1,1,1,0\n\
+             0\n0\n2,1,'L','L1'\n1,2,'A','F1'\n0",
+        );
+        let parsed = helpers::parse_str(&raw, "psse").unwrap();
+        let detail = parsed.network.detailed_connectivity().as_deref().unwrap();
+        assert_eq!(detail.substations.len(), 1);
+        assert_eq!(detail.connectivity_nodes.len(), 2);
+        assert_eq!(detail.terminals.len(), 2);
+    }
+}
+
+#[test]
+fn matpower_distinguishes_compensators_on_the_same_bus() {
+    let raw = raw_case(
+        35,
+        "0 / BEGIN FACTS DEVICE DATA\n'F1',2,0,1,0,0,1,45\n'F2',2,0,0,0,0,1,35",
+    );
+    let parsed = helpers::parse_str(&raw, "psse").unwrap();
+    let converted = parsed.emit(TargetFormat::Matpower).unwrap();
+    for name in ["F1", "F2"] {
+        assert_eq!(
+            converted
+                .diagnostics
+                .iter()
+                .filter(|d| d.code() == "EMIT.MATPOWER.RECORD_DROPPED"
+                    && d.message().contains("static var compensator at bus 2")
+                    && d.message().contains(name))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn missing_or_invalid_facts_buses_identify_the_input_record() {
+    for fields in ["'Bad',,2", "'Bad',1,-1", "'Bad',1,0.5", "'Bad',1,nan"] {
+        let raw = raw_case(35, &format!("0 / BEGIN FACTS DATA\n'S',1,2\n{fields}"));
+        let error = helpers::parse_str(&raw, "psse").unwrap_err();
+        assert!(error.to_string().contains("line 8"), "{error}");
+    }
+    for (i, j) in [
+        (json!(null), json!(2)),
+        (json!(1), json!(" ")),
+        (json!(1), json!(-1)),
+        (json!(1), json!(0.5)),
+        (json!(1), json!("NaN")),
+    ] {
+        let mut doc = source();
+        doc["network"]["facts"] =
+            json!({"fields":["name","ibus","jbus"], "data":[["S",1,2],["Bad",i,j]]});
+        let error = helpers::parse_str(&doc.to_string(), "rawx").unwrap_err();
+        assert!(error.to_string().contains("RAWX row 1"), "{error}");
+        assert_eq!(error.diagnostics()[0].spans(), []);
+    }
+}
