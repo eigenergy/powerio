@@ -834,3 +834,33 @@ fn a_quoted_zero_is_a_facts_name() {
         "0"
     );
 }
+
+#[test]
+fn matpower_reports_the_loss_of_shunt_facts_even_when_out_of_service() {
+    for mode in [0, 1] {
+        let raw = raw_case(
+            35,
+            &format!("0 / BEGIN FACTS DEVICE DATA\n'V',2,0,{mode},0,0,1.02,45"),
+        );
+        let parsed = helpers::parse_str(&raw, "psse").unwrap();
+        assert_eq!(parsed.network.static_var_compensators().len(), 1);
+        let converted = parsed.emit(TargetFormat::Matpower).unwrap();
+        let losses = converted
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code() == "EMIT.MATPOWER.RECORD_DROPPED"
+                    && d.message().contains("static var compensator at bus 2")
+            })
+            .count();
+        assert_eq!(losses, 1, "mode {mode}: {:?}", converted.diagnostics);
+        let echoed = parsed.emit(TargetFormat::Psse { rev: 35 }).unwrap();
+        assert_eq!(echoed.text, raw);
+        assert!(
+            echoed
+                .diagnostics
+                .iter()
+                .all(|d| d.code() != "EMIT.MATPOWER.RECORD_DROPPED")
+        );
+    }
+}

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- MATPOWER export reports each omitted static var compensator with
+  `EMIT.MATPOWER.RECORD_DROPPED` and the device bus.
+
 - The PSS/E reader follows the section order after a bare zero in RAW files.
   RAW and RAWX now reject a missing FACTS bus J and identify each unsupported
   series device by name and buses.
