@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- BMOPF export keeps three-phase delta–delta transformers as two `DELTA`
+  windings in `n_winding`, preserving the connection between buses (#993).
+
 ## 0.12.6
 
 - The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` when
