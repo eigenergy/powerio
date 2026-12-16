@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add the `powerio-gas` crate with typed transmission-network data and
+  interval schedules, using SI units and explicit signed link orientation.
+
 ## 0.12.6
 
 - The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` when

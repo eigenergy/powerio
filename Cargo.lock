@@ -2487,6 +2487,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "powerio-gas"
+version = "0.12.6"
+dependencies = [
+ "powerio-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "powerio-matrix"
 version = "0.12.6"
 dependencies = [
