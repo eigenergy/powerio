@@ -2,6 +2,9 @@
 
 ## 0.12.7
 
+- The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
+  Files selected immediately after Clear all stay in the new batch.
+
 - BMOPF export keeps three-phase delta–delta transformers as two `DELTA`
   windings in `n_winding`, preserving the connection between buses (#993).
 
