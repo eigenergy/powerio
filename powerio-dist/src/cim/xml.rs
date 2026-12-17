@@ -96,8 +96,9 @@ pub(crate) fn is_cim_namespace(uri: &str) -> bool {
 
 /// A property/class name with its namespace collapsed to the conventional
 /// prefix: bare for `cim`, `rdf:`/`md:` for those, `entsoe:`/`eu:` for the
-/// extension namespaces (matched on their URI, not the file's chosen prefix
-/// letters), `<last-uri-segment>:` for anything else (vendor extensions).
+/// extension namespaces and `sedms:` for the Schneider Electric ADMS one
+/// (matched on their URI, not the file's chosen prefix letters),
+/// `<last-uri-segment>:` for anything else (vendor extensions).
 fn prefixed_name(
     resolve: &ResolveResult,
     local: &str,
@@ -117,6 +118,8 @@ fn prefixed_name(
                 format!("entsoe:{local}")
             } else if uri.contains("CIM100-European") {
                 format!("eu:{local}")
+            } else if uri == "http://www.schneider-electric-dms.com/CIM16v33/2017/extension" {
+                format!("sedms:{local}")
             } else if uri == RDF_NS {
                 format!("rdf:{local}")
             } else {
@@ -125,7 +128,12 @@ fn prefixed_name(
                     .rsplit(['/', '#'])
                     .next()
                     .unwrap_or("x");
-                format!("{tag}:{local}")
+                // Only the known URI may yield the reader's reserved sedms: keys.
+                if tag.split(':').next() == Some("sedms") {
+                    format!("vendor:{tag}:{local}")
+                } else {
+                    format!("{tag}:{local}")
+                }
             }
         }
         _ => local.to_owned(),

@@ -29,12 +29,14 @@ use super::{
 use crate::diagnostics::{Diagnostic, DiagnosticInfo, codes as C};
 use crate::geo::{CoordinateSpace, DistCoordsKind, DistGeoMeta, DistLocation};
 use crate::model::{
-    ConductorMatrix, Configuration, DistBus, DistLine, DistLineCode, DistLoad, DistShunt,
-    DistSourceFormat, DistSwitch, DistTransformer, DistWinding, DistWindingConn,
-    MulticonductorNetwork, MulticonductorNetworkTables, VoltageSource,
+    ConductorMatrix, Configuration, DistBus, DistIbr, DistLine, DistLineCode, DistLoad, DistShunt,
+    DistSourceFormat, DistSwitch, DistTransformer, DistWinding, DistWindingConn, IbrPrimeMover,
+    IbrTopology, MulticonductorNetwork, MulticonductorNetworkTables, VoltageSource,
 };
 use crate::readiness::UNRESOLVED_IMPEDANCE_KEY;
 use crate::{Error, Result};
+
+mod sedms;
 
 const FMT: &str = "distribution CIM";
 
@@ -82,12 +84,16 @@ const MAPPED_CLASSES: [&str; 23] = [
     "RatioTapChanger",
 ];
 
-/// Association roles that may hold several values: a repeated statement
+/// Properties that need every value: a repeated statement
 /// adds a value, within one document or across documents, rather than
 /// conflicting with the first.
-const MULTI_VALUED: [&str; 2] = [
+const MULTI_VALUED: [&str; 5] = [
     "Asset.PowerSystemResources",
     "ShortCircuitTest.GroundedEnds",
+    // A synthetic supply needs agreement even across separate documents.
+    "sedms:ConnectivityNode.stitchingInfo",
+    "sedms:ConnectivityNode.connectedCircuits",
+    "sedms:ConductingEquipment.ratedVoltage",
 ];
 
 /// Containment, naming, version, and base voltage classes: context the
@@ -514,6 +520,47 @@ fn three_phases() -> Vec<String> {
     vec!["1".to_owned(), "2".to_owned(), "3".to_owned()]
 }
 
+/// A wye source on `phases` with a grounded neutral (terminal 4): the line
+/// to neutral magnitude of `n` phases spaced 2π/n apart from the line to
+/// line `v_ll` (the dss convention), the first phase at `angle`.
+fn wye_source(
+    name: String,
+    bus: String,
+    phases: Vec<String>,
+    v_ll: f64,
+    angle: f64,
+) -> VoltageSource {
+    let n = phases.len();
+    let v_ln = if n >= 2 {
+        v_ll / crate::sequence::calc_polygon_chord(n)
+    } else {
+        v_ll
+    };
+    let map = with_neutral(phases, Configuration::Wye);
+    let v_magnitude = map
+        .iter()
+        .map(|t| {
+            if crate::cim::is_wire_neutral(t) {
+                0.0
+            } else {
+                v_ln
+            }
+        })
+        .collect();
+    let v_angle = map
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if crate::cim::is_wire_neutral(t) {
+                0.0
+            } else {
+                wrap_angle(angle - (i as f64) * 2.0 * PI / n as f64)
+            }
+        })
+        .collect();
+    VoltageSource::new(name, bus, map, v_magnitude, v_angle)
+}
+
 /// One diagram object: its record, the records of its usable points, and
 /// those points in order.
 struct Drawing {
@@ -609,8 +656,10 @@ fn read_documents(
     let mut store = Store::new();
     let mut namespaces = BTreeSet::new();
     let mut description = None;
+    let mut sedms = false;
     for (name, doc) in docs {
         namespaces.extend(doc.cim_namespaces.iter().cloned());
+        sedms |= sedms::uses_extension(&doc);
         if description.is_none() {
             description = doc
                 .header
@@ -645,46 +694,40 @@ fn read_documents(
     }
 
     let mut mapper = Mapper::new(&store, diags);
+    mapper.sedms = sedms;
     mapper.validate_electrical_state()?;
     let base_frequency = mapper.base_frequency();
     let (line_codes, mut lines) = mapper.lines(base_frequency);
-    let loads = mapper.loads();
+    let mut loads = mapper.loads();
     let shunts = mapper.shunts()?;
-    let switches = mapper.switches();
+    let mut switches = mapper.switches();
     let transformers = mapper.transformers()?;
-    let sources = mapper.sources();
-    let layout = mapper.layout(&mut lines);
-
-    // Each bus presents the terminals its elements connect.
-    let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut connect = |bus: &str, terminals: &[String]| {
-        used.entry(bus.to_ascii_lowercase())
-            .or_default()
-            .extend(terminals.iter().cloned());
+    let mut sources = mapper.sources();
+    let ibrs = if sedms {
+        loads.extend(mapper.usage_point_loads());
+        mapper.flexible_loads()
+    } else {
+        Vec::new()
     };
-    for line in &lines {
-        connect(&line.bus_from, &line.terminal_map_from);
-        connect(&line.bus_to, &line.terminal_map_to);
-    }
-    for switch in &switches {
-        connect(&switch.bus_from, &switch.terminal_map_from);
-        connect(&switch.bus_to, &switch.terminal_map_to);
-    }
-    for load in &loads {
-        connect(&load.bus, &load.terminal_map);
-    }
-    for shunt in &shunts {
-        connect(&shunt.bus, &shunt.terminal_map);
-    }
-    for winding in transformers.iter().flat_map(|t| &t.windings) {
-        connect(&winding.bus, &winding.terminal_map);
-    }
-    for source in &sources {
-        connect(&source.bus, &source.terminal_map);
-    }
-    let mut buses = derive_buses(&mapper.nodes, &used);
+    let mut used = terminal_usage(
+        &lines,
+        &switches,
+        &loads,
+        &ibrs,
+        &shunts,
+        &transformers,
+        &sources,
+    );
+    let busbars = if sedms {
+        mapper.add_adms_supply(&mut used, &mut switches, &mut sources)
+    } else {
+        Vec::new()
+    };
+    let layout = mapper.layout(&mut lines);
+    let mut buses = derive_buses(&mapper.nodes, &busbars, &used);
     let geo = layout.map(|layout| {
         locate_buses(&mut buses, &layout);
+        sedms::locate_busbars(&mut buses, &switches, &busbars);
         layout.meta
     });
     let name = description
@@ -703,6 +746,7 @@ fn read_documents(
         switches,
         transformers,
         loads,
+        ibrs,
         shunts,
         sources,
         ..MulticonductorNetworkTables::default()
@@ -805,13 +849,20 @@ struct Mapper<'a> {
     dropped: HashSet<String>,
     /// Objects of an otherwise unmapped class the mapping read (the feeder
     /// that names the network, the catalog entries tanks and segment ratings
-    /// come from, the diagram the layout reads).
+    /// come from, the diagram the layout reads, the usage points and service
+    /// locations loads come from).
     consumed: HashSet<String>,
     /// Transformer catalog entries read so far, by `TransformerTankInfo`
     /// mRID; `None` for one without end infos.
     catalogs: HashMap<String, Option<Rc<Catalog>>>,
     /// Core admittances a transformer read.
     core_read: HashSet<String>,
+    /// Whether the documents use the Schneider Electric ADMS extension
+    /// ([`sedms`]).
+    sedms: bool,
+    /// Service locations already resolved, so the usage points and
+    /// resources that share one report its findings once.
+    service_points: HashMap<String, Option<sedms::ServicePoint>>,
     /// Segments whose impedance was calculated from conductor properties and spacing.
     catalog_lines: usize,
 }
@@ -832,6 +883,8 @@ impl<'a> Mapper<'a> {
             consumed: HashSet::new(),
             catalogs: HashMap::new(),
             core_read: HashSet::new(),
+            sedms: false,
+            service_points: HashMap::new(),
             catalog_lines: 0,
         };
         mapper.build_wiring();
@@ -3696,7 +3749,6 @@ impl<'a> Mapper<'a> {
                 self.drop_record("EnergySource", &id, "no readable phase");
                 continue;
             }
-            let n = phases.len();
             let label = self.label(&id);
             let v_ll = self
                 .store
@@ -3714,36 +3766,13 @@ impl<'a> Mapper<'a> {
                 );
                 0.0
             });
-            // A line to line magnitude to the per terminal line to neutral
-            // magnitude of n phases spaced 2π/n apart (the dss convention).
-            let v_ln = if n >= 2 {
-                v_ll / crate::sequence::calc_polygon_chord(n)
-            } else {
-                v_ll
-            };
             let base_angle = self
                 .store
                 .f(&id, "EnergySource.voltageAngle")
                 .unwrap_or(0.0);
-            let map = with_neutral(phases, Configuration::Wye);
-            let hot = |t: &String| !crate::cim::is_wire_neutral(t);
-            let v_magnitude = map
-                .iter()
-                .map(|t| if hot(t) { v_ln } else { 0.0 })
-                .collect();
-            let v_angle = map
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    if hot(t) {
-                        wrap_angle(base_angle - (i as f64) * 2.0 * PI / n as f64)
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
             let name = self.unique_name("source", "EnergySource", &id);
-            let mut source = VoltageSource::new(name, bus, map.clone(), v_magnitude, v_angle);
+            let mut source = wye_source(name, bus, phases, v_ll, base_angle);
+            let map = source.terminal_map.clone();
             let impedance = |key: &str| self.store.f(&id, key);
             let (r1, x1) = (impedance("EnergySource.r"), impedance("EnergySource.x"));
             let (r0, x0) = (impedance("EnergySource.r0"), impedance("EnergySource.x0"));
@@ -3787,9 +3816,10 @@ impl<'a> Mapper<'a> {
     /// drawing, else the drawing of a terminal there. Without either, it
     /// takes the end of the first segment there (segment ends meet at the
     /// nodes they share), else the point of other equipment at it or of the
-    /// composite switch that holds a switch; these node locations are
-    /// derived. A drawing that places nothing stays unread and is reported
-    /// with its points. `None` when the layout places nothing.
+    /// composite switch that holds a switch, else, with the [`sedms`]
+    /// extension, the point of a service location served from it; these node
+    /// locations are derived. A drawing that places nothing stays unread and
+    /// is reported with its points. `None` when the layout places nothing.
     fn layout(&mut self, lines: &mut [DistLine]) -> Option<Layout> {
         let (diagram, crs, shape_of) = self.diagram_shapes()?;
         let mut carried: HashSet<&str> = HashSet::new();
@@ -3861,6 +3891,9 @@ impl<'a> Mapper<'a> {
                 carried.insert(id);
             }
         }
+        if self.sedms {
+            self.place_service_locations(&shape_of, &mut at_node, &mut carried);
+        }
         if carried.is_empty() {
             return None;
         }
@@ -3884,8 +3917,8 @@ impl<'a> Mapper<'a> {
     /// known to be geographic reads as longitude and latitude. A code the
     /// reader does not know is planar when a coordinate lies outside the
     /// range of degrees. Otherwise the coordinates fit either reading, so
-    /// the space stays undeclared and a finding names the code. A diagram
-    /// without a CRS is a drawing.
+    /// the space stays undeclared and a finding names the code. Without a
+    /// CRS, a [`sedms`] GIS diagram is projected and any other a drawing.
     fn coordinate_space(
         &mut self,
         diagram: &str,
@@ -3893,7 +3926,11 @@ impl<'a> Mapper<'a> {
         shape_of: &Shapes,
     ) -> CoordinateSpace {
         let Some(crs) = crs else {
-            return CoordinateSpace::Diagram { canvas: None };
+            return if self.sedms && self.sedms_gis_diagram(diagram) {
+                CoordinateSpace::Projected { crs: None }
+            } else {
+                CoordinateSpace::Diagram { canvas: None }
+            };
         };
         if GEOGRAPHIC_EPSG.contains(&crs.as_str()) {
             return CoordinateSpace::Geographic { crs: Some(crs) };
@@ -4145,31 +4182,81 @@ fn locate_buses(buses: &mut [DistBus], layout: &Layout) {
     }
 }
 
-/// Buses from the connectivity nodes, with each bus's terminals taken from
-/// the terminals the elements present there (so a wye element's grounded
-/// neutral appears on its bus). A neutral terminal reads as perfectly
-/// grounded, the wire coordinate convention shared with the dss reader.
+/// The terminals each bus presents: the ones its elements connect, by lower
+/// case bus id.
+fn terminal_usage(
+    lines: &[DistLine],
+    switches: &[DistSwitch],
+    loads: &[DistLoad],
+    ibrs: &[DistIbr],
+    shunts: &[DistShunt],
+    transformers: &[DistTransformer],
+    sources: &[VoltageSource],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut connect = |bus: &str, terminals: &[String]| {
+        used.entry(bus.to_ascii_lowercase())
+            .or_default()
+            .extend(terminals.iter().cloned());
+    };
+    for line in lines {
+        connect(&line.bus_from, &line.terminal_map_from);
+        connect(&line.bus_to, &line.terminal_map_to);
+    }
+    for switch in switches {
+        connect(&switch.bus_from, &switch.terminal_map_from);
+        connect(&switch.bus_to, &switch.terminal_map_to);
+    }
+    for load in loads {
+        connect(&load.bus, &load.terminal_map);
+    }
+    for ibr in ibrs {
+        connect(&ibr.bus, &ibr.terminal_map);
+    }
+    for shunt in shunts {
+        connect(&shunt.bus, &shunt.terminal_map);
+    }
+    for winding in transformers.iter().flat_map(|t| &t.windings) {
+        connect(&winding.bus, &winding.terminal_map);
+    }
+    for source in sources {
+        connect(&source.bus, &source.terminal_map);
+    }
+    used
+}
+
+/// Buses from the connectivity nodes, then the supply busbars the reader
+/// placed, with each bus's terminals taken from the terminals the elements
+/// present there (so a wye element's grounded neutral appears on its bus). A
+/// neutral terminal reads as perfectly grounded, the wire coordinate
+/// convention shared with the dss reader.
 fn derive_buses(
     nodes: &[(String, String)],
+    busbars: &[String],
     used: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<DistBus> {
+    let bus = |bus_id: &str| {
+        let terminals: Vec<String> = used
+            .get(&bus_id.to_ascii_lowercase())
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        let grounded = if terminals.iter().any(|t| crate::cim::is_wire_neutral(t)) {
+            vec![powerio_core::cim::NEUTRAL_TERMINAL.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let mut bus = DistBus::new(bus_id, terminals);
+        bus.grounded = grounded;
+        bus
+    };
     nodes
         .iter()
         .map(|(bus_id, mrid)| {
-            let terminals: Vec<String> = used
-                .get(&bus_id.to_ascii_lowercase())
-                .map(|set| set.iter().cloned().collect())
-                .unwrap_or_default();
-            let grounded = if terminals.iter().any(|t| crate::cim::is_wire_neutral(t)) {
-                vec![powerio_core::cim::NEUTRAL_TERMINAL.to_owned()]
-            } else {
-                Vec::new()
-            };
-            let mut bus = DistBus::new(bus_id.clone(), terminals);
-            bus.grounded = grounded;
+            let mut bus = bus(bus_id);
             bus.extras.insert("cim_mrid".into(), mrid.clone().into());
             bus
         })
+        .chain(busbars.iter().map(|bus_id| bus(bus_id)))
         .collect()
 }
 

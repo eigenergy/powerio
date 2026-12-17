@@ -457,8 +457,10 @@ the schema, not the grid's operating frequency; state `BaseFrequency` for 50 Hz
 or another frequency.
 `Circuit`, `CompositeSwitch`, and `PSRType` are context
 (`READ.CIM_DIST.CONTEXT_UNMAPPED`). The IEC 61968 customer classes route a
-document here but are not mapped yet, so `ServiceLocation` and `UsagePoint`
-are reported as unmapped classes.
+document here. The reader reports `ServiceLocation` and `UsagePoint` as
+unmapped unless the
+[ADMS extension](#cim16-lv-exports-with-the-schneider-electric-adms-extension)
+maps them.
 
 A tank end's terminals follow from its `TransformerTankEnd.phases`, in the
 form the dss reader gives the equivalent OpenDSS transformer: a line to
@@ -534,6 +536,53 @@ CIM writing, a clock-1/clock-11 control and a clock 11 tank read as
 `leadlag` euro. This does not establish support for
 producer dialects outside the documented electrical profile.
 
+### CIM16 LV exports with the Schneider Electric ADMS extension
+
+The reader recognizes Schneider Electric ADMS low-voltage exports by the
+exact namespace URI
+`http://www.schneider-electric-dms.com/CIM16v33/2017/extension`.
+Any XML prefix works. The examples below use `sedms:`.
+
+Each `UsagePoint` becomes one load on the bus reached through
+`sedms:ServiceLocation.Terminal`. The reader uses
+`sedms:ServiceLocation.phases`, falling back to the terminal's phases when
+the property is absent or unreadable. A neutral alone cannot carry demand.
+The reader drops that service point, its loads and its generation with
+`READ.CIM_DIST.RECORD_DROPPED` diagnostics.
+
+The meter's `sedms:UsagePoint.p` (W) and `.q` (var) are shared equally over
+its power channels. A `FlexibleLoad` connects an inverter to the meter named
+by `sedms:FlexibleLoad.Customer`. Its nameplate is `pMax` (W). A dispatchable
+inverter ranges from zero to that rating. A fixed inverter holds `pAvg` (W)
+at unity power factor.
+
+| Service conductors | Load | Inverter | Power channels |
+|---|---|---|---|
+| One phase with a stated or assumed neutral | Single phase | Single phase | 1 |
+| Two phases without neutral | Phase to phase | Single phase | 1 |
+| Two or three phases with neutral | Wye | Four leg | 2 or 3 |
+| Three phases without neutral | Delta | Three leg | 3 |
+
+When no `EnergySource` exists, the reader can infer a supply for nodes marked
+with `sedms:ConnectivityNode.stitchingInfo`. A group needs a shared, nonempty
+`sedms:ConnectivityNode.connectedCircuits` value, consistent stitching
+markers and at least one valid `sedms:ConductingEquipment.ratedVoltage`
+in volts. Conflicting ratings, ambiguous circuit assignments and missing
+phase conductors leave the affected connections unresolved with diagnostics.
+For a valid group the reader places an ideal three-phase source at the rated
+voltage (single precision), 1 pu and 0°. Closed switches join the new busbar
+to each feeder on the conductors its mapped equipment uses. Each inferred
+supply produces a `READ.CIM_DIST.VALUE_DEFAULTED` diagnostic.
+
+A service location drawing can locate a bus when no equipment drawing does.
+A GIS diagram (`sedms:Diagram.type` of `GIS`) without a CRS uses projected
+coordinates. A new supply busbar lies at the centroid of its located feeders.
+
+A `cim-dist` rewrite emits CIM100 with the inferred supply as an
+`EnergySource`. The writer reports dropped inverters, including resources
+from `FlexibleLoad`. Synthetic feeders in `powerio-dist/tests/cim.rs` cover
+the mapping. Validation against a published ADMS export remains open.
+
 ### Distribution CIM status
 
 - **CIM release.** CIM100 (`http://iec.ch/TC57/CIM100#`): IEC 61970
@@ -543,7 +592,8 @@ producer dialects outside the documented electrical profile.
   are not implemented.
 - **Application profile.** The single document feeder profile the GridAPPS-D
   and CIMHub tools exchange, with `ConnectivityNode` (node breaker)
-  connectivity and per phase equipment. Format discovery
+  connectivity and per phase equipment, and the CIM16 LV exports with the
+  Schneider Electric ADMS extension described above. Format discovery
   (`powerio::grid_formats`) labels the `cim-dist` token
   "CIM distribution (CIM100 cim17v40, GridAPPS-D profile)".
 - **Input.** One document, or the top level `.xml` documents of a directory,

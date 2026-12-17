@@ -36,6 +36,10 @@
   when the input specifies `EmergAmps`. An unrated reactor no longer gets a
   limit from the constructor’s default bank rating (#992, #1001).
 
+- The `cim-dist` reader maps customers and generation from Schneider Electric
+  ADMS CIM16 LV exports. It reports inferred supplies and leaves ambiguous
+  feeder connections unresolved.
+
 - Distribution CIM writes per-phase positive-sequence equivalents for reciprocal coupled shunts and drops zero-sequence-only records with a diagnostic. MG-RAVENS preserves positive- and zero-sequence diagonals for coupled shunts, and legacy delta documents retain the geometry-loss warning.
 
 - OpenDSS emission folds isolated MG-RAVENS source impedance into a native Circuit only when the generated bus/branch identity matches.

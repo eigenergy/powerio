@@ -10,8 +10,9 @@ reads documents from older BMOPF drafts, including the early draft PowerIO 0.11
 wrote, as BMOPF with one `READ.BMOPF.SCHEMA_LEGACY` warning. Distribution CIM
 (`cim-dist`) is CIM100 RDF/XML, the iec61970cim17v40 and iec61968cim13v13
 release that GridAPPS-D and CIMHub exchange, read from one document or a
-directory and written as one document. PMD's MATHEMATICAL model
-(`pmd-math-json`), the per unit, index keyed form PMD builds its JuMP models
+directory and written as one document. The reader also reads the CIM16 LV
+networks of ADMS exports with the Schneider Electric extension. PMD's
+MATHEMATICAL model (`pmd-math-json`), the per unit, index keyed form PMD builds its JuMP models
 from, is written as `transform_data_model` writes it (loss model
 transformers, voltage base flood, per unit rebasing, Kron reduction) and read
 back through its `map`. MG-RAVENS JSON (`ravens-json`), the LANL CIM-derived
