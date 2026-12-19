@@ -223,7 +223,40 @@ impl Reader<'_> {
                     "Line.{} has no declared length unit: a one-meter electrical equivalent is used and the source length is retained in extras; no geographic distance is inferred",object.name,
                 ));
             }
-            if state.closed.iter().flatten().any(|closed| !closed) {
+            let from_open = state.closed[0].iter().all(|closed| !closed);
+            let to_open = state.closed[1].iter().all(|closed| !closed);
+            let from_closed = state.closed[0].iter().all(|closed| *closed);
+            let to_closed = state.closed[1].iter().all(|closed| *closed);
+
+            if state.is_switch && ((from_open && to_closed) || (to_open && from_closed)) {
+                // A fully open terminal on an OpenDSS switch is a normally-open
+                // point, not a partially connected line. Preserve it as one
+                // native switch so downstream tools can operate/reconfigure it.
+                // The omitted coupling is only the switch Line's default
+                // capacitance; ordinary and partially open Lines retain the
+                // Schur-complement equivalent below.
+                let mut switch = crate::DistSwitch::new(
+                    line.name.clone(),
+                    line.bus_from.clone(),
+                    line.bus_to.clone(),
+                    line.terminal_map_from.clone(),
+                    line.terminal_map_to.clone(),
+                    true,
+                );
+                switch.i_max.clone_from(&line.i_max);
+                switch.extras.insert(
+                    "dss_original_element".into(),
+                    format!("line.{}", line.name).into(),
+                );
+                self.net.switches_mut().push(switch);
+                self.warn(
+                    &C::READ_DSS_RETAINED_SOURCE_ONLY,
+                    format!(
+                        "Line.{} is a switch with one fully open terminal; represented as one open switch; the switch's small default coupling capacitance is omitted",
+                        line.name,
+                    ),
+                );
+            } else if state.closed.iter().flatten().any(|closed| !closed) {
                 let code = self
                     .net
                     .line_codes()
@@ -329,6 +362,30 @@ fn finite_switch_and_linecode_history_survive_typed_lowering() {
         .unwrap();
     assert!((code.r_series[0][0] * b.length - 0.001).abs() < 1e-14);
     assert_eq!(net.switches().as_slice(), []);
+}
+
+#[test]
+fn fully_open_terminal_of_switch_line_is_preserved_as_one_open_switch() {
+    let raw = crate::dss::raw::__parse_raw_with(
+        "New Circuit.c basekv=0.4 phases=1 bus1=sourcebus\nNew Line.tie bus1=a.1 bus2=b.1 phases=1 r1=0.1 x1=0.2 switch=yes\nOpen Line.tie term=1\n",
+        "open_switch.dss",
+        &mut |_: &std::path::Path| Err(std::io::Error::other("no includes")),
+    );
+    let net = sources::staged_from_raw(&raw).unwrap();
+    assert!(net.lines().iter().all(|line| line.name != "tie"));
+    let switches = net.switches().as_slice();
+    assert_eq!(switches.len(), 1);
+    let switch = &switches[0];
+    assert_eq!(switch.name, "tie");
+    assert_eq!(switch.bus_from, "a");
+    assert_eq!(switch.bus_to, "b");
+    assert_eq!(switch.terminal_map_from, ["1"]);
+    assert_eq!(switch.terminal_map_to, ["1"]);
+    assert!(switch.open);
+    assert_eq!(
+        switch.extras.get("dss_original_element"),
+        Some(&serde_json::Value::String("line.tie".into()))
+    );
 }
 
 #[test]
