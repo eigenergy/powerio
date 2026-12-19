@@ -228,9 +228,7 @@ impl Reader<'_> {
             let from_closed = state.closed[0].iter().all(|closed| *closed);
             let to_closed = state.closed[1].iter().all(|closed| *closed);
 
-            if state.is_switch
-                && ((from_open && to_closed) || (to_open && from_closed))
-            {
+            if state.is_switch && ((from_open && to_closed) || (to_open && from_closed)) {
                 // A fully open terminal on an OpenDSS switch is a normally-open
                 // point, not a partially connected line. Preserve it as one
                 // native switch so downstream tools can operate/reconfigure it.
