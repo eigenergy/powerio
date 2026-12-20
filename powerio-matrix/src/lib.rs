@@ -67,7 +67,7 @@ pub use mcopf::{
     McOpfAngleLimit, McOpfBranch, McOpfCoil, McOpfComplexRow, McOpfDevice, McOpfDeviceKind,
     McOpfDroop, McOpfDroopHinge, McOpfDroopTerms, McOpfDroopValue, McOpfLoadLaw,
     McOpfLoadLawProjection, McOpfShunt, McOpfTerminal, McOpfTransformer, McOpfTransformerCoil,
-    McOpfTransformerPort, McOpfVoltageLimit, build_mc_ac_opf_preparation,
+    McOpfTransformerPort, McOpfUnbalanceLimit, McOpfVoltageLimit, build_mc_ac_opf_preparation,
 };
 mod dc_operators;
 mod dcopf;

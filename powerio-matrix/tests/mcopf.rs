@@ -1623,3 +1623,75 @@ fn regulator_types_a_and_b_share_the_regulated_over_source_ratio() {
     assert!((bounds[0].as_f64().unwrap() - nominal / 1.1).abs() < 1e-12);
     assert!((bounds[1].as_f64().unwrap() - nominal / 0.9).abs() < 1e-12);
 }
+
+#[test]
+fn a_voltage_unbalance_cap_becomes_one_ratio_record() {
+    let mut net = three_phase_source();
+    assert!(prepare(net.clone()).unbalance_limits.is_empty());
+    net.buses_mut()[0]
+        .extras
+        .insert("vuf_max".into(), 0.02.into());
+    let prep = prepare(net.clone());
+    let [limit] = prep.unbalance_limits.as_slice() else {
+        panic!("one record expected");
+    };
+    assert_eq!(limit.identity, "b:sequence:unbalance");
+    assert_eq!(limit.upper, 0.02);
+    // On the balanced source the positive sequence voltage is the phase a
+    // voltage and the negative sequence voltage vanishes.
+    let measure = |combination: &[(usize, [f64; 2])]| {
+        combination
+            .iter()
+            .map(|&(n, [r, i])| {
+                num_complex::Complex64::new(r, i)
+                    * num_complex::Complex64::new(
+                        prep.terminals[n].start[0],
+                        prep.terminals[n].start[1],
+                    )
+            })
+            .sum::<num_complex::Complex64>()
+    };
+    assert!((measure(&limit.positive).norm() - 1.0).abs() < 1e-12);
+    assert!(measure(&limit.negative).norm() < 1e-12);
+    // The neutral takes no part in either component.
+    assert_eq!(limit.positive.len(), 3);
+    assert_eq!(limit.negative.len(), 3);
+
+    // Unbounded or absent values leave no record; a bad one is refused.
+    for (value, records) in [
+        (serde_json::Value::Null, Some(0)),
+        (serde_json::json!(-0.1), None),
+        (serde_json::json!("two percent"), None),
+        (serde_json::json!(0.0), Some(1)),
+    ] {
+        let mut n = net.clone();
+        n.buses_mut()[0].extras.insert("vuf_max".into(), value);
+        let built = build_mc_ac_opf_preparation(
+            &McAcOpfInstance::from_network(n).unwrap(),
+            &McAcOpfAssemblyOptions::default(),
+        );
+        assert_eq!(built.ok().map(|p| p.unbalance_limits.len()), records);
+    }
+    // A bus without three phases cannot carry the cap.
+    let mut single = network();
+    single.buses_mut()[1]
+        .extras
+        .insert("vuf_max".into(), 0.02.into());
+    assert!(
+        build_mc_ac_opf_preparation(
+            &McAcOpfInstance::from_network(single).unwrap(),
+            &McAcOpfAssemblyOptions::default()
+        )
+        .is_err()
+    );
+    // Deselecting the bus's voltage bounds removes it.
+    let instance = McAcOpfInstance::from_network(net).unwrap();
+    let mut constraints = instance.constraints().clone();
+    constraints.terminal_voltage_bounds = ConstraintSelection::None;
+    let prep = build_mc_ac_opf_preparation(
+        &instance.with_constraints(constraints),
+        &McAcOpfAssemblyOptions::default(),
+    )
+    .unwrap();
+    assert!(prep.unbalance_limits.is_empty());
+}

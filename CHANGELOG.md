@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The multiconductor OPF preparation reads a bus's `vuf_max` (a BMOPFTools cap
+  on the voltage unbalance factor) into the new
+  `McAcOpfPreparation::unbalance_limits` and no longer refuses the network.
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
