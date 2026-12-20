@@ -910,14 +910,15 @@ fn tap_equations(
         balance.current.push((1, [1.0, 0.0]));
         let mut dynamic_balance = McOpfComplexRow::default();
         dynamic_balance.current.push((0, [ratio, 0.0]));
+        // The series impedance is the sum of the two stated sides on the
+        // source winding current, so it does not move with the tap; only
+        // the regulated voltage carries the ratio.
         let mut drop = McOpfComplexRow::default();
         add_voltage(&mut drop, &tx.coils[0], 1.0);
-        drop.current.push((0, [-r_from / zb, -x_from / zb]));
+        drop.current
+            .push((0, [-(r_from + r_to) / zb, -(x_from + x_to) / zb]));
         let mut dynamic_drop = McOpfComplexRow::default();
         add_voltage(&mut dynamic_drop, &tx.coils[1], -ratio);
-        dynamic_drop
-            .current
-            .push((1, [ratio * r_to / zb, ratio * x_to / zb]));
         tx.equations = vec![balance, drop];
         tx.tap_equations = vec![dynamic_balance, dynamic_drop];
     } else {

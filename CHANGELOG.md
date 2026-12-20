@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A BMOPF regulator's series impedance is the sum of its two stated sides and no
+  longer moves with the tap, as the BMOPF regulator specification states. Results
+  change for regulators off the neutral tap.
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).

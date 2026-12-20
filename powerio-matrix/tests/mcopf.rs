@@ -1623,3 +1623,50 @@ fn regulator_types_a_and_b_share_the_regulated_over_source_ratio() {
     assert!((bounds[0].as_f64().unwrap() - nominal / 1.1).abs() < 1e-12);
     assert!((bounds[1].as_f64().unwrap() - nominal / 0.9).abs() < 1e-12);
 }
+
+fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
+    let source =
+        powerio_core::Source::from_memory(name, document.to_string().into_bytes()).unwrap();
+    powerio_dist::parse(source).unwrap().value().clone()
+}
+
+/// A regulator's series impedance is the sum of its two stated sides on the
+/// source winding current. It does not move with the tap: only the regulated
+/// voltage carries the ratio.
+#[test]
+fn regulator_series_impedance_does_not_move_with_the_tap() {
+    let prepared = |ratio: f64| {
+        let net = parsed(
+            "svr.json",
+            &serde_json::json!({
+                "bus": {
+                    "s": {"terminal_names": ["1", "n"], "perfectly_grounded_terminals": ["n"]},
+                    "r": {"terminal_names": ["1", "n"], "perfectly_grounded_terminals": ["n"]}
+                },
+                "voltage_source": {"src": {"bus": "s", "terminal_map": ["1", "n"],
+                    "v_magnitude": [2400.0, 0.0], "v_angle": [0.0, 0.0]}},
+                "transformer": {"single_phase_autotransformer": {"svr": {
+                    "bus_from": "s", "bus_to": "r",
+                    "terminal_map_from": ["1", "n"], "terminal_map_to": ["1", "n"],
+                    "s_rating": 1_666_000.0,
+                    "r_series_from": 0.001, "x_series_from": 0.002,
+                    "r_series_to": 0.003, "x_series_to": 0.004,
+                    "voltage_ratio": ratio, "voltage_ratio_min": 0.9, "voltage_ratio_max": 1.1,
+                    "regulator_type": "B"
+                }}}
+            }),
+        );
+        prepare(net).transformers[0].clone()
+    };
+    let neutral = prepared(1.0);
+    let raised = prepared(1.05);
+    // Row 1 is the voltage drop: its current term is the summed impedance.
+    let drop = &neutral.equations[1].current;
+    assert_eq!(drop.len(), 1);
+    assert_eq!(drop[0].0, 0);
+    assert!((drop[0].1[1] / drop[0].1[0] - 0.006 / 0.004).abs() < 1e-12);
+    assert_eq!(drop, &raised.equations[1].current);
+    // The tap multiplies the regulated voltage only.
+    assert!(neutral.tap_equations[1].current.is_empty());
+    assert!(raised.tap_equations[1].current.is_empty());
+}
