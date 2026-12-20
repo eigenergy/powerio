@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The multiconductor OPF preparation caps each half winding of a BMOPF
+  `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).

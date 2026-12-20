@@ -1623,3 +1623,54 @@ fn regulator_types_a_and_b_share_the_regulated_over_source_ratio() {
     assert!((bounds[0].as_f64().unwrap() - nominal / 1.1).abs() < 1e-12);
     assert!((bounds[1].as_f64().unwrap() - nominal / 0.9).abs() < 1e-12);
 }
+
+fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
+    let source =
+        powerio_core::Source::from_memory(name, document.to_string().into_bytes()).unwrap();
+    powerio_dist::parse(source).unwrap().value().clone()
+}
+
+fn two_bus(transformer: serde_json::Value, secondary: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "bus": {
+            "s": {"terminal_names": ["a", "b", "n"], "perfectly_grounded_terminals": ["n"]},
+            "b": {"terminal_names": secondary, "perfectly_grounded_terminals": ["n"]}
+        },
+        "voltage_source": {"grid": {"bus": "s", "terminal_map": ["a", "b", "n"],
+            "v_magnitude": [230.0, 230.0, 0.0],
+            "v_angle": [0.0, std::f64::consts::PI, 0.0]}},
+        "transformer": transformer
+    })
+}
+
+/// A center-tap unit carries its nameplate on the primary coil and at most
+/// half of it on each secondary half winding.
+#[test]
+fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
+    let net = parsed(
+        "center.json",
+        &two_bus(
+            serde_json::json!({"center_tap": {"tx": {
+                "bus_from": "s", "bus_to": "b",
+                "terminal_map_from": ["a", "n"], "terminal_map_to": ["a", "n", "b"],
+                "v_nom_from": 230.0, "v_nom_to": 115.0, "s_rating": 1000.0,
+                "r_series_from": 0.2, "r_series_to": 0.05,
+                "x_series_from": 0.1, "x_series_to": 0.025,
+                "g_no_load": 1e-5, "b_no_load": -2e-5
+            }}}),
+            &["a", "n", "b"],
+        ),
+    );
+    let prep = prepare(net);
+    let rated: Vec<(&str, f64)> = prep.transformers[0]
+        .ports
+        .iter()
+        .filter_map(|port| Some((port.name.as_str(), port.apparent_max?)))
+        .collect();
+    assert_eq!(
+        rated.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["w0:0", "w1:0", "w2:0"]
+    );
+    assert!((rated[1].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    assert!((rated[2].1 - rated[0].1 / 2.0).abs() < 1e-12);
+}
