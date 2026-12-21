@@ -16,12 +16,13 @@
 //!
 //! The sparse structure is allocated once from the admittance matrix pattern;
 //! [`PowerFlowJacobian::update`] refreshes the numerical values in place
-//! across operating points with unchanged topology.
+//! across operating points with the same bus axis and admittance.
 
 use crate::matrix::YbusParts;
 use crate::{IndexCore, IndexedNetwork, SparseMatrix};
 use powerio_core::Error;
-use powerio_tx::BusId;
+use powerio_tx::{BalancedNetwork, BusId, network::BranchCharging};
+use std::sync::Arc;
 
 use powerio_prob::diagnostics::codes;
 use powerio_prob::{AcPfInstance, BalancedOperatingPointQuantity, OperatingPoint};
@@ -37,22 +38,91 @@ pub enum VoltageCoordinates {
     Cartesian,
 }
 
+/// Both the derivative and its reusable injections share this bus axis and
+/// the merged (column, G, B) rows. Two independent builds can agree.
+#[derive(Debug, PartialEq)]
+struct Admittance {
+    bus_ids: Vec<BusId>,
+    rows: Vec<Vec<(usize, f64, f64)>>,
+}
+
+/// Snapshot only the inputs used by the physical Ybus stamp. Comparing
+/// iterators at refresh time needs no sparse rebuild or per-branch allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BranchInput {
+    from: BusId,
+    to: BusId,
+    r: f64,
+    x: f64,
+    tap: f64,
+    shift: f64,
+    charging: BranchCharging,
+}
+
+#[derive(Clone, Debug)]
+struct AdmittanceInputs {
+    raw_count: usize,
+    base: f64,
+    normalized: bool,
+    branches: Vec<BranchInput>,
+    shunts: Vec<(BusId, f64, f64)>,
+}
+
+impl AdmittanceInputs {
+    fn branches(net: &BalancedNetwork) -> impl Iterator<Item = BranchInput> {
+        net.branches()
+            .iter()
+            .filter(|b| b.in_service)
+            .map(|b| BranchInput {
+                from: b.from,
+                to: b.to,
+                r: b.r,
+                x: b.x,
+                tap: b.calc_effective_tap(),
+                shift: b.shift,
+                charging: b.calc_terminal_charging(),
+            })
+    }
+
+    fn shunts(net: &BalancedNetwork) -> impl Iterator<Item = (BusId, f64, f64)> {
+        net.shunts()
+            .iter()
+            .filter(|s| s.in_service)
+            .map(|s| (s.bus, s.g, s.b))
+    }
+
+    fn new(raw_count: usize, net: &BalancedNetwork) -> Self {
+        Self {
+            raw_count,
+            base: net.base_mva(),
+            normalized: net.is_normalized(),
+            branches: Self::branches(net).collect(),
+            shunts: Self::shunts(net).collect(),
+        }
+    }
+
+    fn matches(&self, raw_count: usize, net: &BalancedNetwork) -> bool {
+        self.raw_count == raw_count
+            && self.base.to_bits() == net.base_mva().to_bits()
+            && self.normalized == net.is_normalized()
+            && self.branches.iter().copied().eq(Self::branches(net))
+            && self.shunts.iter().copied().eq(Self::shunts(net))
+    }
+}
+
 /// The assembled sparse physical Jacobian, with its bus mappings and the
 /// machinery to update values in place.
 #[derive(Clone, Debug)]
 pub struct PowerFlowJacobian {
     coordinates: VoltageCoordinates,
-    bus_ids: Vec<BusId>,
     matrix: SparseMatrix,
-    /// The merged admittance rows the values derive from, built once:
-    /// sorted `(column, g, b)` per bus row.
-    admittance_rows: Vec<Vec<(usize, f64, f64)>>,
+    admittance: Arc<Admittance>,
     /// The instance network's derived index, cached so
     /// [`update`](Self::update) rebinds a view over a fresh instance with
     /// [`IndexedNetwork::with_core`] instead of re-deriving it on every
     /// refresh. `None` for a Jacobian assembled
     /// [`from_admittance`](Self::from_admittance), which has no instance.
-    index_core: Option<IndexCore>,
+    index_core: Option<(IndexCore, AdmittanceInputs)>,
 }
 
 impl PowerFlowJacobian {
@@ -68,7 +138,7 @@ impl PowerFlowJacobian {
     /// both dimensions.
     #[must_use]
     pub fn bus_ids(&self) -> &[BusId] {
-        &self.bus_ids
+        &self.admittance.bus_ids
     }
 
     /// The selected voltage coordinates.
@@ -78,18 +148,20 @@ impl PowerFlowJacobian {
     }
 
     /// Refresh the numerical values at a new operating point. The sparse
-    /// structure and the admittance parts are reused; topology changes
+    /// structure and admittance are reused. Bus order and admittance changes
     /// require a rebuild through [`calc_power_flow_jacobian`].
     ///
     /// # Errors
     /// An operating point that does not share the instance's network
-    /// identities or does not state both voltage quantities.
+    /// identities or does not state both voltage quantities. A changed
+    /// bus axis, unit convention, base, branch stamp or shunt also fails.
+    /// On error the assembled matrix is unchanged.
     pub fn update(
         &mut self,
         instance: &AcPfInstance,
         point: &OperatingPoint<powerio_tx::BalancedNetwork>,
     ) -> Result<(), Error> {
-        let Some(index_core) = &self.index_core else {
+        let Some((index_core, inputs)) = &self.index_core else {
             return Err(Error::new(
                 &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
                 "a Jacobian assembled from an admittance matrix has no instance to pair an \
@@ -101,24 +173,31 @@ impl PowerFlowJacobian {
         // transformer (the common case); it only re-derives the core when
         // one is present, matching `new`'s behavior exactly either way.
         let view = IndexedNetwork::with_core(instance.network(), index_core);
-        // The refresh operates on the axis the structure was assembled over;
-        // an instance lowering to a different bus count is a different
-        // problem, never a value update.
-        if view.n() != self.bus_ids.len() {
+        // Read the incoming network directly. The cached core belongs to
+        // the original network and cannot establish identity or shunt equality.
+        let net = view.network();
+        if !net
+            .buses()
+            .iter()
+            .map(|bus| bus.id)
+            .eq(self.bus_ids().iter().copied())
+        {
             return Err(Error::new(
                 &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
                 "the instance's lowered bus axis does not match the assembled Jacobian's",
             ));
         }
-        // Identity pairing between an instance and a point is validated
-        // with a real error the one time `calc_power_flow_jacobian` built
-        // this Jacobian; every refresh after that trusts the same pairing
-        // and only asserts it in debug builds.
-        let voltages = point_voltages(instance, point, &self.bus_ids, &view, false)?;
-        let injection = calc_injection(&self.admittance_rows, &voltages.magnitude, &voltages.angle);
+        if !inputs.matches(instance.network().buses().len(), net) {
+            return Err(Error::new(
+                &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
+                "the instance's admittance inputs changed, rebuild the Jacobian",
+            ));
+        }
+        let voltages = point_voltages(instance, point, self.bus_ids(), &view)?;
+        let injection = calc_injection(&self.admittance, &voltages.magnitude, &voltages.angle);
         fill_values(
             &mut self.matrix,
-            &self.admittance_rows,
+            &self.admittance.rows,
             &injection,
             self.coordinates,
         );
@@ -165,10 +244,10 @@ impl PowerFlowJacobian {
         }
         check_voltage_lengths(n, vm, va)?;
         let mut jacobian = assemble(&admittance.g, &admittance.b, bus_ids, coordinates, None);
-        let injection = calc_injection(&jacobian.admittance_rows, vm, va);
+        let injection = calc_injection(&jacobian.admittance, vm, va);
         fill_values(
             &mut jacobian.matrix,
-            &jacobian.admittance_rows,
+            &jacobian.admittance.rows,
             &injection,
             coordinates,
         );
@@ -189,8 +268,8 @@ impl PowerFlowJacobian {
         vm: &[f64],
         va: &[f64],
     ) -> Result<BusPowerInjection, Error> {
-        check_voltage_lengths(self.bus_ids.len(), vm, va)?;
-        Ok(calc_injection(&self.admittance_rows, vm, va))
+        check_voltage_lengths(self.admittance.bus_ids.len(), vm, va)?;
+        Ok(calc_injection(&self.admittance, vm, va))
     }
 
     /// Refresh the numerical values at the voltages an injection from
@@ -201,21 +280,36 @@ impl PowerFlowJacobian {
     /// fills at the same voltages.
     ///
     /// # Errors
-    /// An injection whose bus count is not this Jacobian's.
+    /// The bus axis or admittance differs, or the power vectors were edited.
     pub fn update_from_injection(&mut self, injection: &BusPowerInjection) -> Result<(), Error> {
-        if injection.p.len() != self.bus_ids.len() {
+        let n = self.bus_ids().len();
+        if injection.p.len() != n || injection.q.len() != n {
             return Err(Error::new(
                 &codes::BUILD_OPERATING_POINT_SHAPE_MISMATCH,
                 format!(
-                    "an injection over {} buses for a Jacobian over {}",
+                    "an injection with {} active and {} reactive powers for a Jacobian over {n} buses",
                     injection.p.len(),
-                    self.bus_ids.len()
+                    injection.q.len(),
                 ),
+            ));
+        }
+        if !(Arc::ptr_eq(&injection.admittance, &self.admittance)
+            || injection.admittance == self.admittance)
+        {
+            return Err(Error::new(
+                &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
+                "the injection's bus axis or admittance does not match the assembled Jacobian's",
+            ));
+        }
+        if !injection.powers_match_currents() {
+            return Err(Error::new(
+                &codes::BUILD_OPERATING_POINT_SHAPE_MISMATCH,
+                "the injection's powers no longer match its voltages and currents",
             ));
         }
         fill_values(
             &mut self.matrix,
-            &self.admittance_rows,
+            &self.admittance.rows,
             injection,
             self.coordinates,
         );
@@ -230,7 +324,13 @@ impl PowerFlowJacobian {
     /// `vm` or `va` whose length is not the bus count.
     pub fn update_from_voltages(&mut self, vm: &[f64], va: &[f64]) -> Result<(), Error> {
         let injection = self.calc_bus_power_injection(vm, va)?;
-        self.update_from_injection(&injection)
+        fill_values(
+            &mut self.matrix,
+            &self.admittance.rows,
+            &injection,
+            self.coordinates,
+        );
+        Ok(())
     }
 }
 
@@ -258,7 +358,11 @@ pub fn calc_bus_power_injection(
         ));
     }
     check_voltage_lengths(n, vm, va)?;
-    let injection = calc_injection(&merge_admittance_rows(&admittance.g, &admittance.b), vm, va);
+    let merged = Arc::new(Admittance {
+        bus_ids: Vec::new(),
+        rows: merge_admittance_rows(&admittance.g, &admittance.b),
+    });
+    let injection = calc_injection(&merged, vm, va);
     Ok((injection.p, injection.q))
 }
 
@@ -289,7 +393,7 @@ fn assemble(
     susceptance: &SparseMatrix,
     bus_ids: Vec<BusId>,
     coordinates: VoltageCoordinates,
-    index_core: Option<IndexCore>,
+    index_core: Option<(IndexCore, AdmittanceInputs)>,
 ) -> PowerFlowJacobian {
     let n = bus_ids.len();
     let admittance_rows = merge_admittance_rows(conductance, susceptance);
@@ -307,9 +411,11 @@ fn assemble(
     let data = vec![0.0; indices.len()];
     PowerFlowJacobian {
         coordinates,
-        bus_ids,
         matrix: SparseMatrix::new((2 * n, 2 * n), indptr, indices, data),
-        admittance_rows,
+        admittance: Arc::new(Admittance {
+            bus_ids,
+            rows: admittance_rows,
+        }),
         index_core,
     }
 }
@@ -343,9 +449,8 @@ pub fn calc_power_flow_jacobian(
     // dimension.
     let view = IndexedNetwork::with_core(network, &index_core);
     let bus_ids: Vec<BusId> = (0..view.n()).map(|idx| view.bus_id(idx)).collect();
-    // The one point this pairing is validated with a real error; every
-    // later `update` call trusts it instead (see `point_voltages`).
-    let voltages = point_voltages(instance, point, &bus_ids, &view, true)?;
+    let voltages = point_voltages(instance, point, &bus_ids, &view)?;
+    let inputs = AdmittanceInputs::new(network.buses().len(), view.network());
 
     let parts = crate::calc_admittance_matrix(
         &view,
@@ -363,15 +468,17 @@ pub fn calc_power_flow_jacobian(
         )
     })?;
 
-    let mut jacobian = assemble(&parts.g, &parts.b, bus_ids, coordinates, Some(index_core));
-    let injection = calc_injection(
-        &jacobian.admittance_rows,
-        &voltages.magnitude,
-        &voltages.angle,
+    let mut jacobian = assemble(
+        &parts.g,
+        &parts.b,
+        bus_ids,
+        coordinates,
+        Some((index_core, inputs)),
     );
+    let injection = calc_injection(&jacobian.admittance, &voltages.magnitude, &voltages.angle);
     fill_values(
         &mut jacobian.matrix,
-        &jacobian.admittance_rows,
+        &jacobian.admittance.rows,
         &injection,
         coordinates,
     );
@@ -380,20 +487,11 @@ pub fn calc_power_flow_jacobian(
 
 /// The complete voltage assignment from the operating point, in bus row
 /// order, with the identity checks #407 requires.
-///
-/// `validate_identities` runs the network pairing check with a real error on
-/// mismatch — [`calc_power_flow_jacobian`] passes `true` the one time it
-/// builds a Jacobian. [`PowerFlowJacobian::update`] passes `false`: every
-/// refresh reuses the pairing that build already proved, so re-checking it
-/// in full on each call would cost as much as the rebuild `update` exists to
-/// avoid; the same check still runs as a `debug_assert` to catch a
-/// genuine misuse in tests.
 fn point_voltages(
     instance: &AcPfInstance,
     point: &OperatingPoint<powerio_tx::BalancedNetwork>,
     bus_ids: &[BusId],
     view: &IndexedNetwork<'_>,
-    validate_identities: bool,
 ) -> Result<Voltages, Error> {
     // The point must share the instance's own bus identity list exactly, in
     // the same order; the analysis axis may extend it with the expansion's
@@ -414,17 +512,11 @@ fn point_voltages(
             .clone()
             .zip(raw_buses)
             .all(|((id, _), bus)| id.parse::<usize>().is_ok_and(|id| id == bus.id.0));
-        if validate_identities && !identities_match {
+        if !identities_match {
             return Err(Error::new(
                 &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
                 "the operating point's network does not share the instance's bus identities",
             ));
-        } else if !validate_identities {
-            debug_assert!(
-                identities_match,
-                "operating point bus identities do not match the instance's; this pairing \
-                 is checked once when the Jacobian is built and trusted on every refresh"
-            );
         }
         Ok(values.map(|(_, value)| value).collect::<Vec<_>>())
     };
@@ -488,6 +580,7 @@ fn fill_values(
         sin,
         current_re,
         current_im,
+        ..
     } = injection;
     let n = vm.len();
     let half = matrix.nnz() / 2;
@@ -598,6 +691,7 @@ pub struct BusPowerInjection {
     pub p: Vec<f64>,
     /// Reactive power injection per bus.
     pub q: Vec<f64>,
+    admittance: Arc<Admittance>,
     vm: Vec<f64>,
     cos: Vec<f64>,
     sin: Vec<f64>,
@@ -605,21 +699,31 @@ pub struct BusPowerInjection {
     current_im: Vec<f64>,
 }
 
+impl BusPowerInjection {
+    // p and q are public. Edits cannot be combined with the cached currents
+    // on the polar diagonal. This check needs no additional YV product.
+    fn powers_match_currents(&self) -> bool {
+        (0..self.vm.len()).all(|i| {
+            let vr = self.vm[i] * self.cos[i];
+            let vi = self.vm[i] * self.sin[i];
+            let p = vr * self.current_re[i] + vi * self.current_im[i];
+            let q = vi * self.current_re[i] - vr * self.current_im[i];
+            self.p[i].to_bits() == p.to_bits() && self.q[i].to_bits() == q.to_bits()
+        })
+    }
+}
+
 /// The one calculation of `I = Y V` and `S = diag(V) conj(I)` over merged
 /// admittance rows: every injection this module reports or differentiates
 /// comes from here.
-fn calc_injection(
-    admittance_rows: &[Vec<(usize, f64, f64)>],
-    vm: &[f64],
-    va: &[f64],
-) -> BusPowerInjection {
+fn calc_injection(admittance: &Arc<Admittance>, vm: &[f64], va: &[f64]) -> BusPowerInjection {
     let n = vm.len();
     let (sin, cos): (Vec<f64>, Vec<f64>) = va.iter().map(|angle| angle.sin_cos()).unzip();
     let vr: Vec<f64> = (0..n).map(|k| vm[k] * cos[k]).collect();
     let vi: Vec<f64> = (0..n).map(|k| vm[k] * sin[k]).collect();
     let mut current_re = vec![0.0; n];
     let mut current_im = vec![0.0; n];
-    for (k, row) in admittance_rows.iter().enumerate() {
+    for (k, row) in admittance.rows.iter().enumerate() {
         let mut ir = 0.0;
         let mut ii = 0.0;
         for &(m, g, b) in row {
@@ -636,6 +740,7 @@ fn calc_injection(
         .map(|k| vi[k] * current_re[k] - vr[k] * current_im[k])
         .collect();
     BusPowerInjection {
+        admittance: Arc::clone(admittance),
         p,
         q,
         vm: vm.to_vec(),
