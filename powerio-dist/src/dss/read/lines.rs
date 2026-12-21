@@ -169,6 +169,34 @@ impl Reader<'_> {
             if !length.is_finite() || length <= 0.0 {
                 return Err(format!("Line.{} has invalid physical length", object.name));
             }
+            let n = state.n;
+            let terminal_from = self.terminals(&from, n, n, n);
+            let terminal_to = self.terminals(&to, n, n, n);
+            if state.is_open_default_switch(&matrices, self.net.base_frequency()) {
+                let mut switch = crate::DistSwitch::new(
+                    &object.name,
+                    from.name,
+                    to.name,
+                    terminal_from,
+                    terminal_to,
+                    true,
+                );
+                if state.emergamps_available {
+                    switch.i_max = Some(vec![state.emergamps; n]);
+                }
+                switch
+                    .extras
+                    .insert("provenance".into(), format!("line.{}", object.name).into());
+                self.net.switches_mut().push(switch);
+                self.warn(
+                    &C::READ_DSS_RETAINED_SOURCE_ONLY,
+                    format!(
+                        "Line.{} has one fully open terminal. The open switch omits the small default coupling capacitance",
+                        object.name,
+                    ),
+                );
+                continue;
+            }
             let name = if let Some(name) =
                 self.shared_line_code(raw, &state, &object.name, &mut shared, &mut used)?
             {
@@ -186,9 +214,6 @@ impl Reader<'_> {
                 self.net.line_codes_mut().push(code);
                 name
             };
-            let n = state.n;
-            let terminal_from = self.terminals(&from, n, n, n);
-            let terminal_to = self.terminals(&to, n, n, n);
             let mut line = DistLine::new(
                 &object.name,
                 from.name,
@@ -223,40 +248,7 @@ impl Reader<'_> {
                     "Line.{} has no declared length unit: a one-meter electrical equivalent is used and the source length is retained in extras; no geographic distance is inferred",object.name,
                 ));
             }
-            let from_open = state.closed[0].iter().all(|closed| !closed);
-            let to_open = state.closed[1].iter().all(|closed| !closed);
-            let from_closed = state.closed[0].iter().all(|closed| *closed);
-            let to_closed = state.closed[1].iter().all(|closed| *closed);
-
-            if state.is_switch && ((from_open && to_closed) || (to_open && from_closed)) {
-                // A fully open terminal on an OpenDSS switch is a normally-open
-                // point, not a partially connected line. Preserve it as one
-                // native switch so downstream tools can operate/reconfigure it.
-                // The omitted coupling is only the switch Line's default
-                // capacitance; ordinary and partially open Lines retain the
-                // Schur-complement equivalent below.
-                let mut switch = crate::DistSwitch::new(
-                    line.name.clone(),
-                    line.bus_from.clone(),
-                    line.bus_to.clone(),
-                    line.terminal_map_from.clone(),
-                    line.terminal_map_to.clone(),
-                    true,
-                );
-                switch.i_max.clone_from(&line.i_max);
-                switch.extras.insert(
-                    "dss_original_element".into(),
-                    format!("line.{}", line.name).into(),
-                );
-                self.net.switches_mut().push(switch);
-                self.warn(
-                    &C::READ_DSS_RETAINED_SOURCE_ONLY,
-                    format!(
-                        "Line.{} is a switch with one fully open terminal; represented as one open switch; the switch's small default coupling capacitance is omitted",
-                        line.name,
-                    ),
-                );
-            } else if state.closed.iter().flatten().any(|closed| !closed) {
+            if state.closed.iter().flatten().any(|closed| !closed) {
                 let code = self
                     .net
                     .line_codes()
@@ -383,9 +375,96 @@ fn fully_open_terminal_of_switch_line_is_preserved_as_one_open_switch() {
     assert_eq!(switch.terminal_map_to, ["1"]);
     assert!(switch.open);
     assert_eq!(
-        switch.extras.get("dss_original_element"),
+        switch.extras.get("provenance"),
         Some(&serde_json::Value::String("line.tie".into()))
     );
+}
+
+#[cfg(test)]
+fn tie_network(config: &str, command: &str) -> crate::MulticonductorNetwork {
+    let deck = format!(
+        "Clear\nSet DefaultBaseFrequency=50\nNew Circuit.c basekv=0.4 phases=3 bus1=src model=ideal\n\
+         New Line.tie bus1=a.3.2.1.4 bus2=b.1.2.3.4 phases=4 {config}\n{command}\n",
+    );
+    let raw = crate::dss::raw::__parse_raw_with(&deck, "tie.dss", &mut |_: &std::path::Path| {
+        Err(std::io::Error::other("no includes"))
+    });
+    sources::staged_from_raw(&raw).unwrap()
+}
+
+#[test]
+fn open_default_switch_keeps_four_wire_maps_and_only_stated_ratings() {
+    for terminal in [1, 2] {
+        let net = tie_network(
+            "c1=765 r1=0.25 switch=yes emergamps=165",
+            &format!("Open Line.tie term={terminal}"),
+        );
+        assert!(net.lines().iter().all(|line| line.name != "tie"));
+        assert!(
+            net.line_codes()
+                .iter()
+                .all(|code| code.name != "_pio_line_tie")
+        );
+        assert!(
+            net.shunts()
+                .iter()
+                .all(|shunt| shunt.name != "_pio_open_line_tie")
+        );
+        assert_eq!(net.switches().len(), 1);
+        let tie = &net.switches()[0];
+        assert!(tie.open);
+        assert_eq!(tie.terminal_map_from, ["3", "2", "1", "4"]);
+        assert_eq!(tie.terminal_map_to, ["1", "2", "3", "4"]);
+        assert_eq!(tie.i_max, Some(vec![165.; 4]));
+    }
+    let net = tie_network("switch=y", "Open Line.tie term=1");
+    assert!(net.switches()[0].i_max.is_none());
+}
+
+#[test]
+fn switch_overrides_and_partial_opens_keep_reduced_admittance() {
+    for (config, command) in [
+        (
+            "switch=y c1=1000 c0=1000 length=100 units=km",
+            "Open Line.tie term=2",
+        ),
+        ("switch=y r1=0.2", "Open Line.tie term=1"),
+        ("switch=y x0=0.2", "Open Line.tie term=2"),
+        ("switch=y c1=10", "Open Line.tie term=1"),
+        (
+            "switch=y\nSolve\nEdit Line.tie cmatrix=[10|0 10|0 0 10|0 0 0 10]",
+            "Open Line.tie term=1",
+        ),
+        ("switch=y length=0.5", "Open Line.tie term=2"),
+        ("switch=y", "Open Line.tie term=1 cond=1"),
+        ("switch=y", "Open Line.tie term=1\nOpen Line.tie term=2"),
+        ("r1=0.2", "Open Line.tie term=1"),
+    ] {
+        let net = tie_network(config, command);
+        assert!(net.switches().iter().all(|s| !s.open), "{config} {command}");
+        assert!(
+            net.shunts().iter().any(|s| s.name == "_pio_open_line_tie"),
+            "{config} {command}"
+        );
+        if config.contains("length=100") {
+            let shunt = net
+                .shunts()
+                .iter()
+                .find(|s| s.name == "_pio_open_line_tie")
+                .unwrap();
+            assert!(shunt.b.iter().flatten().any(|b| b.abs() > 0.01));
+        }
+    }
+    // Before the first solve, OpenDSS recalculates switch sequence values
+    // over a following matrix property. An edit after Solve above takes effect.
+    let reset = tie_network(
+        "switch=y cmatrix=[10|0 10|0 0 10|0 0 0 10]",
+        "Open Line.tie term=1",
+    );
+    assert!(reset.switches().iter().any(|s| s.open && s.name == "tie"));
+    let closed = tie_network("switch=y", "");
+    assert!(closed.lines().iter().any(|line| line.name == "tie"));
+    assert_eq!(closed.switches().as_slice(), []);
 }
 
 #[test]

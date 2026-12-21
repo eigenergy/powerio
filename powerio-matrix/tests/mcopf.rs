@@ -75,6 +75,38 @@ fn preparation_preserves_coupling_units_source_cost_and_neutral() {
     assert!((src.coils[0].cost - 0.2).abs() < 1e-15);
     assert_eq!(p.voltage_limits.len(), 2);
 }
+/// Use the parsed tie in an IVR network, since the OpenDSS source itself
+/// carries fields outside the IVR profile.
+#[test]
+fn opendss_open_switch_is_an_operable_rated_branch() {
+    let deck = b"New Circuit.tie basekv=0.4 phases=1 bus1=src\n\
+        New Line.tie bus1=source.1.2 bus2=load.1.2 phases=2 switch=y emergamps=120\n\
+        Open Line.tie term=2\n";
+    let module =
+        powerio_dist::parse(powerio_core::Source::from_memory("tie.dss", deck.to_vec()).unwrap())
+            .unwrap();
+    let mut tie = module.value().switches()[0].clone();
+    tie.terminal_map_from = names(&["a", "n"]);
+    tie.terminal_map_to = names(&["a", "n"]);
+    let mut net = network();
+    net.switches_mut().push(tie);
+    for open in [true, false] {
+        net.switches_mut()[0].open = open;
+        let prep = prepare(net.clone());
+        let branch = prep
+            .branches
+            .iter()
+            .find(|b| b.identity == "switch:tie")
+            .unwrap();
+        assert_eq!(branch.open, open);
+        assert_eq!(branch.from, [0, 1]);
+        assert_eq!(branch.to, [2, 3]);
+        for limit in &branch.current_max {
+            assert!((limit.unwrap() - 120. * 230. / 1000.).abs() < 1e-12);
+        }
+    }
+}
+
 #[test]
 fn disabled_limits_and_unknown_selection_have_explicit_semantics() {
     let i = McAcOpfInstance::from_network(network()).unwrap();

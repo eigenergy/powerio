@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- OpenDSS parsing preserves a normally open switch when either terminal is
+  fully open and the switch uses the default electrical parameters (#991,
+  Burhan Abdullah in #1017).
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
