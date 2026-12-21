@@ -408,7 +408,7 @@ class ReleaseSafety(unittest.TestCase):
             patch.object(helper, "report_jobs", return_value=[]),
             patch.object(helper, "api", return_value=[]),
             patch.object(helper, "public_json", side_effect=lambda url:
-                self.npm_document() if "registry.npmjs.org" in url else document) as registry,
+                self.npm_document() if url == "https://registry.npmjs.org/powerio-wasm/0.11.6" else document) as registry,
             patch.object(helper, "julia_registered_release", return_value=True),
             redirect_stdout(output),
         ):
