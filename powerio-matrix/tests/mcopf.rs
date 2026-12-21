@@ -1630,7 +1630,7 @@ fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
     powerio_dist::parse(source).unwrap().value().clone()
 }
 
-fn two_bus(transformer: serde_json::Value, secondary: &[&str]) -> serde_json::Value {
+fn two_bus(transformer: &serde_json::Value, secondary: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "bus": {
             "s": {"terminal_names": ["a", "b", "n"], "perfectly_grounded_terminals": ["n"]},
@@ -1643,6 +1643,37 @@ fn two_bus(transformer: serde_json::Value, secondary: &[&str]) -> serde_json::Va
     })
 }
 
+/// A two terminal winding is one coil, so it cannot balance a two phase
+/// winding coil for coil; the preparation refuses the unit.
+#[test]
+fn n_winding_units_with_different_phase_counts_are_refused() {
+    let net = parsed(
+        "mixed.json",
+        &two_bus(
+            &serde_json::json!({"n_winding": {"tx": {
+                "s_rating": 1000.0,
+                "windings": [
+                    {"bus": "s", "terminal_map": ["a", "b"], "configuration": "DELTA",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0},
+                    {"bus": "b", "terminal_map": ["a", "b", "n"], "configuration": "WYE",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0}
+                ],
+                "x_sc": {"1_2": 0.1}
+            }}}),
+            &["a", "b", "n"],
+        ),
+    );
+    let error = build_mc_ac_opf_preparation(
+        &McAcOpfInstance::from_network(net).unwrap(),
+        &McAcOpfAssemblyOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("different phase counts"),
+        "{error}"
+    );
+}
+
 /// A center-tap unit carries its nameplate on the primary coil and at most
 /// half of it on each secondary half winding.
 #[test]
@@ -1650,7 +1681,7 @@ fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
     let net = parsed(
         "center.json",
         &two_bus(
-            serde_json::json!({"center_tap": {"tx": {
+            &serde_json::json!({"center_tap": {"tx": {
                 "bus_from": "s", "bus_to": "b",
                 "terminal_map_from": ["a", "n"], "terminal_map_to": ["a", "n", "b"],
                 "v_nom_from": 230.0, "v_nom_to": 115.0, "s_rating": 1000.0,
@@ -1661,7 +1692,7 @@ fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
             &["a", "n", "b"],
         ),
     );
-    let prep = prepare(net);
+    let prep = prepare(net.clone());
     let rated: Vec<(&str, f64)> = prep.transformers[0]
         .ports
         .iter()
@@ -1673,4 +1704,38 @@ fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
     );
     assert!((rated[1].1 - rated[0].1 / 2.0).abs() < 1e-12);
     assert!((rated[2].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    let ports = &prep.transformers[0].ports;
+    // The default base is 230²/1000 ohms. Legacy exciting admittance is
+    // across the first leg and contributes to the current being limited.
+    let [g, b] = ports[1].current.voltage[0].1;
+    assert!((g - 1e-5 * 52.9).abs() < 1e-12);
+    assert!((b + 2e-5 * 52.9).abs() < 1e-12);
+    assert_eq!(ports[2].current.voltage, [] as [(usize, [f64; 2]); 0]);
+
+    // BMOPFTools lowers an explicit no_load_shunt as a separate device
+    // connected across the selected winding, outside its terminal rating.
+    for winding in 1..=3 {
+        let mut external = net.clone();
+        let extras = &mut external.transformers_mut()[0].extras;
+        extras.remove("g_no_load");
+        extras.remove("b_no_load");
+        extras.insert(
+            "no_load_shunt".into(),
+            serde_json::json!({"winding":winding, "g":1e-5, "b":-2e-5}),
+        );
+        let prepared = prepare(external);
+        let tx = &prepared.transformers[0];
+        assert!(tx.ports.iter().all(|p| {
+            p.current
+                .voltage
+                .iter()
+                .all(|(_, pair)| *pair == [0.0, 0.0])
+        }));
+        assert!(
+            prepared
+                .shunts
+                .iter()
+                .any(|s| s.identity.ends_with(":core:0"))
+        );
+    }
 }

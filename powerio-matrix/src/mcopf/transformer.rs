@@ -391,8 +391,11 @@ fn prepare_ports(
     } = *profile;
     // A rated port on the magnetized winding carries the per unit core
     // admittance of its coil.
+    // BMOPFTools places an explicit no_load_shunt outside the winding
+    // terminal currents. core_shunts still stamps it into the network.
+    let external_core = subtype == "center_tap" && t.extras.contains_key("no_load_shunt");
     let core_on = |winding: usize| -> [f64; 2] {
-        core.filter(|core| core.winding == winding)
+        core.filter(|core| core.winding == winding && !external_core)
             .map_or([0.0, 0.0], |core| {
                 [core.admittance.re * zb, core.admittance.im * zb]
             })
@@ -494,6 +497,22 @@ fn winding_geometry(
         }
         noms.push(calc_coil_voltage(t, j) * w.tap);
         maps.push(pairs);
+    }
+    // The reference engine reads a two terminal winding as one coil, so a
+    // unit that pairs it with a polyphase winding has no coil for coil
+    // ampere-turn balance.
+    if subtype == "n_winding" {
+        let mut counts = t
+            .windings
+            .iter()
+            .map(|w| calc_winding_phase_count(w.conn, &w.terminal_map));
+        let first = counts.next();
+        if counts.any(|count| Some(count) != first) {
+            return Err(unsupported(
+                &t.name,
+                "n-winding windings with different phase counts are not supported by BMOPFTools",
+            ));
+        }
     }
     Ok((maps, noms))
 }
