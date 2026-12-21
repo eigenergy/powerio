@@ -904,6 +904,61 @@ fn sensitivities_write_solver_metadata() {
 }
 
 #[test]
+fn pypsa_directory_replay_keeps_all_bytes_and_explicit_edits_run_the_writer() {
+    let input = repo_file("tests/data/pypsa/example");
+    let tmp = tempfile::tempdir().unwrap();
+    let replay = tmp.path().join("replay");
+    let id_map = tmp.path().join("map.json");
+    let out = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        "--to",
+        "pypsa-csv",
+        "-o",
+        replay.to_str().unwrap(),
+        "--id-map",
+        id_map.to_str().unwrap(),
+    ]);
+    assert_success(&out);
+    let files = |path: &std::path::Path| {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|file| {
+                let file = file.unwrap();
+                (file.file_name(), std::fs::read(file.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = files(&input);
+    assert_eq!(original.len(), 12);
+    assert_eq!(files(&replay), original);
+    assert!(!id_map.exists());
+    let diagnostic = String::from_utf8_lossy(&out.stderr);
+    assert!(diagnostic.contains("EMIT.CLI.ID_MAP_UNAVAILABLE"));
+    assert!(diagnostic.contains("retained source"));
+
+    let fresh = tmp.path().join("fresh");
+    let edited = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        "--from",
+        "pypsa-csv",
+        "--to",
+        "pypsa-csv",
+        "--missing-gen-cost",
+        "zero",
+        "-o",
+        fresh.to_str().unwrap(),
+        "--id-map",
+        id_map.to_str().unwrap(),
+    ]);
+    assert_success(&edited);
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(&id_map).unwrap()).unwrap();
+    assert_eq!(map["format"], "pypsa-csv");
+    assert!(fresh.join("buses.csv").is_file());
+}
+
+#[test]
 fn pypsa_directory_target_requires_output_directory() {
     let case = repo_file("tests/data/case9.m");
     let out = run(&["convert", case.to_str().unwrap(), "--to", "pypsa-csv"]);

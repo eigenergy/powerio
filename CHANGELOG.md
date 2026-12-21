@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- CLI conversion of an unchanged PyPSA CSV directory preserves every source
+  file. Generator cost options still invoke the modeled writer (#1027).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
