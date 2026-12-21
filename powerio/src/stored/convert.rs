@@ -467,7 +467,6 @@ fn encode_scenario_entries<T>(
     set: &PioScenarioSet,
     mut encode: impl FnMut(&PioValue) -> Result<T>,
 ) -> Result<dto::StoredScenarioSet<T>> {
-    check_collection_len("scenario entries", set.values().len())?;
     let scenarios = set
         .values()
         .iter()
@@ -483,6 +482,8 @@ fn encode_scenario_entries<T>(
 }
 
 fn encode_scenario_set(set: &PioScenarioSet) -> Result<dto::StoredValue> {
+    check_collection_len("scenario entries", set.len())?;
+    set.values().validate()?;
     Ok(match set.element_type() {
         BALANCED_NETWORK_TYPE => {
             dto::StoredValue::BalancedNetworkScenarioSet(encode_scenario_entries(set, |value| {
@@ -540,7 +541,7 @@ fn encode_scenario_set(set: &PioScenarioSet) -> Result<dto::StoredValue> {
 
 fn expect_series<'a>(value: &'a PioValue, declared: &str) -> Result<&'a PioTimeSeries> {
     match value {
-        PioValue::TimeSeries(series) => Ok(series),
+        PioValue::TimeSeries(series) if series.type_name() == declared => Ok(series),
         other => Err(collection_element_mismatch(declared, other)),
     }
 }
@@ -802,7 +803,6 @@ fn encode_multiconductor_operating_point_series(
 fn encode_balanced_point_scenarios(
     set: &PioScenarioSet,
 ) -> Result<dto::StoredOperatingPointScenarioSet<crate::BalancedNetwork>> {
-    check_collection_len("scenario entries", set.values().len())?;
     let first = set.values().iter().next().map(|scenario| {
         let PioValue::BalancedOperatingPoint(point) = scenario.value() else {
             return Err(collection_element_mismatch(
@@ -854,7 +854,6 @@ fn encode_balanced_point_scenarios(
 fn encode_multiconductor_point_scenarios(
     set: &PioScenarioSet,
 ) -> Result<dto::StoredOperatingPointScenarioSet<powerio_dist::MulticonductorNetwork>> {
-    check_collection_len("scenario entries", set.values().len())?;
     let first = set.values().iter().next().map(|scenario| {
         let PioValue::MulticonductorOperatingPoint(point) = scenario.value() else {
             return Err(collection_element_mismatch(
@@ -3678,6 +3677,70 @@ mod collection_ir_tests {
             value,
         )])
         .unwrap()
+    }
+
+    #[test]
+    fn reordered_entries_round_trip_with_their_own_probabilities() {
+        let mut set = PioScenarioSet::from_scenarios(vec![
+            Scenario::new(
+                ScenarioId::new("low").unwrap(),
+                Some(0.4),
+                PioValue::from(network()),
+            ),
+            Scenario::new(
+                ScenarioId::new("high").unwrap(),
+                Some(0.6),
+                PioValue::from(network()),
+            ),
+        ])
+        .unwrap();
+        {
+            let mut it = set.iter_mut();
+            std::mem::swap(it.next().unwrap(), it.next().unwrap());
+        }
+        let text = emit_module(&PioModule::new(PioValue::ScenarioSet(set))).unwrap();
+        let module = read_module(&text).unwrap();
+        let PioValue::ScenarioSet(back) = module.value() else {
+            unreachable!()
+        };
+        let entries = back.values();
+        assert_eq!(entries.entry_at(0).unwrap().id().as_str(), "high");
+        assert_eq!(entries.entry("low").unwrap().probability(), Some(0.4));
+        assert_eq!(entries.entry("high").unwrap().probability(), Some(0.6));
+    }
+
+    #[test]
+    fn scenario_edits_cannot_write_invalid_weights_or_change_a_nested_type() {
+        for value in [
+            PioValue::from(network()),
+            PioValue::from(balanced_point_series().get(0).unwrap().clone()),
+        ] {
+            let scenario =
+                |id: &str, p| Scenario::new(ScenarioId::new(id).unwrap(), p, value.clone());
+            for (id, p, code) in [
+                ("new", Some(0.8), "VALIDATE.SCENARIO.PROBABILITY_SUM"),
+                ("new", None, "VALIDATE.SCENARIO.MISSING_PROBABILITY"),
+                ("new", Some(-0.1), "VALIDATE.SCENARIO.INVALID_PROBABILITY"),
+                ("b", Some(0.5), "VALIDATE.SCENARIO.DUPLICATE_ID"),
+            ] {
+                let mut set = PioScenarioSet::from_scenarios(vec![
+                    scenario("a", Some(0.5)),
+                    scenario("b", Some(0.5)),
+                ])
+                .unwrap();
+                *set.iter_mut().next().unwrap() = scenario(id, p);
+                let error = emit_module(&PioModule::new(PioValue::ScenarioSet(set))).unwrap_err();
+                assert_eq!(error.diagnostics()[0].code(), code);
+            }
+        }
+        let PioValue::ScenarioSet(mut set) =
+            PioValue::from(one_scenario(balanced_network_series()))
+        else {
+            unreachable!()
+        };
+        let empty = TimeSeries::<powerio_dist::MulticonductorNetwork>::new(vec![], vec![]).unwrap();
+        *set.get_mut("base").unwrap() = PioValue::from(empty);
+        emit_module(&PioModule::new(PioValue::ScenarioSet(set))).unwrap_err();
     }
 
     fn assert_ir_round_trip(value: PioValue, expected_type: &str) {
