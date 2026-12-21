@@ -1630,7 +1630,7 @@ fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
     powerio_dist::parse(source).unwrap().value().clone()
 }
 
-fn two_bus(transformer: serde_json::Value, secondary: &[&str]) -> serde_json::Value {
+fn two_bus(transformer: &serde_json::Value, secondary: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "bus": {
             "s": {"terminal_names": ["a", "b", "n"], "perfectly_grounded_terminals": ["n"]},
@@ -1650,7 +1650,7 @@ fn n_winding_units_with_different_phase_counts_are_refused() {
     let net = parsed(
         "mixed.json",
         &two_bus(
-            serde_json::json!({"n_winding": {"tx": {
+            &serde_json::json!({"n_winding": {"tx": {
                 "s_rating": 1000.0,
                 "windings": [
                     {"bus": "s", "terminal_map": ["a", "b"], "configuration": "DELTA",
