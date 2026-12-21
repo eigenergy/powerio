@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- CLI conversion of an unchanged PyPSA CSV directory preserves every source
+  file. Generator cost options still invoke the modeled writer (#1027).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
@@ -10,6 +13,9 @@
 
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
+
+- Scenario lookup follows whole-entry edits and reordering. IR writing rejects
+  duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 
 ## 0.12.7
 
