@@ -48,45 +48,78 @@
 - `serialize_diagnostics` returns the JSON text of a diagnostics array, where
   `serialize` returns an `EmitResult`: a diagnostics array is not a module
   document and has no artifacts or findings of its own.
-- Public `powerio-matrix` signatures return `sprs::CsMat`, and some public
-  coefficient types contain `num_complex::Complex64`. These dependencies are
-  part of PowerIO's compatibility guarantees. Their pre-1.0 versions do not
-  inherently prevent PowerIO 1.0, but changing their public types would break
-  consumers. Before 1.0, choose either a documented commitment to those types
-  throughout PowerIO 1.x or owned matrix/complex interfaces with explicit
-  adapters. That decision remains open; updating a lockfile alone does not
-  settle it.
+
+## Third-party Rust types
+
+A consumer can name the exact type returned by a PowerIO function, passed
+as an argument or stored in a public field. It can also rely on a trait
+implementation. For example, `SparseMatrix` is `sprs::CsMat<f64>`,
+`PiModel::calc_block` returns four `num_complex::Complex64` values, and
+`GridfmTables` exposes Arrow `RecordBatch` fields with `gridfm` enabled.
+
+<!-- public-dependencies:start -->
+| Rustdoc crate | Cargo series | Public paths | Defining PowerIO libraries |
+| --- | --- | --- | --- |
+| `anyhow` | 1 | `Result` | `powerio-cli` |
+| `arrow_array` | 60 | `record_batch::RecordBatch` | `powerio-matrix` |
+| `num_complex` | 0.4 | `Complex64` | `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-tnd`, `powerio-tx` |
+| `schemars` | 1 | `schema::Schema` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
+| `schemars` | 1 | `JsonSchema`, `generate::SchemaGenerator` | `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
+| `serde_core` | 1 | `de::Deserialize`, `de::Deserializer`, `ser::Serialize`, `ser::Serializer` | `powerio`, `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
+| `serde_core` | 1 | `de::DeserializeSeed`, `de::Error`, `de::MapAccess`, `de::Visitor`, `de::value::MapAccessDeserializer` | `powerio-core` |
+| `serde_json` | 1 | `value::Value` | `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-tx` |
+| `serde_json` | 1 | `map::Map` | `powerio-core`, `powerio-tx` |
+| `sprs` | 0.11 | `sparse::CsMat` | `powerio-matrix` |
+<!-- public-dependencies:end -->
+
+These are the paths rustdoc resolves for each library with all features
+enabled, including optional `schema` and `gridfm`. A path may name a
+defining crate behind a re-export, such as `serde_core` behind `serde` or
+`arrow_array` behind `arrow`. Consumers can use the public re-exports.
+The inventory groups paths by the PowerIO libraries that name them
+directly. Public re-exports of those libraries inherit the same obligations.
+
+For the 1.0 review, the proposed default keeps the numerical types in these
+compatible series throughout 1.x. Changing their identities would require a
+breaking release or a parallel interface with explicit conversions. Review
+the remaining traits, JSON values and error types before making the same
+commitment. [Track the decisions in #1029](https://github.com/eigenergy/powerio/issues/1029).
+
+Run the inventory from the repository root with Python 3.11 or newer and
+the indicated Rust nightly. Review the diff before adding `--write` to
+refresh this table. The standalone consumer checks the numerical types
+against its own dependency versions.
+
+```sh
+rustup run nightly-2026-12-21 python3 scripts/check-public-dependencies.py
+cargo check --manifest-path evals/public-api/Cargo.toml
+```
 
 ## Path to 1.0
 
-The 0.12 API separates source/provenance (`PioModule`) from electrical values,
-keeps balanced and conductor-resolved networks distinct, and derives matrices
-and problem instances explicitly. A new format maps to a shared model instead
-of requiring pairwise converters. Owner-rooted C/Julia handles and lazy Python
-access avoid using serialized IR as an internal binding protocol. These are
-useful stable boundaries; a 1.0 promise still needs evidence for their semantics.
+Keep the source and provenance in `PioModule`, the two electrical models
+independent, and matrices and problem instances derived explicitly. New
+formats can use those models. C and Julia handles keep their owner alive,
+and Python exposes typed views lazily.
 
-Before the next breaking bump, close the conventions and reference/slack
-questions ([#700](https://github.com/eigenergy/powerio/issues/700),
-[#713](https://github.com/eigenergy/powerio/issues/713)), decide the exposed
-guarantees for numerical types above, and review the public 1.0 milestone's remaining
-CGMES difference models, boundary assembly and DGS reader work
-([#459](https://github.com/eigenergy/powerio/issues/459),
+The 1.0 gates cover terminal powers, angle references, balancing and ratings
+([#700](https://github.com/eigenergy/powerio/issues/700),
+[#713](https://github.com/eigenergy/powerio/issues/713),
+[#841](https://github.com/eigenergy/powerio/issues/841)). Require safe
+edits, validated derived data, a reviewed public API diff, binding parity,
+archived-schema reads and independently verified electrical agreement on
+each supported profile. Report limitations explicitly.
+
+CGMES difference models, multi-authority assembly and the DGS reader are
+scheduled after 1.0 ([#459](https://github.com/eigenergy/powerio/issues/459),
 [#457](https://github.com/eigenergy/powerio/issues/457),
-[#150](https://github.com/eigenergy/powerio/issues/150)). A feature can be explicitly
-deferred by maintainers; it must not silently disappear from the milestone.
-Require compatibility checks against the last published series, binding parity,
-archived-schema reads, and independently validated conversion profiles.
-Unsupported target features need truthful diagnostics, not an all-green matrix.
+[#150](https://github.com/eigenergy/powerio/issues/150)).
 
-Keep one release series as the compatibility boundary. Do not introduce another
-ABI counter or restart an independent IR counter: the C interface uses the
-release series, and each published schema names that release, even when its payload layout is
-unchanged. The release check requires the schema identifier to match the core
-release version; prerelease suffixes remain in producer metadata. Published
-snapshots remain immutable. This avoids a separately managed schema counter.
-At 1.0 the stable series becomes 1.x rather than 0.12.x. This is a path to a
-stable API, not a claim that today's outstanding decisions are already resolved.
+The C ABI and IR use the same compatibility boundary as the release.
+Each published schema names its release, even if the layout is unchanged.
+Published snapshots remain immutable. The release check compares the
+schema identifier with the core version. Prerelease suffixes remain in
+producer metadata. At 1.0 the stable series becomes 1.x.
 
 ## Versions
 
