@@ -84,6 +84,41 @@ The sensitivity and DC OPF builders use a transposed incidence factor
 internally, and that factor stays internal rather than becoming a second
 public incidence API.
 
+## HVDC terminal powers
+
+At each AC terminal, positive power flows **from the bus into the device**.
+Generator outputs `pg` and `qg` stay positive for generation. For an aggregate
+HVDC link, `Hvdc::calc_bus_to_device_powers` gives the two terminal powers.
+Their active components sum to the loss. Negate each terminal once for
+the corresponding bus injection, as `Hvdc::calc_terminal_injections` does.
+The line methods report the schedule even for a disconnected link.
+`BalancedNetwork::calc_hvdc_injections` excludes offline links and links
+with an inactive terminal.
+
+The 0.12 storage and binding fields keep the MATPOWER signs. In the table,
+the from bus is 30 and the to bus is 4. The transfer goes from 4 to 30
+and loses 3 MW.
+
+| Quantity | Stored Rust, Python and IR | C and Julia field | Stored value | Bus into device |
+| --- | --- | --- | ---: | ---: |
+| From active | `pf` | `from_active_power_mw` | −97 MW | −97 MW |
+| From reactive | `qf` | `from_reactive_power_mvar` | −11 MVAr | +11 MVAr |
+| To active | `pt` | `to_active_power_mw` | −100 MW | +100 MW |
+| To reactive | `qt` | `to_reactive_power_mvar` | +6 MVAr | −6 MVAr |
+
+The raw link injects 97 MW at bus 30 and withdraws 100 MW at bus 4.
+On a 100 MVA base, PowerModels JSON states the bus-to-device powers as
+`(−0.97, 0.11)` and `(1.00, −0.06)` per unit. The CLI and WASM converter
+use that same target convention. Rust normalized views keep the stored
+signs and divide the powers by the system base.
+
+A fixed injection describes one scheduled AC operating point. It cannot
+recover DC nodes, converter equations, operating modes or a full loss
+curve. Use the [explicit AC/DC equipment](matpower-acdc.md) for those
+inputs. Applying the equivalent injections as well would count the
+transfer twice. The [terminal convention discussion](https://github.com/eigenergy/powerio/issues/700)
+tracks the migration of the stored signs and public fields.
+
 ## Stated-state balance
 
 A case saved from a converged power flow stores bus voltages that balance

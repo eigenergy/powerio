@@ -673,7 +673,12 @@ pub struct PioBalancedHvdcConverterView {
     pub has_regulating_terminal: bool,
 }
 
-/// One balanced two terminal HVDC line.
+/// One balanced two terminal HVDC line in the stored MATPOWER signs.
+///
+/// From active power is positive into the link. To active power and both
+/// reactive powers are positive into their buses. To obtain the powers
+/// drawn from each bus, use (from_active, -from_reactive) and
+/// (-to_active, -to_reactive). The active loss is from_active - to_active.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PioBalancedHvdcView {
@@ -21021,7 +21026,13 @@ mod tests {
     }
 
     unsafe fn parse_case9() -> *mut PioModule {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/case9.m");
+        unsafe { parse_matpower_fixture("case9.m") }
+    }
+
+    unsafe fn parse_matpower_fixture(name: &str) -> *mut PioModule {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/data")
+            .join(name);
         let path = path.to_string_lossy();
         let mut error = std::ptr::null_mut();
         let source = unsafe { pio_source_open(path.as_ptr().cast(), path.len(), &mut error) };
@@ -22953,6 +22964,47 @@ mod tests {
                 }
                 pio_calculation_instance_release(instance);
             }
+        }
+    }
+
+    #[test]
+    fn hvdc_terminal_signs_survive_parent_handle_release() {
+        unsafe {
+            let module = parse_matpower_fixture("hvdc/terminal_powers.m");
+            let value = pio_module_value(module);
+            let mut error = std::ptr::null_mut();
+            let network = pio_value_balanced_network(value, &mut error);
+            assert!(!network.is_null(), "{}", error_text(error));
+            pio_module_release(module);
+            pio_value_release(value);
+            assert_eq!(pio_balanced_network_hvdc_count(network), 3);
+            let expected = [
+                (true, -97., -100., -11., 6.),
+                (true, 50., 47., 3., -8.),
+                (false, 15., 12., 4., 2.),
+            ];
+            for (i, row) in expected.into_iter().enumerate() {
+                let mut out = std::mem::MaybeUninit::<PioBalancedHvdcView>::uninit();
+                assert!(pio_balanced_network_hvdc_at(
+                    network,
+                    i,
+                    out.as_mut_ptr(),
+                    &mut error
+                ));
+                let line = out.assume_init();
+                assert_eq!((line.from_bus_id, line.to_bus_id), (30, 4));
+                assert_eq!(
+                    (
+                        line.in_service,
+                        line.from_active_power_mw,
+                        line.to_active_power_mw,
+                        line.from_reactive_power_mvar,
+                        line.to_reactive_power_mvar
+                    ),
+                    row
+                );
+            }
+            pio_balanced_network_release(network);
         }
     }
 

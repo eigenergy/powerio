@@ -51,6 +51,29 @@ const IR_DIAGNOSTIC_FIELDS: [&str; 9] = [
 ];
 
 #[test]
+fn hvdc_terminal_powers_follow_the_target_convention() {
+    let case = repo_file("tests/data/hvdc/terminal_powers.m");
+    let result = run(&[
+        "convert",
+        case.to_str().unwrap(),
+        "--to",
+        "powermodels-json",
+        "-o",
+        "-",
+    ]);
+    assert_success(&result);
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let line = &doc["dcline"]["1"];
+    assert_eq!(doc["per_unit"], true);
+    assert_eq!(line["f_bus"], 30);
+    assert_eq!(line["t_bus"], 4);
+    for (key, want) in [("pf", -0.97), ("pt", 1.), ("qf", 0.11), ("qt", -0.06)] {
+        assert!((line[key].as_f64().unwrap() - want).abs() < 1e-12, "{key}");
+    }
+    assert_eq!(doc["dcline"]["3"]["br_status"], 0);
+}
+
+#[test]
 fn convert_reads_a_case_from_stdin_with_a_declared_format() {
     let case = std::fs::read(repo_file("tests/data/case9.m")).unwrap();
     let out = run_with_stdin(
