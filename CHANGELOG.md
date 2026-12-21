@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+- The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
+  windings have different phase counts, as BMOPFTools does.
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
+
+- AC Jacobian refresh rejects a changed bus order, admittance inputs or
+  incompatible power injection before changing the cached matrix (#1026).
 
 ## 0.12.7
 

@@ -491,6 +491,22 @@ fn winding_geometry(
         noms.push(calc_coil_voltage(t, j) * w.tap);
         maps.push(pairs);
     }
+    // The reference engine reads a two terminal winding as one coil, so a
+    // unit that pairs it with a polyphase winding has no coil for coil
+    // ampere-turn balance.
+    if subtype == "n_winding" {
+        let mut counts = t
+            .windings
+            .iter()
+            .map(|w| calc_winding_phase_count(w.conn, &w.terminal_map));
+        let first = counts.next();
+        if counts.any(|count| Some(count) != first) {
+            return Err(unsupported(
+                &t.name,
+                "n-winding windings with different phase counts are not supported by BMOPFTools",
+            ));
+        }
+    }
     Ok((maps, noms))
 }
 
