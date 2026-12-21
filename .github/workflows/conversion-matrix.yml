@@ -161,16 +161,23 @@ jobs:
         julia --startup-file=no --project=evals/validation -e 'using Pkg; Pkg.instantiate()'
         julia --startup-file=no --project=powerio-dist/tools/pmd -e 'using Pkg; Pkg.instantiate()'
         julia --startup-file=no --project=target/pf-julia-powersystems -e 'using Pkg; Pkg.add([PackageSpec(name="PowerSystems", version="5.12.5"), PackageSpec(name="PowerFlows", version="0.25.5"), PackageSpec(name="JSON")])'
-    - name: Find previous results for the base commit
+    - name: Find the previous successful main electrical comparison
       env:
         GH_TOKEN: ${{ github.token }}
-        HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
       run: |
-        base=$(gh run list --workflow conversion-matrix.yml --commit "$POWERIO_MATRIX_BASE_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-        branch=$(gh run list --workflow conversion-matrix.yml --branch "$HEAD_BRANCH" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-        for previous in $base $branch; do
-          if gh run download "$previous" -n power-flow-conversion-evidence -D target/previous-power-flow; then
-            echo "PREVIOUS_REPORT=$PWD/target/previous-power-flow/report.json" >> "$GITHUB_ENV"
+        # A recently merged base may still be running. Use evidence from
+        # earlier main pushes only, never from an earlier revision of a PR.
+        runs=$(gh run list --workflow conversion-matrix.yml --event push --branch main \
+          --status success --limit 20 --json databaseId,headSha,number)
+        candidates=$(jq -r --arg base "$POWERIO_MATRIX_BASE_SHA" --argjson current "$GITHUB_RUN_NUMBER" '
+          map(select(.number < $current))
+          | sort_by([.headSha == $base, .number]) | reverse | .[].databaseId' <<< "$runs")
+        for previous in $candidates; do
+          directory="$PWD/target/previous-power-flow/$previous"
+          if gh run download "$previous" -n power-flow-conversion-evidence -D "$directory" &&
+              test -s "$directory/report.json"; then
+            echo "PREVIOUS_REPORT=$directory/report.json" >> "$GITHUB_ENV"
+            echo "Comparing against main run $previous"
             break
           fi
         done
@@ -185,13 +192,11 @@ jobs:
         bash evals/power-flow/install_matpower.sh
         target/power-flow-venv/bin/python -m unittest discover -s evals/power-flow
         target/power-flow-venv/bin/python evals/power-flow/prepare_corpus.py --powersystems-project "$POWERSYSTEMS_PROJECT"
-        options=()
-        if [[ -n "${PREVIOUS_REPORT:-}" && -f "$PREVIOUS_REPORT" ]]; then
-          options+=(--previous "$PREVIOUS_REPORT")
-        fi
+        : "${PREVIOUS_REPORT:?No prior main evidence found. Check artifact availability before qualifying a candidate.}"
+        options=(--previous "$PREVIOUS_REPORT")
         target/power-flow-venv/bin/python evals/power-flow/benchmark.py \
           --powerio target/power-flow-cargo/debug/powerio --output target/power-flow-report "${options[@]}"
-        target/power-flow-venv/bin/python evals/power-flow/check_coverage.py target/power-flow-report/report.json
+        target/power-flow-venv/bin/python evals/power-flow/check_coverage.py target/power-flow-report/report.json "${options[@]}"
     - name: Add electrical results to run summary
       if: always() && hashFiles('target/power-flow-report/matrix.md') != ''
       run: cat target/power-flow-report/summary.md target/power-flow-report/matrix.md >> "$GITHUB_STEP_SUMMARY"

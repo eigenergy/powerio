@@ -68,7 +68,11 @@ class ReleaseSafety(unittest.TestCase):
             helper.validate_source_runs(runs, SHA)
 
     def test_converter_success_is_checked_in_the_docs_caller(self):
-        names = {"rust.yml", "python.yml", "docs.yml", "julia-binding.yml", "powsybl.yml"}
+        names = {
+            "rust.yml", "python.yml", "docs.yml", "julia-binding.yml", "powsybl.yml",
+            "cim-schema.yml", "ravens-schema.yml", "conversion-matrix.yml", "sienna-interop.yml",
+        }
+        self.assertEqual(helper.MAIN_WORKFLOWS, names)
         runs = [source_run(name, id=index) for index, name in enumerate(sorted(names))]
         docs = next(run for run in runs if run["path"].endswith("/docs.yml"))
         with patch.object(helper, "report_jobs", return_value=converter_jobs()) as jobs:
@@ -345,14 +349,49 @@ class ReleaseSafety(unittest.TestCase):
             helper.report("job:1", "Build: success | https://github.com/example")
             self.assertEqual(output.call_count, 2)
 
+    @staticmethod
+    def npm_document():
+        return {
+            "name": "powerio-wasm", "version": "0.11.6",
+            "dist": {
+                "tarball": "https://registry.npmjs.org/powerio-wasm/-/powerio-wasm-0.11.6.tgz",
+                "integrity": "sha512-" + "A" * 86 + "==",
+            },
+        }
+
+    def test_npm_requires_the_named_version_and_archive(self):
+        doc = self.npm_document()
+        self.assertTrue(helper.published_npm_version(doc, "0.11.6"))
+        for wrong in (
+            None, {}, dict(doc, name="powerio"), dict(doc, version="0.11.60"),
+            dict(doc, deprecated="bad build"), dict(doc, dist={}),
+            dict(doc, dist=dict(doc["dist"], tarball="https://example.org/other.tgz")),
+            dict(doc, dist=dict(doc["dist"], integrity="sha512-")),
+        ):
+            self.assertFalse(helper.published_npm_version(wrong, "0.11.6"))
+
+    def test_missing_npm_run_blocks_publication_verification(self):
+        def runs(endpoint, key):
+            for workflow, name in (("crates.yml", "crates.io"), ("python.yml", "Python")):
+                if workflow in endpoint:
+                    return [source_run(workflow, event="release", display_title=f"PowerIO {name} v0.11.6")]
+            return [source_run("npm.yml", event="release", display_title="PowerIO npm v0.11.60")]
+
+        with (
+            patch.object(helper, "collection", side_effect=runs),
+            patch.object(helper, "api", return_value=[]),
+            patch.object(helper, "report_jobs", return_value=[]),
+            patch.object(helper, "public_json") as registry,
+        ):
+            with self.assertRaisesRegex(helper.ReleaseError, "Timed out"):
+                helper.follow_publication(SHA, "b" * 40, "0.11.6", "v0.11.6", 0)
+            registry.assert_not_called()
+
     def test_publication_completion_counts_the_verified_crates(self):
         def runs(endpoint, key):
-            crates = "crates.yml" in endpoint
-            return [source_run(
-                "crates.yml" if crates else "python.yml",
-                event="release",
-                display_title=f"PowerIO {'crates.io' if crates else 'Python'} v0.11.6",
-            )]
+            workflow = endpoint.split("/workflows/")[1].split("/")[0]
+            name = {"crates.yml": "crates.io", "python.yml": "Python", "npm.yml": "npm"}[workflow]
+            return [source_run(workflow, event="release", display_title=f"PowerIO {name} v0.11.6")]
 
         document = {
             "info": {"version": "0.11.6"},
@@ -368,13 +407,15 @@ class ReleaseSafety(unittest.TestCase):
             patch.object(helper, "collection", side_effect=runs),
             patch.object(helper, "report_jobs", return_value=[]),
             patch.object(helper, "api", return_value=[]),
-            patch.object(helper, "public_json", return_value=document) as registry,
+            patch.object(helper, "public_json", side_effect=lambda url:
+                self.npm_document() if url == "https://registry.npmjs.org/powerio-wasm/0.11.6" else document) as registry,
             patch.object(helper, "julia_registered_release", return_value=True),
             redirect_stdout(output),
         ):
             self.assertEqual(helper.follow_publication(SHA, "b" * 40, "0.11.6", "v0.11.6", 0), 0)
-        self.assertEqual(registry.call_count, 3)
-        self.assertIn("GitHub release, 2 crates, PyPI", output.getvalue())
+        self.assertEqual(registry.call_count, 4)
+        registry.assert_any_call("https://registry.npmjs.org/powerio-wasm/0.11.6")
+        self.assertIn("GitHub release, 2 crates, PyPI, npm", output.getvalue())
 
     def test_timeout_does_not_invent_success(self):
         with self.assertRaises(helper.ReleaseError):
@@ -441,15 +482,8 @@ class PublicationTransaction(unittest.TestCase):
 
         def api(path, method="GET", data=None, missing_ok=False):
             release_path = f"repos/{helper.REPO}/releases/{self.RELEASE_ID}"
-            if method == "PATCH" and path == release_path:
+            if method != "GET":
                 writes.append((path, method))
-                release.update(data)
-                # Draft updates may substitute the draft URL's placeholder if
-                # tag_name is omitted; an unpinned target follows mutable main.
-                release["tag_name"] = data.get("tag_name", "untagged-fixture")
-                release["target_commitish"] = data.get("target_commitish", "main")
-                release["published_at"] = "2026-01-01T00:00:00Z"
-                return copy.deepcopy(release)
             self.assertEqual(method, "GET", f"Unexpected write: {path}")
             if path == release_path:
                 return dict(copy.deepcopy(release), **(readback or {}))
@@ -476,20 +510,25 @@ class PublicationTransaction(unittest.TestCase):
         ):
             yield release, writes, follow
 
-    def test_verified_publication_keeps_exact_tag_commit_and_release_identity(self):
+    def test_verified_draft_stops_at_maintainer_review_without_writes(self):
         with self.transaction() as (release, writes, follow):
-            assets = copy.deepcopy(release["assets"])
-            self.assertEqual(self.run_helper(), 0)
-            self.assertEqual(release["id"], self.RELEASE_ID)
-            self.assertEqual(release["tag_name"], self.TAG)
-            self.assertEqual(release["target_commitish"], SHA)
-            self.assertFalse(release["draft"])
-            self.assertTrue(release["published_at"])
-            self.assertEqual(release["body"], "Reviewed notes")
-            self.assertEqual(release["assets"], assets)
-            self.assertEqual(writes, [(f"repos/{helper.REPO}/releases/{self.RELEASE_ID}", "PATCH")])
-            follow.assert_called_once()
-            self.assertEqual(follow.call_args.args[:4], (SHA, self.JULIA_SHA, self.VERSION, self.TAG))
+            before = copy.deepcopy(release)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(self.run_helper(), 3)
+            self.assertEqual(release, before)
+            self.assertIn(release["html_url"], output.getvalue())
+            self.assertIn("Publish in GitHub", output.getvalue())
+            self.assertEqual(writes, [])
+            follow.assert_not_called()
+
+    def test_changed_draft_is_rechecked_before_handoff(self):
+        for change in ({"draft": False}, {"id": self.RELEASE_ID + 1}, {"assets": []}):
+            with self.subTest(change=change), self.transaction(readback=change) as (_, writes, follow):
+                with self.assertRaises(helper.ReleaseError):
+                    self.run_helper()
+                self.assertEqual(writes, [])
+                follow.assert_not_called()
 
     def test_wrong_tag_draft_is_not_repaired_or_published_implicitly(self):
         with self.transaction(tag="untagged-fixture") as (release, writes, follow):
@@ -504,10 +543,10 @@ class PublicationTransaction(unittest.TestCase):
             {"tag_name": "untagged-fixture"}, {"id": self.RELEASE_ID + 1},
             {"draft": True}, {"published_at": None},
         ):
-            with self.subTest(change=change), self.transaction(readback=change) as (_, writes, follow):
+            with self.subTest(change=change), self.transaction(draft=False, readback=change) as (_, writes, follow):
                 with self.assertRaises(helper.ReleaseError):
                     self.run_helper()
-                self.assertEqual(len(writes), 1)
+                self.assertEqual(writes, [])
                 follow.assert_not_called()
 
     def test_resume_of_published_release_does_not_patch_again(self):
