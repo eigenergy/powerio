@@ -499,31 +499,56 @@ fn injections_without_a_stated_substation_terminal_get_their_own_xiidm_node() {
 }
 
 #[test]
-fn equipment_at_a_bus_outside_the_stated_hierarchy_is_reported_not_written_bare() {
-    // Bus 1 belongs to no substation, so neither the generator there nor the
-    // line to it has a voltage level to be written in.
-    let p = helpers::parse_str(PARTIAL_SUBSTATION_DATA, "psse").unwrap();
-    let out = helpers::emit_value(&p.network, TargetFormat::Xiidm).unwrap();
-    let diagnostics = out.render_diagnostics();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|line| line.starts_with("EMIT.XIIDM.RECORD_DROPPED")
-                && line.contains("`generator/bus-1` at bus 1")),
-        "{diagnostics:#?}"
-    );
-    assert!(
-        diagnostics
-            .iter()
-            .any(|line| line.starts_with("EMIT.XIIDM.RECORD_DROPPED")
-                && line.contains("`branch/1-2`")
-                && line.contains("terminal(s) 1")),
-        "{diagnostics:#?}"
-    );
-    assert!(!out.text.contains("<iidm:line "), "{}", out.text);
-    let back = helpers::parse_str(&out.text, "xiidm").unwrap();
-    assert_eq!(back.network.branches().len(), 0);
-    assert_eq!(back.network.generators().len(), 0);
+fn uncovered_bus_gets_a_level_without_replacing_stated_nodes() {
+    let mut p = helpers::parse_str(PARTIAL_SUBSTATION_DATA, "psse").unwrap();
+    p.network.generators_mut()[0].active_power_control =
+        Some(powerio_tx::ActivePowerControl::new(true));
+    for uid in ["bus-1", "B1", "powerio-vl-1", "powerio-substation-1"] {
+        p.network.generators_mut()[0].uid = Some(uid.to_owned());
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let out = helpers::emit_value(&p.network, target).unwrap();
+            let diagnostics = out.render_diagnostics();
+            assert!(
+                diagnostics.iter().any(
+                    |line| line.contains("VALUE_DEFAULTED") && line.contains("uncovered bus 1")
+                ),
+                "{diagnostics:#?}"
+            );
+            assert!(
+                !diagnostics
+                    .iter()
+                    .any(|line| line.contains("RECORD_DROPPED")),
+                "{diagnostics:#?}"
+            );
+            let back = helpers::parse_str(&out.text, target.token())
+                .unwrap()
+                .network;
+            assert_eq!(back.buses().len(), 2);
+            assert_eq!(back.branches().len(), 1);
+            assert_eq!(back.generators().len(), 1);
+            assert_eq!(back.loads().len(), 2);
+            let generator = &back.generators()[0];
+            assert_eq!(generator.uid.as_deref(), Some(uid));
+            assert!(generator.active_power_control.is_some());
+            assert_eq!(back.branches()[0].from, generator.bus);
+            assert_eq!(back.branches()[0].to, back.loads()[0].bus);
+            assert_ne!(generator.bus, back.loads()[0].bus);
+            let detailed = back.detailed_connectivity().as_ref().unwrap();
+            assert_eq!(detailed.voltage_levels.len(), 2);
+            assert_eq!(detailed.bus_breaker_buses.len(), 1);
+            assert_eq!(detailed.internal_connections.len(), 3);
+            // Nothing derived is written back into the source hierarchy.
+            assert_eq!(
+                p.network
+                    .detailed_connectivity()
+                    .as_ref()
+                    .unwrap()
+                    .voltage_levels
+                    .len(),
+                1
+            );
+        }
+    }
 }
 
 #[test]
@@ -535,6 +560,15 @@ fn active_power_control_never_references_an_omitted_injection() {
     battery.uid = Some("omitted-battery".into());
     battery.active_power_control = Some(powerio_tx::ActivePowerControl::new(true));
     parsed.network.storage_mut().push(battery);
+    // A stated but unusable terminal cannot be repaired by adding a level.
+    let detailed =
+        std::sync::Arc::make_mut(parsed.network.detailed_connectivity_mut().as_mut().unwrap());
+    for (kind, id) in [("generator", "bus-1"), ("storage", "omitted-battery")] {
+        let mut terminal = detailed.terminals[0].clone();
+        terminal.equipment = powerio_core::ComponentId::new(kind, id).unwrap();
+        terminal.node = None;
+        detailed.terminals.push(terminal);
+    }
     for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
         let out = helpers::emit_value(&parsed.network, target).unwrap();
         assert!(
@@ -581,6 +615,10 @@ fn slack_terminal_never_references_a_partly_placeable_branch() {
     terminal.equipment = powerio_core::ComponentId::new("branch", "1-2").unwrap();
     terminal.terminal = 2;
     detailed.terminals.clear();
+    let mut unusable = terminal.clone();
+    unusable.terminal = 1;
+    unusable.node = None;
+    detailed.terminals.push(unusable);
     detailed.terminals.push(terminal);
     for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
         let out = helpers::emit_value(&parsed.network, target).unwrap();
