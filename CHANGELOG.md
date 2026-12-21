@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
+  windings have different phase counts, as BMOPFTools does.
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 
