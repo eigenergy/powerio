@@ -12,8 +12,15 @@
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
+- OpenDSS parsing preserves a normally open switch when either terminal is
+  fully open and the switch uses the default electrical parameters (#991,
+  Burhan Abdullah in #1017).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
+
+- XIIDM and JIIDM export add voltage levels for buses missing from a partial
+  substation hierarchy, keeping their generators and branches connected (#837).
 
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
