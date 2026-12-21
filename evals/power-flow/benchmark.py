@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from pathlib import Path
 from solvers import HERE, ROOT, SOLVERS, solve_many
 
 sys.path.insert(0, str(ROOT / "evals/validation"))
-from native_fidelity import write_reactance_error
+from native_fidelity import CASES, verify_fixtures, write_reactance_error
 
 # A file extension of None indicates a multi-file format. A target's
 # availability here describes PowerIO's writer, independent of solver coverage.
@@ -491,6 +492,37 @@ def compare(source, target, original_ir=None, element_map=None, pairing=None):
                   metrics=metrics, matched_labels=pairing, **solvers)
 
 
+def fixed_tap_controls(source, directory):
+    """Use the vendor inputs, keeping their written taps before the very first solve."""
+    directory.mkdir()
+    for file in CASES["ieee13"]["digests"]:
+        name = Path(file).name
+        if name != source.name:
+            shutil.copyfile(source.parent / name, directory / name)
+    lines = source.read_text().splitlines()
+    [first_solve] = [i for i, line in enumerate(lines) if line.strip().lower() == "solve"]
+    lines.insert(first_solve, "Set ControlMode=Off")
+    fixed = directory / source.name
+    fixed.write_text("\n".join(lines) + "\n")
+    lines.insert(first_solve + 1, "Edit Transformer.Reg1 wdg=2 tap=1.05")
+    wrong = directory / "wrong-tap.dss"
+    wrong.write_text("\n".join(lines) + "\n")
+    return fixed, wrong
+
+
+def vendor_line_order(deck):
+    """Replay one generated IEEE 13-bus file with only declaration order changed."""
+    lines = deck.read_text().splitlines()
+    wires = [line for line in lines if line.lower().startswith("new line.")]
+    rest = [line for line in lines if not line.lower().startswith("new line.")]
+    if len(wires) != 12 or any(line.startswith("~") for line in lines):
+        raise ValueError("expected twelve single-line IEEE 13-bus line declarations")
+    after = max(i for i, line in enumerate(rest) if line.lower().startswith("new capacitor.")) + 1
+    reordered = deck.with_name("line-order-control.dss")
+    reordered.write_text("\n".join(rest[:after] + wires + rest[after:]) + "\n")
+    return reordered
+
+
 def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=()):
     formats = TARGETS[case["family"]]
     root = work / case["id"]
@@ -566,6 +598,10 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
             binary, output_solver_format, forward, target_ir, operating_point, case["family"], pair["check_target_data"])
         if case["id"] == "opendss-ieee13" and target == "dss":
             requests[key + "/pmd-direct"] = ("dss-pmd", forward, target_ir, operating_point)
+            fixed, wrong = fixed_tap_controls(source, root / "fixed")
+            requests[key + "/fixed"] = ("dss", fixed, None, "fixed taps")
+            requests[key + "/wrong-tap"] = ("dss", wrong, None, "wrong tap")
+            requests[key + "/line-order"] = ("dss", vendor_line_order(forward), None, "fixed taps")
         if target == "pandapower-json":
             requests[key + "/lightsim-direct"] = ("pandapower-lightsim", forward, target_ir, operating_point)
         ready[key + "/direct"] = (target, "direct", original, element_map)
@@ -630,6 +666,81 @@ def markdown(report):
     return "\n".join(lines)
 
 
+def coverage(cases):
+    comparisons = [pair[direction] for case in cases.values() for pair in case["conversions"].values()
+                   for direction in PAIRWISE]
+    voltage_checks = [c for c in comparisons if c.get("nodes_compared", 0) > 0
+                      and any(c.get("metrics", {}).get(key, {}).get("status") in MEASURED
+                              for key in ("voltage_V", "voltage_pu"))]
+    return {
+        "profiles": len(cases),
+        "fixtures": sum(c["input"]["status"] == "ok" for c in cases.values()),
+        "solved": sum(c["original_solution"]["status"] == "solved" for c in cases.values()),
+        "voltages": len(voltage_checks),
+        "independent": sum(c["independent_readers"] is True for c in voltage_checks),
+        "admittances": sum(c.get("metrics", {}).get("admittance_relative_2_norm", {}).get("status") in MEASURED
+                           for c in comparisons),
+    }
+
+
+def seed_checks(cases):
+    """Fix applicability before looking at the results, including missing checks."""
+    for name, target, comparison, keys in (
+        ("matpower-case14", "matpower", "direct",
+         ("voltage_pu", "angle_deg", "branch_active_MW", "branch_reactive_Mvar", "admittance_relative_2_norm")),
+        ("opendss-ieee13", "dss", "fixed_taps",
+         ("voltage_V", "angle_deg", "branch_active_MW", "branch_reactive_Mvar", "admittance_relative_2_norm")),
+    ):
+        if name not in cases or target not in cases[name]["conversions"]:
+            continue
+        pair = cases[name]["conversions"][target]
+        result = pair.get(comparison, {})
+        independent = result.get("independent_readers") is True
+        for key in keys:
+            value = result.get("metrics", {}).get(key, {})
+            yield {"input": name, "target": target, "comparison": comparison, "metric": key,
+                   "status": value.get("status", "unavailable") if independent else "unavailable",
+                   "error": value.get("maximum_difference", value.get("relative_error")),
+                   "limit": TOLERANCE[key]}
+
+
+def scorecard(cases):
+    lines = ["## Independent electrical checks on fresh files", "",
+             "| Source | Scope | Passed / applicable | Measured / applicable | Worst residual / limit by metric |",
+             "| --- | --- | --- | --- | --- |"]
+    for name, label in (("matpower-case14", "MATPOWER"), ("opendss-ieee13", "OpenDSS at written taps")):
+        checks = [c for c in seed_checks(cases) if c["input"] == name]
+        if not checks:
+            continue
+        count = len(checks)
+        passed = sum(c["status"] == "agree" for c in checks)
+        measured = sum(c["status"] in MEASURED for c in checks)
+        evidence = ", ".join(
+            f'{c["metric"]} {c["error"]:.5g} / {c["limit"]:.5g} ({c["status"]})'
+            if c["error"] is not None and c["status"] in MEASURED else f'{c["metric"]} missing'
+            for c in checks
+        )
+        mark = "🟢" if passed == count else "🔴" if measured > passed else "⚪"
+        lines.append(f"| {name} | {label} | {mark} {passed}/{count} | {measured}/{count} | {evidence} |")
+    if len(lines) == 4:
+        return []
+    dss = cases.get("opendss-ieee13", {}).get("conversions", {}).get("dss")
+    if dss:
+        reordered = dss.get("line_order_control", {}).get("metrics", {}).get("angle_deg", {})
+        angle = reordered.get("maximum_difference")
+        if angle is not None:
+            lines += ["", f"**Declaration order control** — moving the twelve line declarations after the "
+                      f"capacitors without changing their fields gives an angle residual of {angle:.5g}° "
+                      f"(limit {TOLERANCE['angle_deg']:.5g}°). The score uses the unmodified export."]
+        original = dss["direct"].get("metrics", {}).get("voltage_V", {}).get("maximum_difference")
+        value = f"{original:.7g} V" if original is not None else "unmeasured"
+        lines += ["", f"**Unsupported control replay** — IEEE 13-bus with regulators active vs the fixed "
+                  f"snapshot differs by {value} (limit {TOLERANCE['voltage_V']:g} V). "
+                  "See the direct comparison and the dropped control records. The separate fixed-tap "
+                  "check disables controls on the vendor input before its first solve."]
+    return lines + [""]
+
+
 def summary_markdown(report, changes):
     def reading(comparison, *metrics):
         for key, unit in metrics:
@@ -641,9 +752,7 @@ def summary_markdown(report, changes):
         return "—"
 
     cases = report["cases"]
-    comparisons = [pair[direction] for case in cases.values() for pair in case["conversions"].values()
-                   for direction in PAIRWISE]
-    voltage_checks = [c for c in comparisons if c.get("nodes_compared", 0) > 0]
+    counts = coverage(cases)
     lines = ["## Original files and new files in the same format", "",
              "| Input | Original files recovered exactly | Grid data after writing and reading new files |",
              "| --- | --- | --- |"]
@@ -654,13 +763,12 @@ def summary_markdown(report, changes):
             recovery = case.get("recover_original_files", case["input"])["status"]
             data = same.get("check_target_data", {"status": "unavailable"})["status"]
             lines.append(f"| {name} | {recovery} | {data} |")
-    lines += ["", "## AC power flow and admittance", "",
-             f"{sum(c['input']['status'] == 'ok' for c in cases.values())} of {len(cases)} source profiles have fixtures. "
-             + f"{sum(c['original_solution']['status'] == 'solved' for c in cases.values())} original cases were solved. "
-             + f"{len(voltage_checks)} comparisons measured bus or conductor voltages, including "
-             + f"{sum(c['independent_readers'] for c in voltage_checks)} with independent readers for both files. "
-             + f"{sum(c.get('metrics', {}).get('admittance_relative_2_norm', {}).get('status') in MEASURED for c in comparisons)} "
-             + "comparisons measured admittance.", ""]
+    lines += ["", *scorecard(cases), "## AC power flow and admittance", "",
+              f"{counts['fixtures']} of {counts['profiles']} source profiles have fixtures. "
+              f"{counts['solved']} original cases were solved. "
+              f"{counts['voltages']} comparisons measured bus or conductor voltages, including "
+              f"{counts['independent']} with independent readers for both files. "
+              f"{counts['admittances']} comparisons measured admittance.", ""]
     if changes is not None:
         reduced = sum(change["coverage_reduced"] for change in changes["changes"])
         lines += [f"Compared with `{changes['baseline_revision'][:12]}`, {reduced} checks lost coverage. "
@@ -756,7 +864,7 @@ def report_changes(previous, current):
                     compare_metrics(case, spec["source"]["format"], check, spec[check])
             for target, cell in spec["conversions"].items():
                 for check in (*PAIRWISE, "check_target_data", "check_returned_data", "same_solver_pmd",
-                              "in_lightsim"):
+                              "in_lightsim", "fixed_taps", "line_order_control"):
                     if check in cell:
                         compare_metrics(case, target, check, cell[check])
         return checks
@@ -839,6 +947,7 @@ def main():
     # Resolve all paths before a simulator can change its process working directory.
     binary, corpus, work = args.powerio.resolve(), args.corpus.resolve(), args.output.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    verify_fixtures()
     cases = json.loads((HERE / "corpus.json").read_text())
     selected = [c for c in cases if not args.source or c["id"] in args.source]
     if not selected or (args.source and set(args.source) - {c["id"] for c in selected}):
@@ -911,6 +1020,17 @@ def main():
             case["conversions"][target][direction] = comparison
         for target, pair in case["conversions"].items():
             route = f"{name}/{target}"
+            if route + "/fixed" in solved:
+                fixed = solved[route + "/fixed"]
+                pair["fixed_taps"] = compare(fixed, solved[route + "/direct"])
+                pair["line_order_control"] = compare(fixed, solved[route + "/line-order"])
+                comparison = compare(fixed, solved[route + "/wrong-tap"])
+                case["deliberate_error"] = {
+                    "field": "Transformer.Reg1.wdg2.tap", "before": 1.0, "after": 1.05,
+                    "comparison": comparison,
+                    "detected": all(comparison.get("metrics", {}).get(key, {}).get("status") == "different"
+                                    for key in ("voltage_V", "admittance_relative_2_norm")),
+                }
             if route + "/pmd-direct" in solved:
                 pair["same_solver_pmd"] = compare(solved[f"{name}/pmd-source"], solved[route + "/pmd-direct"])
             if f"{name}/pmd-source" in solved and target in ("pmd-json", "pmd-math-json") and route + "/direct" in solved:
@@ -929,6 +1049,8 @@ def main():
                 else:
                     pair["target_vs_return"] = compare_target_and_return(pair, direct, returned)
         report["cases"][name] = case
+    report["coverage"] = coverage(report["cases"])
+    report["seed_checks"] = list(seed_checks(report["cases"]))
     (work / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     (work / "measured-differences.json").write_text(json.dumps(measured_differences(report), indent=2) + "\n")
     (work / "matrix.md").write_text(markdown(report) + "\n")
