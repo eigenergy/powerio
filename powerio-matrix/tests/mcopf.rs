@@ -1668,3 +1668,53 @@ fn regulator_types_a_and_b_share_the_regulated_over_source_ratio() {
     assert!((bounds[0].as_f64().unwrap() - nominal / 1.1).abs() < 1e-12);
     assert!((bounds[1].as_f64().unwrap() - nominal / 0.9).abs() < 1e-12);
 }
+
+fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
+    let source =
+        powerio_core::Source::from_memory(name, document.to_string().into_bytes()).unwrap();
+    powerio_dist::parse(source).unwrap().value().clone()
+}
+
+fn two_bus(transformer: &serde_json::Value, secondary: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "bus": {
+            "s": {"terminal_names": ["a", "b", "n"], "perfectly_grounded_terminals": ["n"]},
+            "b": {"terminal_names": secondary, "perfectly_grounded_terminals": ["n"]}
+        },
+        "voltage_source": {"grid": {"bus": "s", "terminal_map": ["a", "b", "n"],
+            "v_magnitude": [230.0, 230.0, 0.0],
+            "v_angle": [0.0, std::f64::consts::PI, 0.0]}},
+        "transformer": transformer
+    })
+}
+
+/// A two terminal winding is one coil, so it cannot balance a two phase
+/// winding coil for coil; the preparation refuses the unit.
+#[test]
+fn n_winding_units_with_different_phase_counts_are_refused() {
+    let net = parsed(
+        "mixed.json",
+        &two_bus(
+            &serde_json::json!({"n_winding": {"tx": {
+                "s_rating": 1000.0,
+                "windings": [
+                    {"bus": "s", "terminal_map": ["a", "b"], "configuration": "DELTA",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0},
+                    {"bus": "b", "terminal_map": ["a", "b", "n"], "configuration": "WYE",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0}
+                ],
+                "x_sc": {"1_2": 0.1}
+            }}}),
+            &["a", "b", "n"],
+        ),
+    );
+    let error = build_mc_ac_opf_preparation(
+        &McAcOpfInstance::from_network(net).unwrap(),
+        &McAcOpfAssemblyOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("different phase counts"),
+        "{error}"
+    );
+}
