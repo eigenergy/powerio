@@ -411,6 +411,31 @@ fn convert_id_map_writes_the_element_map_or_warns() {
     assert_eq!(map["branch"]["10-20-2"]["index"], 1);
     assert_eq!(map["gen"]["bus-10-2"]["key"], "gen_10_2");
 
+    for target in ["xiidm", "jiidm"] {
+        let path = tmp.path().join(format!("case.{target}"));
+        let sidecar = tmp.path().join(format!("case.{target}.map.json"));
+        assert_success(&run(&[
+            "convert",
+            case.to_str().unwrap(),
+            "--to",
+            target,
+            "-o",
+            path.to_str().unwrap(),
+            "--id-map",
+            sidecar.to_str().unwrap(),
+        ]));
+        let map: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
+        assert_eq!(map["format"], target);
+        assert_eq!(
+            map["branch"]["30-20"],
+            serde_json::json!({"table":"twoWindingsTransformer","key":"30-20","index":0,"flip":false})
+        );
+        assert_eq!(map["branch"]["20-10"]["index"], 4);
+        assert_eq!(map["bus"]["10"]["key"], "B10");
+        assert_eq!(map["gen"]["bus-10-2"]["key"], "bus-10-2");
+    }
+
     // The MATPOWER echo of a MATPOWER source runs no writer: no map, a warning.
     let output = tmp.path().join("case.m");
     let id_map = tmp.path().join("echo.map.json");

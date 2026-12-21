@@ -84,10 +84,11 @@ bus voltage.
 
 ## Element maps
 
-An emission to one of seven balanced targets returns an element map: for each
+An emission to one of nine balanced targets returns an element map: for each
 bus, branch, and generator `uid`, in module order, the row the writer wrote
 for it. The writers that record one are `matpower`, `psse`, `pandapower-json`,
-`pypsa-csv`, `surge-json`, `egret-json`, and `powersystems-json`; `serialize`
+`pypsa-csv`, `surge-json`, `egret-json`, `powersystems-json`, `xiidm` and
+`jiidm`. The `serialize` function
 returns the identity map over the PowerIO IR network. Rust reads it with
 `EmitResult::element_map()` (its sections through `bus()`, `branch()`, and
 `generator()`), C with `pio_emit_result_element_map`, the CLI with
@@ -121,7 +122,12 @@ written for a storage unit) are absent. No two elements share a `(table, index)`
 | `surge-json` | `buses`, `branches`, `generators` | entries of the `network` array | bus: its number; generator: its `id`; branch: none |
 | `egret-json` | `bus`, `branch`, `generator` | position in the written key order, which sorts keys as strings (`"10"` before `"2"`) | the `elements` dictionary key: the bus number, or a 1-based ordinal for branches and generators |
 | `powersystems-json` | the component's `__metadata__.type` (`ACBus`, `Line`, `TapTransformer`, `ThermalStandard`, ...) | components of that type in `data.components` | the component `name`, omitted when another component of the type has the same name |
+| `xiidm` and `jiidm` | `bus`, `line` or `twoWindingsTransformer`, `generator` | elements of the same tag across all voltage levels and subnetworks in document order | the written `id`, absent on node-breaker buses |
 | PowerIO IR (`serialize`) | `buses`, `branches`, `generators` | the element's own position | none |
+
+In IIDM, a closed switch can join several configured buses into one
+calculation bus. That bus maps to `null` because it has no unique row.
+Each configured bus still counts toward the next index.
 
 Look an egret or pandapower row up by its key: an egret `index` follows the
 sorted key order, not the module order, and a pandapower bus row is addressed
