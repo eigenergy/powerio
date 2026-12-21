@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import math
 import os
 import sys
@@ -10,7 +12,6 @@ import tempfile
 from pathlib import Path
 
 from opendssdirect import dss
-
 
 FIXTURES = [
     Path("tests/data/dist/micro/fourwire_linecode.dss"),
@@ -49,7 +50,7 @@ def solve_voltage_magnitudes(path: Path) -> dict[str, float]:
         )
     return {
         name.lower(): math.hypot(re, im)
-        for name, re, im in zip(names, volts[0::2], volts[1::2])
+        for name, re, im in zip(names, volts[0::2], volts[1::2], strict=True)
     }
 
 
@@ -89,6 +90,57 @@ def validate_case(case: Path) -> list[str]:
     return failures
 
 
+def validate_open_delta() -> None:
+    """Compare the actual emitted single-phase rows with OpenDSS's load YPrim."""
+    import powerio
+
+    for suffix, last in (("1.2", 0), ("1.2.3", 3)):
+        deck = (
+            "New Circuit.c bus1=b basekv=0.4 phases=3\n"
+            f"New Load.d bus1=b.{suffix} phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n"
+        )
+        dss.Basic.ClearAll()
+        for line in deck.splitlines():
+            dss(line)
+        dss("Solve")
+        dss.Circuit.SetActiveElement("Load.d")
+        order = dss.CktElement.NodeOrder()
+        values = dss.CktElement.YPrim()
+        expected = [complex(a, b) for a, b in zip(values[::2], values[1::2], strict=True)]
+        if order != [1, 2, last] or not dss.Solution.Converged():
+            raise AssertionError(f"unexpected OpenDSS solution at {suffix}, nodes {order}")
+
+        module = powerio.parse(io.StringIO(deck), format="dss")
+        restored = powerio.deserialize(io.StringIO(powerio.serialize(module).text))
+        doc = json.loads(powerio.emit(restored, "bmopf-json").text)
+        grounded = set(doc["bus"]["b"]["perfectly_grounded_terminals"])
+        loads = doc["load"]
+        if len(loads) != 2:
+            raise AssertionError(f"expected two coils at {suffix}")
+        actual = [0j] * 9
+        for load in loads.values():
+            if load["configuration"] != "SINGLE_PHASE" or load["model"] != "CONSTANT_IMPEDANCE":
+                raise AssertionError(load)
+            i, j = (order.index(0 if t in grounded else int(t)) for t in load["terminal_map"])
+            y = complex(load["p_nom"][0], -load["q_nom"][0]) / load["v_nom"][0] ** 2
+            for row, col in ((i, j), (j, i)):
+                actual[3 * row + row] += y
+                actual[3 * row + col] -= y
+
+        def agrees(candidate: list[complex], reference: list[complex]) -> bool:
+            return all(abs(a - b) <= 1e-12 for a, b in zip(candidate, reference, strict=True))
+
+        if not agrees(actual, expected):
+            raise AssertionError(f"BMOPF admittance differs from OpenDSS at {suffix}")
+        # Inject a fictitious third 1 kW coil between the outer two nodes.
+        closed = actual.copy()
+        for row, col in ((0, 2), (2, 0)):
+            closed[3 * row + row] += 1000 / 400**2
+            closed[3 * row + col] -= 1000 / 400**2
+        if agrees(closed, expected):
+            raise AssertionError("a third coil passed the open-delta oracle")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", action="store_true", help="print the number of validated cases")
@@ -98,11 +150,13 @@ def main() -> int:
         print(len(FIXTURES))
         return 0
 
+    validate_open_delta()
+    print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
     failures: list[str] = []
     for case in FIXTURES:
         try:
             case_failures = validate_case(case)
-        except Exception as err:  # noqa: BLE001
+        except Exception as err:
             case_failures = [str(err)]
         mark = "ok" if not case_failures else "FAIL"
         append_result(case, mark)

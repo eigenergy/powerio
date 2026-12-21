@@ -1428,6 +1428,51 @@ fn fixed_pf_coefficients_are_bounded_at_unity_and_near_zero() {
     }
 }
 
+#[test]
+fn opendss_adjacent_delta_coils_reach_opf_through_bmopf() {
+    use powerio_core::{Destination, EmittedOutput, Source};
+    use powerio_dist::{DistTargetFormat, emit, parse};
+    for (nodes, end) in [("1.2", "4"), ("1.2.3", "3")] {
+        let deck = format!(
+            "New Circuit.c bus1=b basekv=0.4 phases=3\n\
+            New Load.d bus1=b.{nodes} phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n"
+        );
+        let parsed = parse(Source::from_memory("coil.dss", deck.into_bytes()).unwrap()).unwrap();
+        let result = emit(
+            &parsed,
+            DistTargetFormat::BmopfJson,
+            Destination::memory("coil.json").unwrap(),
+        )
+        .unwrap();
+        let EmittedOutput::Memory { artifacts } = result.into_output() else {
+            unreachable!()
+        };
+        let bytes = artifacts.into_iter().next().unwrap().into_bytes();
+        let prep = prepare(
+            parse(Source::from_memory("coil.bmopf.json", bytes).unwrap())
+                .unwrap()
+                .into_value(),
+        );
+        let mut loads = prep
+            .devices
+            .iter()
+            .filter(|d| d.kind == McOpfDeviceKind::Load)
+            .collect::<Vec<_>>();
+        loads.sort_by_key(|d| &d.identity);
+        assert_eq!(loads.len(), 2);
+        for (device, (from, to)) in loads.iter().zip([("1", "2"), ("2", end)]) {
+            assert_eq!(device.coils.len(), 1);
+            let c = &device.coils[0];
+            assert_eq!(prep.terminals[c.positive].terminal, from);
+            let return_terminal = &prep.terminals[c.negative.unwrap()];
+            assert_eq!(return_terminal.terminal, to);
+            assert_eq!(return_terminal.grounded, to == "4");
+            assert_eq!(c.prescribed, Some([1., 0.]));
+            assert!(c.load_law.is_some());
+        }
+    }
+}
+
 /// An OpenDSS PVSystem `pf` keeps its OpenDSS meaning in the IVR rows: `pf > 0`
 /// puts Q on the same side as P, and `pf < 0` on the opposite side. The
 /// PVSystem and its pf control come from an OpenDSS deck; the IVR rows come

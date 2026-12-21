@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
+  coils. It reports the split and refuses an incomplete equivalent (#778).
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).

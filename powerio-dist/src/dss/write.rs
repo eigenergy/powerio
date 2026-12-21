@@ -1888,7 +1888,7 @@ impl DssWriter {
                 part.terminal_map = map;
                 part.p_nom = vec![l.p_nom[i]];
                 part.q_nom = vec![l.q_nom[i]];
-                part.voltage_model = loads::phase_model(&l.voltage_model, i);
+                part.voltage_model = crate::load_branch::phase_model(&l.voltage_model, i);
                 // Whole-bank voltage and power-factor spellings must not override
                 // the selected branch's typed values.
                 for key in ["conn", "kv", "pf"] {

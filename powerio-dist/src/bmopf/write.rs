@@ -165,7 +165,7 @@ pub struct BmopfEmitOptions {}
 /// which always serialize.
 #[cfg(test)]
 pub(crate) fn emit_bmopf_json_text(net: &MulticonductorNetwork) -> TextEmission {
-    emit_bmopf_json_text_with_options(net, BmopfEmitOptions::default())
+    emit_bmopf_json_text_with_options(net, BmopfEmitOptions::default()).unwrap()
 }
 
 /// Emits BMOPF JSON with explicit options.
@@ -177,20 +177,89 @@ pub(crate) fn emit_bmopf_json_text(net: &MulticonductorNetwork) -> TextEmission 
 pub(crate) fn emit_bmopf_json_text_with_options(
     net: &MulticonductorNetwork,
     BmopfEmitOptions {}: BmopfEmitOptions,
-) -> TextEmission {
+) -> Result<TextEmission, powerio_core::Error> {
     let mut w = Writer {
         warnings: crate::diagnostics::Diagnostics::new(),
         dropped_extras: BTreeMap::new(),
         time_series_profiles: BTreeMap::new(),
         geometry_embedded: false,
     };
-    let doc = w.document(net);
+    let projected = split_open_delta_loads(net, &mut w)?;
+    let doc = w.document(projected.as_ref().unwrap_or(net));
     w.flush_dropped_extras();
-    TextEmission::new(
+    Ok(TextEmission::new(
         serde_json::to_string_pretty(&doc).expect("maps and finite numbers") + "\n",
         Vec::new(),
         w.warnings,
-    )
+    ))
+}
+
+/// A BMOPF DELTA with three terminals always closes the ring. A pair of
+/// SINGLE_PHASE loads also permits an explicit earth return on the last coil.
+/// Preserve the original identity for coil 1 and report the other identity.
+fn split_open_delta_loads(
+    net: &MulticonductorNetwork,
+    writer: &mut Writer,
+) -> Result<Option<MulticonductorNetwork>, powerio_core::Error> {
+    let open = |load: &crate::DistLoad| {
+        load.configuration == Configuration::Delta
+            && load.terminal_map.len() == 3
+            && (load.p_nom.len() == 2 || load.q_nom.len() == 2)
+    };
+    if !net.loads().iter().any(open) {
+        return Ok(None);
+    }
+    let mut names: BTreeSet<_> = net
+        .loads()
+        .iter()
+        .map(|load| load.name.to_lowercase())
+        .collect();
+    let mut projected = net.clone();
+    let mut additional = Vec::new();
+    for load in projected.loads_mut().iter_mut().filter(|load| open(load)) {
+        let invalid = |reason: String| {
+            powerio_core::Error::new(
+                &C::EMIT_BMOPF_OPEN_DELTA_INVALID,
+                format!("load {}: {reason}", load.name),
+            )
+        };
+        let branches =
+            crate::resolve_load_branches(net, load).map_err(|error| invalid(error.to_string()))?;
+        crate::load_branch::validate_voltage_arrays(load).map_err(invalid)?;
+        let mut second = format!("{}__coil2", load.name);
+        let mut suffix = 2;
+        while !names.insert(second.to_lowercase()) {
+            second = format!("{}__coil2_{suffix}", load.name);
+            suffix += 1;
+        }
+        let coil = |index: usize| {
+            let mut part = load.clone();
+            let branch = &branches[index];
+            part.configuration = Configuration::SinglePhase;
+            part.terminal_map = vec![
+                branch.id.from_terminal().to_owned(),
+                branch
+                    .id
+                    .to_terminal()
+                    .expect("each delta coil has two ends")
+                    .to_owned(),
+            ];
+            part.p_nom = vec![load.p_nom[index]];
+            part.q_nom = vec![load.q_nom[index]];
+            part.voltage_model = crate::load_branch::phase_model(&load.voltage_model, index);
+            part
+        };
+        let mut other = coil(1);
+        other.name = second;
+        writer.warn(&C::EMIT_BMOPF_OPEN_DELTA_LOAD, format!(
+            "load {} has two adjacent coils. BMOPF single-phase loads {} and {} preserve their order",
+            load.name, load.name, other.name
+        ));
+        additional.push(other);
+        *load = coil(0);
+    }
+    projected.loads_mut().extend(additional);
+    Ok(Some(projected))
 }
 
 struct Writer {
