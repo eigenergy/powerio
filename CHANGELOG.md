@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The multiconductor OPF preparation caps each half winding of a BMOPF
+  `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
+
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
