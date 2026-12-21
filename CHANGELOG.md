@@ -5,8 +5,14 @@
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
+- CLI conversion of an unchanged PyPSA CSV directory preserves every source
+  file. Generator cost options still invoke the modeled writer (#1027).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
+
+- AC Jacobian refresh rejects a changed bus order, admittance inputs or
+  incompatible power injection before changing the cached matrix (#1026).
 
 ## 0.12.7
 
