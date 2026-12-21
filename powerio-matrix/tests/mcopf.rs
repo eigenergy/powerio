@@ -1630,12 +1630,122 @@ fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
     powerio_dist::parse(source).unwrap().value().clone()
 }
 
+fn two_bus(transformer: &serde_json::Value, secondary: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "bus": {
+            "s": {"terminal_names": ["a", "b", "n"], "perfectly_grounded_terminals": ["n"]},
+            "b": {"terminal_names": secondary, "perfectly_grounded_terminals": ["n"]}
+        },
+        "voltage_source": {"grid": {"bus": "s", "terminal_map": ["a", "b", "n"],
+            "v_magnitude": [230.0, 230.0, 0.0],
+            "v_angle": [0.0, std::f64::consts::PI, 0.0]}},
+        "transformer": transformer
+    })
+}
+
+/// A two terminal winding is one coil, so it cannot balance a two phase
+/// winding coil for coil; the preparation refuses the unit.
+#[test]
+fn n_winding_units_with_different_phase_counts_are_refused() {
+    let net = parsed(
+        "mixed.json",
+        &two_bus(
+            &serde_json::json!({"n_winding": {"tx": {
+                "s_rating": 1000.0,
+                "windings": [
+                    {"bus": "s", "terminal_map": ["a", "b"], "configuration": "DELTA",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0},
+                    {"bus": "b", "terminal_map": ["a", "b", "n"], "configuration": "WYE",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0}
+                ],
+                "x_sc": {"1_2": 0.1}
+            }}}),
+            &["a", "b", "n"],
+        ),
+    );
+    let error = build_mc_ac_opf_preparation(
+        &McAcOpfInstance::from_network(net).unwrap(),
+        &McAcOpfAssemblyOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("different phase counts"),
+        "{error}"
+    );
+}
+
+/// A center-tap unit carries its nameplate on the primary coil and at most
+/// half of it on each secondary half winding.
+#[test]
+fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
+    let net = parsed(
+        "center.json",
+        &two_bus(
+            &serde_json::json!({"center_tap": {"tx": {
+                "bus_from": "s", "bus_to": "b",
+                "terminal_map_from": ["a", "n"], "terminal_map_to": ["a", "n", "b"],
+                "v_nom_from": 230.0, "v_nom_to": 115.0, "s_rating": 1000.0,
+                "r_series_from": 0.2, "r_series_to": 0.05,
+                "x_series_from": 0.1, "x_series_to": 0.025,
+                "g_no_load": 1e-5, "b_no_load": -2e-5
+            }}}),
+            &["a", "n", "b"],
+        ),
+    );
+    let prep = prepare(net.clone());
+    let rated: Vec<(&str, f64)> = prep.transformers[0]
+        .ports
+        .iter()
+        .filter_map(|port| Some((port.name.as_str(), port.apparent_max?)))
+        .collect();
+    assert_eq!(
+        rated.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["w0:0", "w1:0", "w2:0"]
+    );
+    assert!((rated[1].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    assert!((rated[2].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    let ports = &prep.transformers[0].ports;
+    // The default base is 230²/1000 ohms. Legacy exciting admittance is
+    // across the first leg and contributes to the current being limited.
+    let [g, b] = ports[1].current.voltage[0].1;
+    assert!((g - 1e-5 * 52.9).abs() < 1e-12);
+    assert!((b + 2e-5 * 52.9).abs() < 1e-12);
+    assert_eq!(ports[2].current.voltage, [] as [(usize, [f64; 2]); 0]);
+
+    // BMOPFTools lowers an explicit no_load_shunt as a separate device
+    // connected across the selected winding, outside its terminal rating.
+    for winding in 1..=3 {
+        let mut external = net.clone();
+        let extras = &mut external.transformers_mut()[0].extras;
+        extras.remove("g_no_load");
+        extras.remove("b_no_load");
+        extras.insert(
+            "no_load_shunt".into(),
+            serde_json::json!({"winding":winding, "g":1e-5, "b":-2e-5}),
+        );
+        let prepared = prepare(external);
+        let tx = &prepared.transformers[0];
+        assert!(tx.ports.iter().all(|p| {
+            p.current
+                .voltage
+                .iter()
+                .all(|(_, pair)| *pair == [0.0, 0.0])
+        }));
+        assert!(
+            prepared
+                .shunts
+                .iter()
+                .any(|s| s.identity.ends_with(":core:0"))
+        );
+    }
+}
+
 /// A regulator's series impedance is the sum of its two stated sides on the
 /// source winding current. It does not move with the tap: only the regulated
 /// voltage carries the ratio.
 #[test]
 fn regulator_series_impedance_does_not_move_with_the_tap() {
-    let prepared = |ratio: f64| {
+    let prepared = |ratio: f64, kind: &str| {
         let net = parsed(
             "svr.json",
             &serde_json::json!({
@@ -1652,21 +1762,23 @@ fn regulator_series_impedance_does_not_move_with_the_tap() {
                     "r_series_from": 0.001, "x_series_from": 0.002,
                     "r_series_to": 0.003, "x_series_to": 0.004,
                     "voltage_ratio": ratio, "voltage_ratio_min": 0.9, "voltage_ratio_max": 1.1,
-                    "regulator_type": "B"
+                    "regulator_type": kind
                 }}}
             }),
         );
         prepare(net).transformers[0].clone()
     };
-    let neutral = prepared(1.0);
-    let raised = prepared(1.05);
-    // Row 1 is the voltage drop: its current term is the summed impedance.
-    let drop = &neutral.equations[1].current;
-    assert_eq!(drop.len(), 1);
-    assert_eq!(drop[0].0, 0);
-    assert!((drop[0].1[1] / drop[0].1[0] - 0.006 / 0.004).abs() < 1e-12);
-    assert_eq!(drop, &raised.equations[1].current);
-    // The tap multiplies the regulated voltage only.
-    assert!(neutral.tap_equations[1].current.is_empty());
-    assert!(raised.tap_equations[1].current.is_empty());
+    for kind in ["A", "B"] {
+        for tap in [0.95, 1.0, 1.05] {
+            let tx = prepared(tap, kind);
+            let drop = &tx.equations[1].current;
+            assert_eq!(drop.len(), 1);
+            assert_eq!(drop[0].0, 0);
+            // (0.004 + j0.006) ohm on the default base of 230²/1000.
+            assert!((drop[0].1[0] + 0.004 / 52.9).abs() < 1e-12);
+            assert!((drop[0].1[1] + 0.006 / 52.9).abs() < 1e-12);
+            assert_eq!(tx.tap_equations[1].current, [] as [(usize, [f64; 2]); 0]);
+            assert!((tx.tap_equations[1].voltage[0].1[0] + 1.0 / tap).abs() < 1e-12);
+        }
+    }
 }

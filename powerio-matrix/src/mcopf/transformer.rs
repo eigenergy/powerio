@@ -7,7 +7,7 @@ use num_complex::Complex64;
 use powerio_dist::DistWindingConn;
 use powerio_dist::transformer::{
     TransformerLeakageBase, TransformerMagnetizing, WindingNeutralGrounding,
-    calc_coil_shunt_primitive, calc_coil_voltage, calc_reduced_leakage, calc_regulator_series_ohms,
+    calc_coil_shunt_primitive, calc_coil_voltage, calc_reduced_leakage,
     calc_transformer_leakage_impedances, calc_transformer_magnetizing, calc_winding_connection,
     calc_winding_impedance_base, calc_winding_neutral_grounding, calc_winding_phase_count,
     is_transformer_regulator, transformer_extra_number,
@@ -267,7 +267,6 @@ pub(super) fn prepare(
             }
         }
         core_shunts(&profile, &tx, shunts);
-        prepare_tap(&profile, &noms, &mut tx)?;
         out.push(tx);
     }
     Ok(out)
@@ -302,6 +301,7 @@ fn core_shunts(
 fn prepare_tap(
     profile: &TransformerProfile<'_>,
     noms: &[f64],
+    leakage: &[Vec<Complex64>],
     tx: &mut McOpfTransformer,
 ) -> Result<()> {
     let TransformerProfile {
@@ -365,7 +365,7 @@ fn prepare_tap(
         tx.tap_inverse = regulator;
         let [a, b] = [tx.calc_tap_multiplier(lo), tx.calc_tap_multiplier(hi)];
         tx.tap_bounds = Some([a.min(b), a.max(b)]);
-        tap_equations(profile, noms, tx)?;
+        tap_equations(regulator.then(|| leakage[0][1]), noms, tx);
     }
     Ok(())
 }
@@ -391,8 +391,11 @@ fn prepare_ports(
     } = *profile;
     // A rated port on the magnetized winding carries the per unit core
     // admittance of its coil.
+    // BMOPFTools places an explicit no_load_shunt outside the winding
+    // terminal currents. core_shunts still stamps it into the network.
+    let external_core = subtype == "center_tap" && t.extras.contains_key("no_load_shunt");
     let core_on = |winding: usize| -> [f64; 2] {
-        core.filter(|core| core.winding == winding)
+        core.filter(|core| core.winding == winding && !external_core)
             .map_or([0.0, 0.0], |core| {
                 [core.admittance.re * zb, core.admittance.im * zb]
             })
@@ -438,6 +441,10 @@ fn prepare_ports(
                 .transpose()?
         } else if j == usize::from(subtype == "delta_wye") {
             Some(w.s_rating)
+        } else if subtype == "center_tap" {
+            // Each half winding carries at most half the nameplate (IEEE
+            // C57.12.00 Table 7), as the reference engine caps it.
+            Some(t.windings[0].s_rating / 2.0)
         } else {
             None
         };
@@ -490,6 +497,22 @@ fn winding_geometry(
         }
         noms.push(calc_coil_voltage(t, j) * w.tap);
         maps.push(pairs);
+    }
+    // The reference engine reads a two terminal winding as one coil, so a
+    // unit that pairs it with a polyphase winding has no coil for coil
+    // ampere-turn balance.
+    if subtype == "n_winding" {
+        let mut counts = t
+            .windings
+            .iter()
+            .map(|w| calc_winding_phase_count(w.conn, &w.terminal_map));
+        let first = counts.next();
+        if counts.any(|count| Some(count) != first) {
+            return Err(unsupported(
+                &t.name,
+                "n-winding windings with different phase counts are not supported by BMOPFTools",
+            ));
+        }
     }
     Ok((maps, noms))
 }
@@ -660,6 +683,8 @@ fn leakage_descriptor(
             tx.equations.push(row);
         }
     }
+    // Keep the same physical leakage in the fixed and variable tap rows.
+    prepare_tap(profile, noms, &per_unit, &mut tx)?;
     Ok(tx)
 }
 
@@ -743,6 +768,9 @@ fn phase_ports(
         let apparent_current = current.clone();
         let magnetized = (matches!(subtype, "single_phase" | "center_tap") && j == 1)
             || (subtype == "single_phase_autotransformer" && j == 0);
+        // A center-tap half winding is rated on its terminal current, core
+        // branch included, as the reference engine caps it.
+        let through = magnetized && subtype != "center_tap";
         if magnetized {
             current.voltage.push((coil.positive, [g, b]));
             if let Some(n) = coil.negative {
@@ -755,9 +783,9 @@ fn phase_ports(
             negative: coil.negative,
             current,
             current_max: imax[k],
-            apparent_max: if magnetized { None } else { smax[k] },
+            apparent_max: if through { None } else { smax[k] },
         });
-        if magnetized && smax[k].is_some() {
+        if through && smax[k].is_some() {
             tx.ports.push(McOpfTransformerPort {
                 name: format!("w{j}:{k}:through"),
                 positive: coil.positive,
@@ -894,17 +922,8 @@ fn terminal_current_ratings(
     Ok((imax, neutral_cap))
 }
 
-fn tap_equations(
-    profile: &TransformerProfile<'_>,
-    noms: &[f64],
-    tx: &mut McOpfTransformer,
-) -> Result<()> {
-    let TransformerProfile {
-        t, regulator, zb, ..
-    } = *profile;
-    if regulator {
-        let [r_from, x_from, r_to, x_to] =
-            calc_regulator_series_ohms(t).map_err(|error| invalid(&t.name, error))?;
+fn tap_equations(regulator_leakage: Option<Complex64>, noms: &[f64], tx: &mut McOpfTransformer) {
+    if let Some(z) = regulator_leakage {
         let ratio = noms[0] / noms[1];
         let mut balance = McOpfComplexRow::default();
         balance.current.push((1, [1.0, 0.0]));
@@ -915,8 +934,7 @@ fn tap_equations(
         // the regulated voltage carries the ratio.
         let mut drop = McOpfComplexRow::default();
         add_voltage(&mut drop, &tx.coils[0], 1.0);
-        drop.current
-            .push((0, [-(r_from + r_to) / zb, -(x_from + x_to) / zb]));
+        drop.current.push((0, [-z.re, -z.im]));
         let mut dynamic_drop = McOpfComplexRow::default();
         add_voltage(&mut dynamic_drop, &tx.coils[1], -ratio);
         tx.equations = vec![balance, drop];
@@ -934,7 +952,6 @@ fn tap_equations(
             tx.tap_equations.push(dynamic);
         }
     }
-    Ok(())
 }
 
 /// Transformer extras the preparation interprets.
