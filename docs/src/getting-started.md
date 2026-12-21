@@ -119,6 +119,39 @@ powerio convert case9.m --to psse -o case9.raw   # findings on stderr
 powerio summary case9.m                          # counts, bases, and findings as JSON
 ```
 
+## Edit a load and write a fresh MATPOWER file
+
+Call `value_mut()` before changing the network. It discards the retained
+bytes and the old source map. This example changes the load at bus 5 in
+`case9.m` from 90 MW to 107 MW.
+
+```rust,ignore
+use powerio::{BusId, PioValue, emit, parse};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut module = parse("case9.m")?;
+    let PioValue::BalancedNetwork(net) = module.value_mut() else {
+        return Err("expected a balanced network".into());
+    };
+    let load = net.loads_mut().iter_mut()
+        .find(|load| load.bus == BusId(5))
+        .ok_or("missing load at bus 5")?;
+    load.p = 107.0;
+    emit(&module, "matpower", "edited.m")?;
+    Ok(())
+}
+```
+
+Use `stage_edit()` to try changes and commit them together with a history
+entry. Dropping the candidate leaves the original module and replay intact.
+For a transformation that produces a new value, `derive_value` and
+`try_derive_value` record the operation and discard stale source bytes.
+
+Reserve `map_value` and `try_map_value` for a change of representation,
+such as wrapping an unchanged network in `PioValue`. They keep the source
+bytes. Editing the load inside either closure can leave the output at
+90 MW even when the in-memory load reads 107 MW.
+
 ## Keep a module for later
 
 Use `serialize` to save the value with its diagnostics and history, then
