@@ -929,10 +929,11 @@ it does not equate schema acceptance with electrical equivalence.
 
 The writer reproduces PMD's `transform_data_model` (see
 [Distribution networks](distribution.md#powermodelsdistribution-mathematical-model)),
-and the tests hold it to PMD v0.16 exports of PMD's own cases. Findings
-state what the MATHEMATICAL model does not carry: the winding power rating
-(the reader restates impedances on the emergency rating), a load's voltage
-band transitions and dropout, regulator controls, a load without a nominal
+and the tests hold it to PMD v0.16 exports of PMD's own cases. PowerIO
+passes each winding's `sm_nom` through the corresponding virtual transformer.
+It reports a missing nameplate and the base used to recover the impedance.
+Other findings cover load voltage band transitions and dropout,
+regulator controls, a load without a nominal
 voltage (the bus base stands in), and an island no stated base reaches.
 Storage and objects no `map` entry claims are kept untyped.
 
