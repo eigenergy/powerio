@@ -153,7 +153,7 @@ cargo run -p powerio --example generate_schemas --features schema -- docs/schema
 ```
 
 The generator writes the path named by `powerio::IR_SCHEMA_ID`,
-`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.6/schema.json`. It
+`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.7/schema.json`. It
 leaves every other file untouched.
 
 `IR_VERSION` runs ahead of the workspace version between releases, and a

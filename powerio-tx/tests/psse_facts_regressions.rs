@@ -655,3 +655,317 @@ Q
         out.render_diagnostics()
     );
 }
+
+fn raw_case(rev: u32, records: &str) -> String {
+    format!(
+        "0,100,{rev},0,1,60\nTWO BUSES\nCOMMENT\n\
+         1,'NORTH',230,3,1,1,1,1,0\n\
+         2,'SOUTH',230,1,1,1,1,1,0\n\
+         {records}\n0\nQ\n"
+    )
+}
+
+#[test]
+fn bare_markers_preserve_loads_and_the_revision_specific_section_order() {
+    for rev in 32..=35 {
+        let switches = if rev >= 34 { "0\n" } else { "" };
+        // The switch block first appears in revision 34. After the branch
+        // block, pass through transformer, area and DC blocks to OWNER.
+        let raw = raw_case(
+            rev,
+            &format!(
+                "0\n2,'A',1,1,1,42,13,0,0,0,0,1,1\n\
+                 0\n0\n0\n0\n{switches}0\n0\n0\n0\n0\n0\n0\n0\n0\n\
+                 1,'LOCAL'\n0\n'STAT',2,0,1,0,0,1,45"
+            ),
+        );
+        let parsed = helpers::parse_str(&raw, "psse").unwrap();
+        let loads = parsed.network.loads();
+        assert_eq!(loads.len(), 1, "revision {rev}");
+        assert_eq!(loads[0].bus, BusId(2));
+        assert!((loads[0].p - 42.0).abs() < 1e-12);
+        assert!((loads[0].q - 13.0).abs() < 1e-12);
+        let svcs = parsed.network.static_var_compensators();
+        assert_eq!(svcs.len(), 1, "revision {rev}");
+        assert_eq!(svcs[0].extras["psse_name"], "STAT");
+        assert!(
+            parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.message().contains("OWNER section"))
+        );
+        if rev != 32 {
+            assert_eq!(parsed.emit(TargetFormat::Psse { rev }).unwrap().text, raw);
+        }
+    }
+}
+
+#[test]
+fn an_unknown_marker_cannot_hide_the_next_populated_section() {
+    let raw = raw_case(
+        35,
+        "0 / BEGIN OPTIONAL DATA\n1,'OPTION'\n0\n2,'L',1,1,1,42,13",
+    );
+    let error = helpers::parse_str(&raw, "psse").unwrap_err();
+    assert!(error.to_string().contains("section"), "{error}");
+}
+
+#[test]
+fn facts_require_j_at_the_original_raw_line() {
+    for fields in ["'A',2", "'A',2,", "'A',2, ,1,0,0,1,50"] {
+        for eol in ["\n", "\r\n"] {
+            let raw = raw_case(33, &format!("0 / BEGIN FACTS DEVICE DATA\n\n  {fields}"))
+                .replace('\n', eol);
+            let error = helpers::parse_str(&raw, "psse").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("FACTS device \"A\" is missing J at line 8 "),
+                "{error}"
+            );
+            let spans = error.diagnostics()[0].spans();
+            assert_eq!(spans.len(), 1);
+            let start = u64::try_from(raw.find(fields).unwrap()).unwrap();
+            assert_eq!(spans[0].byte_start(), start);
+            assert_eq!(
+                spans[0].byte_end(),
+                start + u64::try_from(fields.len()).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn facts_require_j_at_the_original_rawx_row() {
+    for (facts, index) in [
+        (json!({"fields":["name","ibus"],"data":[["F1",1]]}), 0),
+        (
+            json!({"fields":["name","ibus","jbus"],"data":[["S",1,2],["F1",1,null]]}),
+            1,
+        ),
+    ] {
+        let mut doc = source();
+        doc["network"]["facts"] = facts;
+        let error = helpers::parse_str(&doc.to_string(), "rawx").unwrap_err();
+        let expected = format!("FACTS device \"F1\" is missing J at RAWX row {index} ");
+        assert!(error.to_string().contains(&expected), "{error}");
+        assert!(!error.to_string().contains("line "), "{error}");
+        assert_eq!(error.diagnostics()[0].spans(), []);
+    }
+}
+
+#[test]
+fn series_facts_each_report_their_source_identity_and_raw_span() {
+    let records = ["'East',1,2,1", "'West',2,1,1"];
+    let raw = raw_case(
+        35,
+        &format!(
+            "0 / BEGIN OWNER DATA\n1,'LOCAL'\n0\n{}\n'STAT',2,0,1,0,0,1,45\n{}",
+            records[0], records[1]
+        ),
+    )
+    .replace('\n', "\r\n");
+    let parsed = helpers::parse_str(&raw, "psse").unwrap();
+    assert_eq!(parsed.network.static_var_compensators().len(), 1);
+    let devices: Vec<_> = parsed
+        .diagnostics
+        .iter()
+        .filter(|d| d.message().contains("series device"))
+        .collect();
+    assert_eq!(devices.len(), 2);
+    for (i, device) in devices.into_iter().enumerate() {
+        assert_eq!(device.code(), "READ.PSSE.SECTION_UNSUPPORTED");
+        assert_eq!(device.details()["name"], ["East", "West"][i]);
+        assert_eq!(device.details()["ibus"], 1 + i);
+        assert_eq!(device.details()["jbus"], 2 - i);
+        assert_eq!(device.spans().len(), 1);
+        let span = &device.spans()[0];
+        let start = u64::try_from(raw.find(records[i]).unwrap()).unwrap();
+        assert_eq!(span.byte_start(), start);
+        assert_eq!(
+            span.byte_end(),
+            start + u64::try_from(records[i].len()).unwrap()
+        );
+    }
+    assert_eq!(
+        parsed.emit(TargetFormat::Psse { rev: 35 }).unwrap().text,
+        raw
+    );
+}
+
+#[test]
+fn rawx_series_findings_identify_the_original_rows_without_synthetic_byte_spans() {
+    let mut doc = source();
+    doc["network"]["facts"]["data"] = json!([
+        ["N'1", 1, 2, 1, 1, 50, 0, 0],
+        ["F1", 1, 0, 1, 1.02, 100, 2, 1],
+        ["S2", 2, 1, 1, 1, 50, 0, 0]
+    ]);
+    let parsed = parse(&doc);
+    assert!(
+        !parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("replaced with spaces"))
+    );
+    assert_eq!(parsed.network.static_var_compensators().len(), 1);
+    let devices: Vec<_> = parsed
+        .diagnostics
+        .iter()
+        .filter(|d| d.message().contains("series device"))
+        .collect();
+    assert_eq!(devices.len(), 2);
+    for (i, device) in devices.into_iter().enumerate() {
+        assert_eq!(device.details()["name"], ["N'1", "S2"][i]);
+        assert_eq!(device.details()["ibus"], 1 + i);
+        assert_eq!(device.details()["jbus"], 2 - i);
+        assert_eq!(device.details()["row"], 2 * i);
+        assert_eq!(device.spans(), []);
+    }
+    assert_eq!(
+        parsed.emit(TargetFormat::PsseRawx).unwrap().text,
+        doc.to_string()
+    );
+}
+
+#[test]
+fn a_quoted_zero_is_a_facts_name() {
+    let raw = raw_case(
+        35,
+        "0 / BEGIN FACTS DEVICE DATA\n'0',1,2,1\n\"0\",2,0,1,0,0,1,50",
+    );
+    let parsed = helpers::parse_str(&raw, "psse").unwrap();
+    assert_eq!(parsed.network.static_var_compensators().len(), 1);
+    assert_eq!(
+        parsed.network.static_var_compensators()[0].extras["psse_name"],
+        "0"
+    );
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.details().get("name") == Some(&json!("0")) && d.details()["jbus"] == 2)
+    );
+    let mut doc = source();
+    doc["network"]["facts"]["data"][0][0] = json!("0");
+    doc["network"]["subterm"]["data"][1][3] = json!("0");
+    assert_eq!(
+        parse(&doc).network.static_var_compensators()[0].extras["psse_name"],
+        "0"
+    );
+}
+
+#[test]
+fn matpower_reports_the_loss_of_shunt_facts_even_when_out_of_service() {
+    for mode in [0, 1] {
+        let raw = raw_case(
+            35,
+            &format!("0 / BEGIN FACTS DEVICE DATA\n'V',2,0,{mode},0,0,1.02,45"),
+        );
+        let parsed = helpers::parse_str(&raw, "psse").unwrap();
+        assert_eq!(parsed.network.static_var_compensators().len(), 1);
+        let converted = parsed.emit(TargetFormat::Matpower).unwrap();
+        let losses = converted
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code() == "EMIT.MATPOWER.RECORD_DROPPED"
+                    && d.message().contains("static var compensator at bus 2")
+            })
+            .count();
+        assert_eq!(losses, 1, "mode {mode}: {:?}", converted.diagnostics);
+        let echoed = parsed.emit(TargetFormat::Psse { rev: 35 }).unwrap();
+        assert_eq!(echoed.text, raw);
+        assert!(
+            echoed
+                .diagnostics
+                .iter()
+                .all(|d| d.code() != "EMIT.MATPOWER.RECORD_DROPPED")
+        );
+    }
+}
+
+#[test]
+fn bare_markers_retain_the_powsybl_revision_32_equipment() {
+    let raw = include_str!("../../tests/data/psse/ExampleVersion32_exported.raw")
+        .lines()
+        .map(|line| {
+            if line.starts_with("0 / END OF") {
+                "0"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = helpers::parse_str(&raw, "psse").unwrap();
+    let net = &parsed.network;
+    assert_eq!(net.loads().len(), 2);
+    assert!((net.loads().iter().map(|load| load.p).sum::<f64>() - 23.631).abs() < 1e-10);
+    assert_eq!(net.generators().len(), 1);
+    assert_eq!(net.branches().len(), 8);
+    assert_eq!(net.shunts().len(), 2);
+}
+
+#[test]
+fn bare_markers_keep_substation_terminals_linked_to_their_equipment() {
+    for rev in [34, 35] {
+        let raw = raw_case(
+            rev,
+            "0\n2,'L1',1,1,1,42,13\n0 / BEGIN OWNER DATA\n0\n\
+             'F1',1,0,1,0,0,1,50\n0\n0\n0\n0\n\
+             1,'SUB',0,0,0\n1,'REMOTE',2,1,1,0\n2,'LOCAL',1,1,1,0\n\
+             0\n0\n2,1,'L','L1'\n1,2,'A','F1'\n0",
+        );
+        let parsed = helpers::parse_str(&raw, "psse").unwrap();
+        let detail = parsed.network.detailed_connectivity().as_deref().unwrap();
+        assert_eq!(detail.substations.len(), 1);
+        assert_eq!(detail.connectivity_nodes.len(), 2);
+        assert_eq!(detail.terminals.len(), 2);
+    }
+}
+
+#[test]
+fn matpower_distinguishes_compensators_on_the_same_bus() {
+    let raw = raw_case(
+        35,
+        "0 / BEGIN FACTS DEVICE DATA\n'F1',2,0,1,0,0,1,45\n'F2',2,0,0,0,0,1,35",
+    );
+    let parsed = helpers::parse_str(&raw, "psse").unwrap();
+    let converted = parsed.emit(TargetFormat::Matpower).unwrap();
+    for name in ["F1", "F2"] {
+        assert_eq!(
+            converted
+                .diagnostics
+                .iter()
+                .filter(|d| d.code() == "EMIT.MATPOWER.RECORD_DROPPED"
+                    && d.message().contains("static var compensator at bus 2")
+                    && d.message().contains(name))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn missing_or_invalid_facts_buses_identify_the_input_record() {
+    for fields in ["'Bad',,2", "'Bad',1,-1", "'Bad',1,0.5", "'Bad',1,nan"] {
+        let raw = raw_case(35, &format!("0 / BEGIN FACTS DATA\n'S',1,2\n{fields}"));
+        let error = helpers::parse_str(&raw, "psse").unwrap_err();
+        assert!(error.to_string().contains("line 8"), "{error}");
+    }
+    for (i, j) in [
+        (json!(null), json!(2)),
+        (json!(1), json!(" ")),
+        (json!(1), json!(-1)),
+        (json!(1), json!(0.5)),
+        (json!(1), json!("NaN")),
+    ] {
+        let mut doc = source();
+        doc["network"]["facts"] =
+            json!({"fields":["name","ibus","jbus"], "data":[["S",1,2],["Bad",i,j]]});
+        let error = helpers::parse_str(&doc.to_string(), "rawx").unwrap_err();
+        assert!(error.to_string().contains("RAWX row 1"), "{error}");
+        assert_eq!(error.diagnostics()[0].spans(), []);
+    }
+}
