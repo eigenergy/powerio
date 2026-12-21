@@ -1,10 +1,9 @@
 # Formats and fidelity
 
-The [format table](https://github.com/eigenergy/powerio#formats) in the
-repository README lists each format with its token and its read and write
-support. This page covers the numeric conventions, the independent checks each
-reader and writer passes, and, format by format, what a reader keeps and what a
-writer reports.
+The [format catalog](format-catalog.md) lists each format token and its read
+and write support. Use the conventions below to interpret units, signs,
+source retention and conversion diagnostics. The
+[conversion evidence](conversion-evidence.md) lists the independent checks.
 
 ## Conventions
 

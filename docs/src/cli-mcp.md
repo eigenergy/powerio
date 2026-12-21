@@ -25,8 +25,9 @@ automatic specifications, as described in
 [PSS/E contingency analysis files](contingency-files.md#command-line),
 `corpus`, the private corpus harness described in
 [Corpus harness](corpus-harness.md), and `tui`. `dcopf` accepts the alias
-`dc-opf`. `--from` accepts the network and calculation format tokens and
-aliases in the [format table](https://github.com/eigenergy/powerio#formats).
+`dc-opf`. For `--from`, use a network or calculation token from the
+[format catalog](format-catalog.md). Check `powerio convert --help` for the
+accepted command-line names.
 `--to` accepts their supported output formats except GridFM; use the
 `gridfm` subcommand to write those datasets. `iidm` and `rawx` are input
 spellings only. The geographic layer, PowerWorld display, and PSS/E

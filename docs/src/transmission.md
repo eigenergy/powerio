@@ -1,8 +1,8 @@
 # Transmission networks
 
-A balanced network is the positive sequence transmission model. All of the
-balanced formats in the [format table](https://github.com/eigenergy/powerio#formats) parse to it, so
-one reader and one writer per format cover all the conversions between them.
+A balanced network is the positive sequence transmission model. The
+balanced readers in the [format catalog](format-catalog.md) share this model.
+Each writer consumes the same model, even for a case read from another format.
 
 ```julia
 using PowerIO
