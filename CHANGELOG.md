@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- The multiconductor OPF preparation reads a bus's `vuf_max` (a BMOPFTools cap
-  on the voltage unbalance factor) into the new
-  `McAcOpfPreparation::unbalance_limits` and no longer refuses the network.
+- `build_mc_ac_opf_preparation_with_unbalance` returns selected voltage
+  unbalance limits alongside the IVR preparation. The existing builder still
+  refuses active caps (#1019, Frederik Geth in #1023).
 
 ## 0.12.7
 

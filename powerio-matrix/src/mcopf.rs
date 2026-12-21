@@ -127,7 +127,7 @@ pub struct McOpfUnbalanceLimit {
     pub negative: Vec<(usize, [f64; 2])>,
     /// (terminal index, complex coefficient) of the positive sequence voltage.
     pub positive: Vec<(usize, [f64; 2])>,
-    /// Largest ratio of the two magnitudes; dimensionless and nonnegative.
+    /// Largest ratio of the two magnitudes, dimensionless and nonnegative.
     pub upper: f64,
 }
 /// Centered angle of `V[first] * conj(V[second])`, in radians.
@@ -502,9 +502,6 @@ pub struct McAcOpfPreparation {
     pub terminals: Vec<McOpfTerminal>,
     /// Selected magnitude and sequence bounds.
     pub voltage_limits: Vec<McOpfVoltageLimit>,
-    /// Selected voltage unbalance factor caps (`vuf_max`).
-    #[serde(default)]
-    pub unbalance_limits: Vec<McOpfUnbalanceLimit>,
     /// Selected supported angle windows.
     pub angle_limits: Vec<McOpfAngleLimit>,
     /// Conductor-current branch descriptors.
@@ -519,6 +516,17 @@ pub struct McAcOpfPreparation {
     /// [`BoundedLoadLawPolicy::ProjectToNominal`]; empty by default.
     #[serde(default)]
     pub load_law_projections: Vec<McOpfLoadLawProjection>,
+}
+/// IVR preparation for consumers that enforce the voltage unbalance factor.
+/// Both fields must participate in solving and checking the same instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
+#[must_use]
+pub struct McAcOpfPreparationWithUnbalance {
+    /// Rectangular voltage and current coefficients, including ordinary voltage limits.
+    pub preparation: McAcOpfPreparation,
+    /// Additional selected voltage unbalance factor caps, indexed on the same terminals.
+    pub unbalance_limits: Vec<McOpfUnbalanceLimit>,
 }
 /// One load whose voltage-bounded law was replaced by its nominal law.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,6 +694,8 @@ fn unique(family: &str, names: impl Iterator<Item = String>) -> Result<()> {
 /// Initial points, unreferenced islands, floating source neutrals, ideal conductor
 /// cycles/paths between fixed references, and angle windows outside (-pi/2,pi/2)
 /// are unsupported by this profile. This is not a claim of infeasibility.
+/// This entry point rejects selected `vuf_max` caps. Use
+/// [`build_mc_ac_opf_preparation_with_unbalance`] only if the consumer enforces them.
 /// The caller owns expression compilation, differentiation and optimization.
 ///
 /// # Examples
@@ -708,6 +718,35 @@ pub fn build_mc_ac_opf_preparation(
     instance: &McAcOpfInstance,
     bases: &McAcOpfAssemblyOptions,
 ) -> Result<McAcOpfPreparation> {
+    prepare(instance, bases, None)
+}
+
+/// Prepare IVR data for a solver that also enforces each selected BMOPFTools
+/// `vuf_max` limit. Enforce `|V_negative|² ≤ upper² |V_positive|²`, including
+/// zero caps. Both combinations use the returned preparation's terminal axis.
+/// Deselected buses and absent or null caps contribute no row.
+///
+/// # Errors
+/// Returns the same errors as [`build_mc_ac_opf_preparation`] except that
+/// selected unbalance caps are accepted on three-phase buses. Malformed
+/// values or a capped bus without three phase terminals are invalid.
+pub fn build_mc_ac_opf_preparation_with_unbalance(
+    instance: &McAcOpfInstance,
+    bases: &McAcOpfAssemblyOptions,
+) -> Result<McAcOpfPreparationWithUnbalance> {
+    let mut unbalance_limits = Vec::new();
+    let preparation = prepare(instance, bases, Some(&mut unbalance_limits))?;
+    Ok(McAcOpfPreparationWithUnbalance {
+        preparation,
+        unbalance_limits,
+    })
+}
+
+fn prepare(
+    instance: &McAcOpfInstance,
+    bases: &McAcOpfAssemblyOptions,
+    unbalance: Option<&mut Vec<McOpfUnbalanceLimit>>,
+) -> Result<McAcOpfPreparation> {
     let (vb, sb, ib, zb, cost_weight) = validate_profile(instance, bases)?;
     let net = instance.network();
     let (mut terminals, positions) = prepare_terminals(net)?;
@@ -717,7 +756,7 @@ pub fn build_mc_ac_opf_preparation(
     };
     prepare_sources(&ctx, vb, &mut terminals)?;
     validate_selections(instance)?;
-    let (voltage_limits, unbalance_limits) = prepare_voltage_limits(&ctx, instance, vb)?;
+    let voltage_limits = prepare_voltage_limits(&ctx, instance, vb, unbalance)?;
     let mut branches = prepare_branches(&ctx, instance, ib, sb, zb)?;
     let mut shunts = prepare_shunts(&ctx, zb)?;
     let mut load_law_projections = Vec::new();
@@ -755,7 +794,6 @@ pub fn build_mc_ac_opf_preparation(
         bases: *bases,
         terminals,
         voltage_limits,
-        unbalance_limits,
         angle_limits: prepare_angles(&ctx, instance)?,
         branches,
         shunts,
@@ -1071,13 +1109,13 @@ fn prepare_voltage_limits(
     ctx: &Context<'_>,
     instance: &McAcOpfInstance,
     vb: f64,
-) -> Result<(Vec<McOpfVoltageLimit>, Vec<McOpfUnbalanceLimit>)> {
+    mut unbalance: Option<&mut Vec<McOpfUnbalanceLimit>>,
+) -> Result<Vec<McOpfVoltageLimit>> {
     let net = ctx.net;
     let positions = ctx.positions;
     let conventions = net.terminal_conventions();
     let selected = instance.constraints();
     let mut voltage_limits = Vec::new();
-    let mut unbalance_limits = Vec::new();
     for bus in net.buses() {
         let phases = bus.phase_indices(conventions);
         let nonph: Vec<_> = (0..bus.terminals.len())
@@ -1106,7 +1144,13 @@ fn prepare_voltage_limits(
             .collect();
         prepare_sequences(bus, &pids, neutral, vb, &mut voltage_limits)?;
         if let Some(limit) = prepare_unbalance(bus, &pids)? {
-            unbalance_limits.push(limit);
+            let limits = unbalance.as_mut().ok_or_else(|| {
+                unsupported(
+                    &bus.id,
+                    "vuf_max requires build_mc_ac_opf_preparation_with_unbalance",
+                )
+            })?;
+            limits.push(limit);
         }
         let mut add_limits = |family: &str, pairs, lo, hi| {
             push_voltage_limits(&mut voltage_limits, &bus.id, family, pairs, lo, hi, vb)
@@ -1141,7 +1185,7 @@ fn prepare_voltage_limits(
             add_limits("neutral_ground", vec![(n, None)], None, Some(&vec![cap]))?;
         }
     }
-    Ok((voltage_limits, unbalance_limits))
+    Ok(voltage_limits)
 }
 fn prepare_branches(
     ctx: &Context<'_>,
