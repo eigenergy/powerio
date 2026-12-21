@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- XIIDM and JIIDM export add voltage levels for buses missing from a partial
+  substation hierarchy, keeping their generators and branches connected (#837).
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
