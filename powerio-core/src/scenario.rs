@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::Error;
 use crate::validation::valid_nonempty_text;
@@ -92,16 +92,32 @@ impl<T> Scenario<T> {
     }
 }
 
+// A repeated ID after an edit is ambiguous, so it has no usable position.
+type ScenarioIndex = HashMap<Box<str>, Option<usize>>;
+
 /// Named alternatives with no implied time order.
 pub struct ScenarioSet<T> {
     scenarios: Arc<Vec<Scenario<T>>>,
-    /// ID to position. Built once, so `get` does not scan the set.
-    index: Arc<HashMap<Box<str>, usize>>,
+    /// Shared until mutable access can change identity or order.
+    index: Arc<OnceLock<ScenarioIndex>>,
 }
 
 impl<T> ScenarioSet<T> {
     pub fn new(scenarios: Vec<Scenario<T>>) -> Result<Self, Error> {
-        let mut ids: HashMap<Box<str>, usize> = HashMap::new();
+        let set = Self {
+            scenarios: Arc::new(scenarios),
+            index: Arc::default(),
+        };
+        set.validate()?;
+        Ok(set)
+    }
+
+    fn positions(&self) -> Result<&ScenarioIndex, Error> {
+        if let Some(ids) = self.index.get() {
+            return Ok(ids);
+        }
+        let scenarios = &*self.scenarios;
+        let mut ids = ScenarioIndex::new();
         ids.try_reserve(scenarios.len()).map_err(|cause| {
             Error::new(
                 &crate::codes::VALIDATE_SCENARIO_ALLOCATION_REFUSED,
@@ -113,12 +129,28 @@ impl<T> ScenarioSet<T> {
             .with_cause(cause)
         })?;
         for (position, scenario) in scenarios.iter().enumerate() {
-            if ids.insert(scenario.id.as_str().into(), position).is_some() {
-                return Err(Error::new(
-                    &crate::codes::VALIDATE_SCENARIO_DUPLICATE_ID,
-                    format!("duplicate scenario ID `{}`", scenario.id),
-                ));
-            }
+            ids.entry(scenario.id.as_str().into())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(position));
+        }
+        Ok(self.index.get_or_init(|| ids))
+    }
+
+    /// Recheck the invariants of [`Self::new`] after replacing whole entries.
+    ///
+    /// # Errors
+    /// An ID is repeated, probabilities are incomplete, invalid or fail to
+    /// sum to one, or the ID index cannot be allocated.
+    pub fn validate(&self) -> Result<(), Error> {
+        let scenarios = &*self.scenarios;
+        let ids = self.positions()?;
+        if ids.len() != scenarios.len()
+            && let Some(duplicate) = scenarios.iter().find(|s| ids[s.id.as_str()].is_none())
+        {
+            return Err(Error::new(
+                &crate::codes::VALIDATE_SCENARIO_DUPLICATE_ID,
+                format!("duplicate scenario ID `{}`", duplicate.id),
+            ));
         }
 
         let probability_count = scenarios
@@ -138,7 +170,7 @@ impl<T> ScenarioSet<T> {
         }
 
         if probability_count != 0 {
-            for scenario in &scenarios {
+            for scenario in scenarios {
                 let Some(probability) = scenario.probability else {
                     return Err(Error::new(
                         &crate::codes::VALIDATE_SCENARIO_MISSING_PROBABILITY,
@@ -164,15 +196,16 @@ impl<T> ScenarioSet<T> {
             }
         }
 
-        Ok(Self {
-            scenarios: Arc::new(scenarios),
-            index: Arc::new(ids),
-        })
+        Ok(())
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        *self.positions().ok()?.get(id)?
     }
 
     #[must_use]
-    /// Look one scenario value up by its stable ID. Constant time: IDs are
-    /// case sensitive and never normalized, and the index is built once.
+    /// Look up a unique case-sensitive ID. The first lookup after a
+    /// whole-entry edit rebuilds the index. A duplicate ID has no result.
     pub fn get(&self, id: &str) -> Option<&T> {
         self.entry(id).map(Scenario::value)
     }
@@ -180,7 +213,7 @@ impl<T> ScenarioSet<T> {
     /// Look up the complete scenario entry by its stable ID.
     #[must_use]
     pub fn entry(&self, id: &str) -> Option<&Scenario<T>> {
-        self.entry_at(*self.index.get(id)?)
+        self.entry_at(self.position(id)?)
     }
 
     /// Look up one scenario value by its insertion position.
@@ -213,35 +246,41 @@ impl<T> ScenarioSet<T> {
 impl<T: Clone> ScenarioSet<T> {
     /// Mutably borrow one scenario value by ID through copy on write.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut T> {
-        self.entry_mut(id).map(Scenario::value_mut)
+        self.get_at_mut(self.position(id)?)
     }
 
     /// Mutably borrow one complete scenario entry by ID through copy on
-    /// write. Its public mutable surface exposes only the value, preserving
-    /// the validated ID index and probability sum.
+    /// write. After replacing an entry, call [`Self::validate`]. Use
+    /// [`Self::get_mut`] for value-only edits to keep the index.
     pub fn entry_mut(&mut self, id: &str) -> Option<&mut Scenario<T>> {
-        let position = *self.index.get(id)?;
+        let position = self.position(id)?;
         self.entry_at_mut(position)
     }
 
     /// Mutably borrow one scenario value by insertion position.
     pub fn get_at_mut(&mut self, position: usize) -> Option<&mut T> {
-        self.entry_at_mut(position).map(Scenario::value_mut)
+        Arc::make_mut(&mut self.scenarios)
+            .get_mut(position)
+            .map(Scenario::value_mut)
     }
 
     /// Mutably borrow one complete scenario entry by insertion position.
     pub fn entry_at_mut(&mut self, position: usize) -> Option<&mut Scenario<T>> {
-        Arc::make_mut(&mut self.scenarios).get_mut(position)
+        let entry = Arc::make_mut(&mut self.scenarios).get_mut(position)?;
+        self.index = Arc::default();
+        Some(entry)
     }
 
     /// Iterate over mutable scenario entries through one copy on write
-    /// detachment. Entry identities and probabilities remain immutable.
+    /// detachment. Reordering or replacing entries invalidates the ID
+    /// index. Call [`Self::validate`] after replacing whole entries.
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = &mut Scenario<T>> {
+        self.index = Arc::default();
         Arc::make_mut(&mut self.scenarios).iter_mut()
     }
 
     /// Consume the set and map each scenario value while retaining identities,
-    /// probabilities, order, and the already validated identity index. A
+    /// probabilities, order, and the current state of the identity index. A
     /// uniquely owned set moves its values without cloning them; a shared set
     /// first performs the copy on write split.
     #[must_use]
@@ -385,6 +424,36 @@ mod tests {
         }
         assert_eq!(edited.get("base"), Some(&8));
         assert_eq!(edited.get("high"), Some(&10));
+    }
+
+    #[test]
+    fn whole_entry_edits_detach_the_index_and_follow_the_current_ids() {
+        let mut set = ScenarioSet::new(vec![
+            Scenario::new(ScenarioId::new("low").unwrap(), Some(0.4), 10),
+            Scenario::new(ScenarioId::new("high").unwrap(), Some(0.6), 50),
+        ])
+        .unwrap();
+        let original = set.clone();
+        {
+            let mut it = set.iter_mut();
+            std::mem::swap(it.next().unwrap(), it.next().unwrap());
+        }
+        assert_eq!(set.get("low"), Some(&10));
+        assert_eq!(set.get_at(0), Some(&50));
+        assert_eq!(original.get_at(0), Some(&10));
+        assert_eq!(original.get("low"), Some(&10));
+        *set.entry_mut("high").unwrap() =
+            Scenario::new(ScenarioId::new("peak").unwrap(), Some(0.6), 80);
+        assert!(set.get("high").is_none());
+        *set.get_mut("peak").unwrap() += 1;
+        assert_eq!(set.get_at(0), Some(&81));
+        *set.entry_at_mut(1).unwrap() = set.entry("peak").unwrap().clone();
+        assert!(set.get("peak").is_none());
+        assert!(set.entry_mut("peak").is_none());
+        set.validate().unwrap_err();
+        let mapped = set.map_values(|v| 2 * v);
+        assert!(mapped.get("peak").is_none());
+        mapped.validate().unwrap_err();
     }
 
     #[test]

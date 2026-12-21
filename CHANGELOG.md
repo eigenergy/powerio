@@ -11,6 +11,9 @@
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
+- Scenario lookup follows whole-entry edits and reordering. IR writing rejects
+  duplicate IDs, invalid probabilities and mismatched nested series (#1025).
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
