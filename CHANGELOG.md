@@ -7,6 +7,21 @@
 - Add a fixed-topology MATGAS reader for gas snapshots, with SI and per-unit
   bases, conversion diagnostics, and retained source bytes.
 
+## 0.12.7
+
+- The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
+  Files selected immediately after Clear all stay in the new batch.
+
+- BMOPF export keeps three-phase delta–delta transformers as two `DELTA`
+  windings in `n_winding`, preserving the connection between buses (#993).
+
+- MATPOWER export reports each omitted static var compensator with
+  `EMIT.MATPOWER.RECORD_DROPPED`, its identity and its bus.
+
+- PSS/E RAW revisions 32–35 retain loads and later equipment after bare
+  zero section terminators. RAW and RAWX reject missing FACTS terminals
+  and identify each unsupported series device by name and buses.
+
 ## 0.12.6
 
 - The PowerModels JSON writer reports `EMIT.POWERMODELS.BUS_RETYPED` when

@@ -242,6 +242,7 @@ pub fn ingest(corpus: &Path, work: &Path, max_bytes: Option<u64>) -> Result<Inge
     let mut parsed: Vec<Parsed> = Vec::new();
 
     for entry in walkdir::WalkDir::new(corpus)
+        .max_open(10)
         .follow_links(false)
         .sort_by_file_name()
     {

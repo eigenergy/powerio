@@ -51,7 +51,7 @@ arrow = { workspace = true, optional = true }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"], optional = true }
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 powerio-dist.workspace = true
 tempfile = "3"

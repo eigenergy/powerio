@@ -1636,6 +1636,54 @@ fn n_winding_explicit_delta_roll_round_trips_through_bmopf() {
 }
 
 #[test]
+fn opendss_three_phase_delta_delta_keeps_both_windings() {
+    let net = parse_dss_str(
+        "Clear\n\
+         New Circuit.dd phases=3 bus1=a.1.2.3 basekv=11\n\
+         New Transformer.t phases=3 windings=2 buses=(a.1.2.3, s.1.2.3) \
+         conns=(delta,delta) kvs=(11,0.4) kvas=(500,500) %rs=(0.5,0.5) \
+         xhl=4 %noloadloss=0.24 %imag=0.48\n",
+    );
+    let out = emit_bmopf_json(&net);
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|w| w.contains("TRANSFORMER_UNSUPPORTED")),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(errors(&schema_validator(), &out.text), Vec::<String>::new());
+    let doc: serde_json::Value = serde_json::from_str(&out.text).unwrap();
+    let t = &doc["transformer"]["n_winding"]["t"];
+    let windings = t["windings"].as_array().unwrap();
+    assert_eq!(windings.len(), 2);
+    // Each delta coil sees the full line voltage and one third of 500 kVA.
+    // The two impedance bases are 726 and 0.96 ohms.
+    for (w, bus, volts, ohms) in [
+        (&windings[0], "a", 11_000.0, 3.63),
+        (&windings[1], "s", 400.0, 0.0048),
+    ] {
+        assert_eq!(w["bus"], bus);
+        assert_eq!(w["terminal_map"], serde_json::json!(["1", "2", "3"]));
+        assert_eq!(w["configuration"], "DELTA");
+        assert_eq!(w["delta_roll"], 1);
+        assert_eq!(w["v_nom"], volts);
+        assert!((w["r_winding"].as_f64().unwrap() - ohms).abs() < 1e-12);
+    }
+    assert!((t["x_sc"]["1_2"].as_f64().unwrap() - 29.04).abs() < 1e-12);
+    let shunt = &t["no_load_shunt"];
+    assert_eq!(shunt["winding"], 2);
+    assert!((shunt["g"].as_f64().unwrap() - 0.0025).abs() < 1e-12);
+    assert!((shunt["b"].as_f64().unwrap() + 0.005).abs() < 1e-12);
+
+    let reread = parse_bmopf_str(&out.text).unwrap();
+    let unit = &reread.transformers()[0];
+    assert_eq!(unit.phases, 3);
+    assert_eq!(unit.windings.len(), 2);
+    assert!((unit.xsc_pct[0] - 4.0).abs() < 1e-12);
+}
+
+#[test]
 fn opendss_n_winding_delta_emits_delta_roll() {
     let net = parse_dss_str(
         "Clear\n\

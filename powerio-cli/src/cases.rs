@@ -237,6 +237,7 @@ pub fn discover_cases(root: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
         .filter(|p| root.canonicalize().ok().as_ref() != Some(p));
     let mut cases: Vec<PathBuf> = walkdir::WalkDir::new(root)
+        .max_open(10)
         .into_iter()
         .filter_entry(|e| !is_hidden(e) && !is_excluded_dir(e, excluded.as_deref()))
         .filter_map(std::result::Result::ok)
