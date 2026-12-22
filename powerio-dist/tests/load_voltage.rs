@@ -485,3 +485,48 @@ fn an_inactive_component_is_not_evaluated() {
         zip.power_scale_where(0, 8.0, [true, true]).unwrap()
     );
 }
+
+#[test]
+fn nominal_exponential_emits_native_model_4_cvr() {
+    let mut module = parse(
+        "New Circuit.c phases=1 basekv=0.24\nNew Load.ld1 phases=1 bus1=b.1.0 kv=0.24 kw=15 kvar=5 model=1\n",
+    );
+    module.value_mut().loads_mut()[0].voltage_model = DistLoadVoltageModel::Exponential {
+        v_nom: vec![240.],
+        gamma_p: vec![1.4],
+        gamma_q: vec![2.0],
+    };
+    let output = emit_value(module.value(), DistTargetFormat::Dss);
+    assert!(
+        output.text.contains("model=4 cvrwatts=1.4 cvrvars=2"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output
+            .warnings
+            .iter()
+            .any(|s| s.contains("native voltage-band fallback")),
+        "{:?}",
+        output.warnings
+    );
+    assert!(
+        !output
+            .warnings
+            .iter()
+            .any(|s| s.contains("no OpenDSS load model code")),
+        "{:?}",
+        output.warnings
+    );
+    let back = parse(&output.text);
+    let law = &back.value().loads()[0].voltage_model;
+    let expected = &module.value().loads()[0].voltage_model;
+    // Inside the nominal interval the native law is the stated exponential.
+    for voltage in [228., 240., 252.] {
+        assert_eq!(
+            law.power_scale(0, voltage).unwrap(),
+            expected.power_scale(0, voltage).unwrap(),
+            "at {voltage} V"
+        );
+    }
+}
