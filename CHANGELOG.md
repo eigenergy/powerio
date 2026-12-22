@@ -48,6 +48,9 @@
   bus order and directional limits. Lossy links report the distinct native
   OPF constraint (#843).
 
+- IR writing keeps initial-point values with their bus, device or terminal IDs
+  when orders differ. It rejects incompatible identities before writing (#1045).
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).
