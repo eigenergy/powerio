@@ -140,10 +140,15 @@ using PowerIO
 module_ = parse("case9.m")
 net = module_.value                          # BalancedNetwork
 @assert length(net.buses) == 9
-display(module_.diagnostics)
+for finding in module_.diagnostics
+    println(finding.code, " ", finding.message)
+end
 emit(module_, "matpower", "copy.m")          # the source bytes, unchanged
 result = emit(module_, "psse")               # text in memory
-display(result.diagnostics)
+@assert length(result.text) > 0
+for finding in result.diagnostics
+    println(finding.code, " ", finding.message)
+end
 ```
 <!-- ANCHOR_END: case9-julia -->
 
