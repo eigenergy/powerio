@@ -41,6 +41,9 @@
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
 
+- `pio_balanced_network_expand_transformers_3w` exposes the analysis network
+  with star buses and per-winding states for AC matrix assembly (#1051).
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 
