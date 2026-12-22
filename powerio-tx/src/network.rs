@@ -6614,9 +6614,19 @@ mod tests {
         for (i, ratings) in sets.iter().enumerate() {
             unit.set_winding_rating_sets(i, ratings.clone());
         }
-        let existing = unit.extras.clone();
+        // Pin the 0.12 extension independently of both setter paths.
+        let stored = serde_json::json!([
+            [{"name": "summer", "rate_mva": 0.0}],
+            [
+                {"name": "emergency", "rate_mva": 75.0},
+                {"name": "spare", "rate_mva": "Infinity"}
+            ],
+            []
+        ]);
+        assert_eq!(unit.extras["winding_rating_sets"], stored);
+        unit.extras.remove("winding_rating_sets");
         unit.store_winding_rating_sets(&sets);
-        assert_eq!(unit.extras, existing);
+        assert_eq!(unit.extras["winding_rating_sets"], stored);
         assert_eq!(unit.stored_winding_rating_sets(), sets);
         let (_, expanded) = unit.to_star_expansion(BusId(99));
         assert_eq!(expanded.map(|branch| branch.rating_sets), sets);
