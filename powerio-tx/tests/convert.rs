@@ -3456,3 +3456,77 @@ fn pypsa_emission_options_run_the_cost_policy_and_report_it() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&filled_dir);
 }
+
+#[test]
+fn missing_static_var_compensators_are_reported_once_per_target() {
+    use powerio_core::{Destination, PioModule};
+    use powerio_tx::StaticVarCompensator;
+
+    let mut net = parse_matpower_file(data("case9.m")).unwrap();
+    let missing = [
+        TargetFormat::PowerModelsJson,
+        TargetFormat::PandapowerJson,
+        TargetFormat::Pslf,
+        TargetFormat::PowerWorld,
+        TargetFormat::SurgeJson,
+    ];
+    let warnings = |diagnostics: &[powerio_tx::Diagnostic]| {
+        diagnostics
+            .iter()
+            .filter(|d| {
+                d.code().ends_with(".RECORD_DROPPED")
+                    && d.message().contains("static var compensator")
+            })
+            .count()
+    };
+    for target in missing {
+        assert_eq!(warnings(&emit_value(&net, target).unwrap().diagnostics), 0);
+    }
+    for (id, limit) in [(2, 0.002), (3, 0.003)] {
+        let mut svc = StaticVarCompensator::new(BusId(id), -limit, limit);
+        svc.voltage_setpoint_kv = 345.0;
+        svc.in_service = id == 2;
+        net.static_var_compensators_mut().push(svc);
+    }
+    for target in missing {
+        let out = emit_value(&net, target).unwrap();
+        let back = parse_str(&out.text, target.token()).unwrap().network;
+        assert!(back.static_var_compensators().is_empty(), "{target}");
+        assert_eq!(warnings(&out.diagnostics), 1, "{target}");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message().contains("2 static var compensator")),
+            "{target}"
+        );
+    }
+    let pypsa = powerio_tx::__emit_pypsa_csv_with_options(
+        &PioModule::new(net.clone()),
+        &EmitOptions::default(),
+        Destination::memory("out").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(warnings(pypsa.diagnostics()), 1);
+    for target in [
+        TargetFormat::Psse { rev: 35 },
+        TargetFormat::PsseRawx,
+        TargetFormat::Xiidm,
+        TargetFormat::Jiidm,
+    ] {
+        let out = emit_value(&net, target).unwrap();
+        assert_eq!(warnings(&out.diagnostics), 0, "{target}");
+        let back = parse_str(&out.text, target.token()).unwrap().network;
+        let devices = back.static_var_compensators();
+        assert_eq!(devices.len(), 2, "{target}");
+        for expected in net.static_var_compensators() {
+            assert!(
+                devices.iter().any(|svc| {
+                    svc.in_service == expected.in_service
+                        && (svc.b_max_siemens - expected.b_max_siemens).abs() < 1e-12
+                        && (svc.b_min_siemens - expected.b_min_siemens).abs() < 1e-12
+                }),
+                "{target}: {devices:?}"
+            );
+        }
+    }
+}
