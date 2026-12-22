@@ -713,7 +713,8 @@ pub(crate) fn pypsa_csv_artifacts(
     Vec<(&'static str, String)>,
     Vec<crate::diagnostics::Diagnostic>,
 ) {
-    let (files, diagnostics, _) = pypsa_csv_artifacts_with_map(net);
+    let (files, diagnostics, _) =
+        pypsa_csv_artifacts_with_map(net, super::normalized_tap_warning(net));
     (files, diagnostics)
 }
 
@@ -725,6 +726,7 @@ pub(crate) fn pypsa_csv_artifacts(
 #[allow(clippy::too_many_lines)]
 pub(crate) fn pypsa_csv_artifacts_with_map(
     net: &BalancedNetwork,
+    tap_warning: Option<String>,
 ) -> (
     Vec<(&'static str, String)>,
     Vec<crate::diagnostics::Diagnostic>,
@@ -895,7 +897,7 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
     if let Some(message) = super::missing_reference_warning(net) {
         warnings.push(&F.reference_missing, message);
     }
-    if let Some(message) = super::normalized_tap_warning(net) {
+    if let Some(message) = tap_warning {
         warnings.push(&F.element_relabeled, message);
     }
     // Exact compares are the point: any deviation from the symmetric, no-loss

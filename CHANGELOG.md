@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fresh exchange writes of normalized networks restore physical powers and
+  angles. Repeated normalization keeps the units unchanged (#1046).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 

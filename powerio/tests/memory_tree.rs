@@ -302,3 +302,49 @@ fn dss_replay_copies_every_acquired_buffer_with_the_released_layout() {
         .unwrap();
     assert_eq!(entry.bytes(), b"Redirect \"source/master.dss\"\n");
 }
+
+#[test]
+fn an_edited_normalized_ir_writes_physical_power_in_both_directories() {
+    let input = Source::from_memory(
+        "case9.m",
+        include_bytes!("../../tests/data/case9.m").to_vec(),
+    )
+    .unwrap();
+    let PioValue::BalancedNetwork(net) = powerio::parse(input).unwrap().into_value() else {
+        panic!("network expected");
+    };
+    let mut normalized = net.to_normalized().unwrap();
+    normalized.loads_mut()[0].p += 0.17;
+    let module = powerio::PioModule::new(normalized);
+    let ir = powerio::serialize(&module, Destination::memory("case.pio.json").unwrap()).unwrap();
+    let EmittedOutput::Memory { artifacts } = ir.output() else {
+        panic!("IR expected");
+    };
+    let restored = powerio::deserialize(
+        Source::from_memory("case.pio.json", artifacts[0].bytes().to_vec()).unwrap(),
+    )
+    .unwrap();
+    let PioValue::BalancedNetwork(network) = restored.value() else {
+        panic!("network expected");
+    };
+    assert!(network.is_normalized());
+    for target in ["pypsa-csv", "cgmes"] {
+        let result = powerio::emit(&restored, target, Destination::memory("out").unwrap()).unwrap();
+        assert_ne!(result.fidelity(), Fidelity::ExactSameFormat);
+        let EmittedOutput::Memory { artifacts } = result.into_output() else {
+            panic!("memory expected");
+        };
+        let files = artifacts.into_iter().map(|a| {
+            let name = a.name().as_str().strip_prefix("out/").unwrap();
+            (ArtifactPath::new(name).unwrap(), Arc::from(a.into_bytes()))
+        });
+        let emitted = Source::from_memory_tree("out", files, None)
+            .unwrap()
+            .with_format(powerio::FormatId::new(target).unwrap());
+        let PioValue::BalancedNetwork(read) = powerio::parse(emitted).unwrap().into_value() else {
+            panic!("network expected");
+        };
+        let mw = read.loads().iter().map(|l| l.p).sum::<f64>();
+        assert!((mw - 332.0).abs() < 1e-6, "{target}: {mw} MW");
+    }
+}
