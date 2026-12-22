@@ -642,20 +642,20 @@ impl CompiledStudy {
                 }
             }
 
-            if !failed_dependencies.is_empty() {
-                failures.insert(
-                    step.id.clone(),
-                    StudyExecutionError::DependencyFailed {
-                        step: step.id.clone(),
-                        dependencies: failed_dependencies,
-                    },
-                );
-            } else {
+            if failed_dependencies.is_empty() {
                 match backend.execute(step, &inputs) {
                     Ok(artifact) => {
                         let actual = backend.output_kind(&artifact);
                         let expected = step.output_kind();
-                        if actual != expected {
+                        if actual == expected {
+                            let artifact = Arc::new(artifact);
+                            available.insert(step.id.clone(), Arc::clone(&artifact));
+                            let terminal = remaining_uses.get(&step.id).copied().unwrap_or(0) == 0;
+                            if terminal || step.operation == StudyOperation::RunContingencyAnalysis
+                            {
+                                retained.insert(step.id.clone(), artifact);
+                            }
+                        } else {
                             failures.insert(
                                 step.id.clone(),
                                 StudyExecutionError::OutputKindMismatch {
@@ -664,14 +664,6 @@ impl CompiledStudy {
                                     actual,
                                 },
                             );
-                        } else {
-                            let artifact = Arc::new(artifact);
-                            available.insert(step.id.clone(), Arc::clone(&artifact));
-                            let terminal = remaining_uses.get(&step.id).copied().unwrap_or(0) == 0;
-                            if terminal || step.operation == StudyOperation::RunContingencyAnalysis
-                            {
-                                retained.insert(step.id.clone(), artifact);
-                            }
                         }
                     }
                     Err(source) => {
@@ -684,6 +676,14 @@ impl CompiledStudy {
                         );
                     }
                 }
+            } else {
+                failures.insert(
+                    step.id.clone(),
+                    StudyExecutionError::DependencyFailed {
+                        step: step.id.clone(),
+                        dependencies: failed_dependencies,
+                    },
+                );
             }
 
             for dependency in &step.dependencies {
@@ -937,7 +937,6 @@ mod tests {
         type Error = std::convert::Infallible;
         fn output_kind(&self, artifact: &Self::Artifact) -> ArtifactKind {
             match artifact.split(':').nth(1) {
-                Some("ImportNetwork") => ArtifactKind::Network,
                 Some("NormalizeNetwork") => ArtifactKind::NormalizedNetwork,
                 Some("BuildAdmittance") => ArtifactKind::AdmittanceMatrices,
                 Some("SolvePowerFlow") => ArtifactKind::PowerFlowSolution,
