@@ -28,6 +28,10 @@
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 
+- Pandapower reverse and zero DC transfers preserve the power flow losses,
+  bus order and directional limits. Lossy links report the distinct native
+  OPF constraint (#843).
+
 ## 0.12.7
 
 - The web converter updates Vite to 8.4.4 for GHSA-p4f5-76q4-ffq7 (#1007).

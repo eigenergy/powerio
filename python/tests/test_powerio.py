@@ -1069,12 +1069,16 @@ def test_diagnostic_records_are_json_ready():
     reported = _parse(
         DATA / "pandapower" / "example.json", value_type=powerio.BalancedNetwork
     ).diagnostics
-    record = powerio.diagnostic_record(reported[0])
-    assert list(record) == ["code", "severity", "message", "target"]
-    assert record["code"] == "READ.PANDAPOWER.TABLE_UNSUPPORTED"
-    assert record["severity"] == "warning"
-    assert record["target"] is None
-    assert len(powerio.diagnostic_records(reported)) == len(reported)
+    diagnostics = powerio.diagnostic_records(reported)
+    assert len(diagnostics) == len(reported) == 2
+    for record in diagnostics:
+        assert list(record) == ["code", "severity", "message", "target"]
+        assert record["target"] is None
+    assert {record["code"]: record["severity"] for record in diagnostics} == {
+        "READ.PANDAPOWER.TABLE_UNSUPPORTED": "warning",
+        "READ.PANDAPOWER.DCLINE_PF_ONLY": "remark",
+    }
+    assert powerio.diagnostic_record(reported[0]) == diagnostics[0]
 
 
 def test_pio_module_multiconductor_accessor_keeps_every_diagnostic():

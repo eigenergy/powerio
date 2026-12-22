@@ -674,27 +674,51 @@ pub(crate) fn parse_pandapower_source(
         for row in dcline_frame.rows() {
             let from = bus_ref("dcline", &row, "from_bus", &bus_of_pp)?;
             let to = bus_ref("dcline", &row, "to_bus", &bus_of_pp)?;
-            let pf = row.f_or("p_mw", 0.0);
-            let loss_mw = row.f_or("loss_mw", 0.0);
-            let loss_percent = row.f_or("loss_percent", 0.0);
+            let transfer = row.f_or("p_mw", 0.0);
+            let cap = row.f_or("max_p_mw", f64::INFINITY);
+            let fixed = row.f_or("loss_mw", 0.0);
+            let rate = row.f_or("loss_percent", 0.0) / 100.0;
+            let delivered = Hvdc::calc_delivered_power(transfer.abs(), fixed, rate);
+            if !delivered.is_finite() || cap < 0.0 {
+                return Err(bad(
+                    "dcline needs finite terminal powers and a nonnegative max_p_mw",
+                ));
+            }
+            // _add_dcline_gens sends from the to bus also at zero transfer.
+            // Keep bus order, voltage controls and Q limits at their own ends.
+            let (pf, pt, pmin, pmax, loss0, loss1) = if transfer > 0.0 {
+                (transfer, delivered, 0.0, cap, fixed, rate)
+            } else {
+                let (loss0, loss1) = reverse_loss(fixed, rate)
+                    .filter(|&(c, r)| (Hvdc::calc_delivered_power(-delivered, c, r) - transfer).abs() <= 1e-9)
+                    .unwrap_or_else(|| {
+                    warnings.push(&codes::READ_PANDAPOWER_FIELD_DROPPED,
+                        "reverse dcline loss law cannot be inverted. The equivalent keeps only the stated terminal powers and their fixed loss");
+                    (-delivered - transfer, 0.0)
+                });
+                (-delivered, transfer, -cap, 0.0, loss0, loss1)
+            };
+            if !loss0.is_finite() {
+                return Err(bad("dcline losses exceed the supported numeric range"));
+            }
             hvdc.push(Hvdc {
                 from,
                 to,
                 in_service: row.bool_or("in_service", true),
                 pf,
-                pt: Hvdc::calc_delivered_power(pf, loss_mw, loss_percent / 100.0),
+                pt,
                 qf: 0.0,
                 qt: 0.0,
                 vf: row.f_or("vm_from_pu", 1.0),
                 vt: row.f_or("vm_to_pu", 1.0),
-                pmin: 0.0,
-                pmax: row.f_or("max_p_mw", f64::INFINITY),
+                pmin,
+                pmax,
                 qminf: row.f_or("min_q_from_mvar", f64::NEG_INFINITY),
                 qmaxf: row.f_or("max_q_from_mvar", f64::INFINITY),
                 qmint: row.f_or("min_q_to_mvar", f64::NEG_INFINITY),
                 qmaxt: row.f_or("max_q_to_mvar", f64::INFINITY),
-                loss0: loss_mw,
-                loss1: loss_percent / 100.0,
+                loss0,
+                loss1,
                 resistance_ohm: None,
                 nominal_voltage_kv: None,
                 converters_mode: None,
@@ -719,6 +743,10 @@ pub(crate) fn parse_pandapower_source(
                 ]),
             });
         }
+    }
+
+    if hvdc.iter().any(has_dcline_loss) {
+        warnings.push(&codes::READ_PANDAPOWER_DCLINE_PF_ONLY, DCLINE_PF_ONLY);
     }
 
     warn_nonempty_table(
@@ -1726,11 +1754,60 @@ fn res_gen_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
     frame("res_gen", &columns, index, data, warnings)
 }
 
-/// The `dcline` table, the exact inverse of the reader's mapping: sending
-/// power, the MATPOWER-shaped loss pair, terminal voltage setpoints, reactive
-/// limits, and the power cap. What the table has no column for is warned:
-/// a floor on the sending power, actual reactive flows, a received power off
-/// the line's own loss model, and a usage cost.
+const DCLINE_PF_ONLY: &str = "dcline terminal powers follow pandapower runpp. The native OPF loss constraint uses different coefficients and is not preserved";
+
+fn has_dcline_loss(d: &Hvdc) -> bool {
+    d.loss0 != 0.0 || d.loss1 != 0.0
+}
+
+/// Reverse the reference terminal of the affine loss law. If
+/// `pf = (1 - rate) * pt + fixed`, solve for `pt = (1 - loss1) * pf - loss0`.
+/// The same transformation recovers the native coefficients when writing.
+fn reverse_loss(fixed: f64, rate: f64) -> Option<(f64, f64)> {
+    let factor = 1.0 - rate;
+    let pair = (fixed / factor, -rate / factor);
+    (factor > 0.0 && pair.0.is_finite() && pair.1.is_finite()).then_some(pair)
+}
+
+/// Return native signed transfer, fixed loss, fractional loss and transfer cap.
+/// A native cap bounds the sending end in the chosen direction only.
+fn dcline_parameters(d: &Hvdc, warnings: &mut Diagnostics) -> (f64, f64, f64, f64) {
+    // A zero transfer with a fixed loss draws that loss from the from bus.
+    // pf can therefore be positive even in the reverse direction.
+    let reverse = d.pt <= 0.0 && (d.pf <= 0.0 || d.pmax == 0.0);
+    let (cap, floor) = if reverse {
+        (-d.pmin, -d.pmax)
+    } else {
+        (d.pmax, d.pmin)
+    };
+    if floor != 0.0 || cap < 0.0 {
+        warnings.push(&F.field_dropped,
+            "dcline active bounds projected to the selected direction. pandapower has only max_p_mw at the sending terminal");
+    }
+    // A zero setpoint picks the reverse native direction even on an idle
+    // forward-only line. Keep its stated cap when the floor is projected.
+    let cap = if reverse && d.pmin >= 0.0 && d.pt == 0.0 {
+        d.pmax
+    } else {
+        cap.max(0.0)
+    };
+    if !reverse && d.pf > 0.0 {
+        return (d.pf, d.loss0, d.loss1, cap);
+    }
+    if reverse
+        && let Some((fixed, rate)) = reverse_loss(d.loss0, d.loss1)
+        && rate >= 0.0
+        && fixed >= 0.0
+        && d.pt_matches_loss_model(1e-9)
+    {
+        return (d.pt, fixed, rate, cap);
+    }
+    warnings.push(&F.value_substituted,
+        "dcline loss law cannot represent this direction in pandapower. Using the stated operating point with a constant loss");
+    (d.pt.min(0.0), d.pf - d.pt.min(0.0), 0.0, cap)
+}
+
+/// Write the directional power flow equivalent, preserving terminal order.
 fn dcline_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
     let columns = [
         "name",
@@ -1772,6 +1849,7 @@ fn dcline_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
     let mut index = Vec::with_capacity(net.hvdc().len());
     let mut data = Vec::with_capacity(net.hvdc().len());
     for d in net.hvdc() {
+        let (transfer, fixed, rate, cap) = dcline_parameters(d, warnings);
         let vf = terminal(d.from, d.vf);
         let vt = terminal(d.to, d.vt);
         index.push(Value::from(data.len() as u64));
@@ -1779,12 +1857,12 @@ fn dcline_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
             Value::Null,
             pp_bus(d.from),
             pp_bus(d.to),
-            jnum(d.pf),
-            jnum(d.loss1 * 100.0),
-            jnum(d.loss0),
+            jnum(transfer),
+            jnum(rate * 100.0),
+            jnum(fixed),
             jnum(vf),
             jnum(vt),
-            bound(d.pmax),
+            bound(cap),
             bound(d.qminf),
             bound(d.qmaxf),
             bound(d.qmint),
@@ -1797,11 +1875,8 @@ fn dcline_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
             "{coerced} dcline terminal voltage setpoint(s) coerced to the bus's controlling setpoint: pandapower enforces one voltage setpoint per bus"
         ));
     }
-    let floors = net.hvdc().iter().filter(|d| d.pmin != 0.0).count();
-    if floors > 0 {
-        warnings.push(&F.field_dropped, format!(
-            "{floors} dcline sending power floor(s) (pmin) dropped: pandapower dcline caps max_p_mw only"
-        ));
+    if net.hvdc().iter().any(has_dcline_loss) {
+        warnings.push(&codes::EMIT_PANDAPOWER_DCLINE_PF_ONLY, DCLINE_PF_ONLY);
     }
     let flows = net
         .hvdc()
@@ -1820,7 +1895,7 @@ fn dcline_frame(net: &BalancedNetwork, warnings: &mut Diagnostics) -> Value {
         .count();
     if off_model > 0 {
         warnings.push(&F.field_dropped, format!(
-            "{off_model} dcline received power value(s) dropped: pandapower dcline derives the receiving end from loss_mw/loss_percent, which disagree with the stated pt"
+            "{off_model} dcline received power value(s) disagree with the stated loss law. The native loss coefficients or receiving power must change"
         ));
     }
     if net.hvdc().iter().any(|d| d.cost.is_some()) {
@@ -3410,6 +3485,136 @@ mod tests {
         assert_eq!((d.qminf, d.qmaxf), (-1.0, 1.0));
         assert_eq!((d.qmint, d.qmaxt), (-2.0, 2.0));
         assert_eq!((d.qf, d.qt), (0.0, 0.0));
+    }
+
+    fn dcline_source(transfer: f64, percentage: f64, base: f64) -> String {
+        let mut object: Value = serde_json::from_str(&pp_net(vec![
+            bus_table(json!([0, 1])),
+            (
+                "ext_grid",
+                pp_frame(&["bus", "vm_pu"], json!([0]), json!([[0, 1.01]])),
+            ),
+            (
+                "line",
+                pp_frame(
+                    &[
+                        "from_bus",
+                        "to_bus",
+                        "length_km",
+                        "r_ohm_per_km",
+                        "x_ohm_per_km",
+                    ],
+                    json!([0]),
+                    json!([[0, 1, 1.0, 0.1, 0.2]]),
+                ),
+            ),
+            (
+                "dcline",
+                pp_frame(
+                    &[
+                        "from_bus",
+                        "to_bus",
+                        "p_mw",
+                        "loss_mw",
+                        "loss_percent",
+                        "max_p_mw",
+                        "vm_from_pu",
+                        "vm_to_pu",
+                        "min_q_from_mvar",
+                        "max_q_from_mvar",
+                        "min_q_to_mvar",
+                        "max_q_to_mvar",
+                    ],
+                    json!([0]),
+                    json!([[
+                        0, 1, transfer, 1.0, percentage, 200.0, 1.01, 0.99, -7.0, 8.0, -9.0, 10.0
+                    ]]),
+                ),
+            ),
+        ]))
+        .unwrap();
+        object["_object"]["sn_mva"] = json!(base);
+        object.to_string()
+    }
+
+    #[test]
+    fn dcline_follows_native_direction_and_bus_injections() {
+        for base in [1.0, 100.0] {
+            for (transfer, pf, pt, bounds) in [
+                (100.0, 100.0, 97.0, (0.0, 200.0)),
+                (-100.0, -97.0, -100.0, (-200.0, 0.0)),
+                (0.0, 1.0, 0.0, (-200.0, 0.0)),
+                (-0.5, 0.51, -0.5, (-200.0, 0.0)),
+            ] {
+                let parsed = parse_pandapower_json(&dcline_source(transfer, 2.0, base)).unwrap();
+                assert!(
+                    parsed
+                        .render_diagnostics()
+                        .iter()
+                        .any(|s| s.contains("native OPF"))
+                );
+                let raw = &parsed.network;
+                let fresh = write_pandapower_json(raw);
+                let restored = parse_pandapower_json(&fresh.text).unwrap().network;
+                for net in [raw, &restored] {
+                    let d = &net.hvdc()[0];
+                    assert_eq!((d.from, d.to), (BusId(1), BusId(2)));
+                    assert_eq!((d.vf, d.vt), (1.01, 0.99));
+                    assert_eq!(
+                        (d.qminf, d.qmaxf, d.qmint, d.qmaxt),
+                        (-7.0, 8.0, -9.0, 10.0)
+                    );
+                    assert_eq!((d.pmin, d.pmax), bounds);
+                    for (network, scale) in [(net, 1.0), (&net.to_normalized().unwrap(), base)] {
+                        let line = &network.hvdc()[0];
+                        assert!(line.pt_matches_loss_model(1e-10));
+                        let view = crate::IndexedNetwork::new(network);
+                        let from = view.bus_index(line.from).unwrap();
+                        let to = view.bus_index(line.to).unwrap();
+                        assert!((view.p_hvdc()[from] * scale + pf).abs() < 1e-10);
+                        assert!((view.p_hvdc()[to] * scale - pt).abs() < 1e-10);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dcline_diagnoses_a_singular_reverse_law_and_preserves_the_point() {
+        for percent in [100.0, 110.0] {
+            let parsed = parse_pandapower_json(&dcline_source(-100.0, percent, 100.0)).unwrap();
+            assert!(
+                parsed
+                    .render_diagnostics()
+                    .iter()
+                    .any(|s| s.contains("cannot be inverted"))
+            );
+            let line = &parsed.network.hvdc()[0];
+            assert!((line.pf - (percent - 99.0)).abs() < 1e-10);
+            assert_eq!(line.pt, -100.0);
+            assert!(line.pt_matches_loss_model(1e-10));
+            let fresh = write_pandapower_json(&parsed.network);
+            let restored = parse_pandapower_json(&fresh.text).unwrap();
+            let back = &restored.network.hvdc()[0];
+            assert!((line.pf - back.pf).abs() < 1e-10);
+            assert_eq!(line.pt, back.pt);
+        }
+    }
+
+    #[test]
+    fn dcline_preserves_an_idle_forward_cap_and_reports_native_direction() {
+        let mut line = Hvdc::new(BusId(1), BusId(2));
+        line.pmin = 1.0;
+        line.pmax = 10.0;
+        let mut diagnostics = Diagnostics::new();
+        let (transfer, _, _, cap) = dcline_parameters(&line, &mut diagnostics);
+        assert_eq!((transfer, cap), (0.0, 10.0));
+        assert!(
+            diagnostics
+                .into_records()
+                .iter()
+                .any(|d| d.code() == "EMIT.PANDAPOWER.FIELD_DROPPED")
+        );
     }
 
     #[test]
