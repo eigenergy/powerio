@@ -5,6 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::load_branch::parameters;
 
+/// Reproduce the reader's kW/PF calculation. Allow only the roundoff
+/// from scaling to per-phase watts and summing back to kW and kvar.
+pub(super) fn factor_matches(kw: f64, kvar: f64, pf: f64) -> bool {
+    let derived = kw
+        * crate::electrical::calc_reactive_ratio(pf, crate::electrical::ReactiveRatioForm::OpenDss);
+    derived.is_finite()
+        && kvar.is_finite()
+        && (derived - kvar).abs() <= 8.0 * f64::EPSILON * derived.abs().max(kvar.abs())
+}
+
 /// Whether the per phase values differ. Any nonzero imbalance needs
 /// separate native single phase records.
 #[allow(clippy::float_cmp)]

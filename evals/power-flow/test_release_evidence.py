@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import solvers
 from benchmark import (
+    PMD_DIGESTS,
     TOLERANCE,
     coverage,
     fixed_tap_controls,
@@ -22,6 +23,8 @@ from check_coverage import (
     fixed_tap_failures,
     iidm_failures,
     lost_stages,
+    paired_pmd,
+    pmd_reference_failures,
     regressions,
 )
 from native_fidelity import fixture, verify_fixtures
@@ -151,6 +154,55 @@ class WrittenTaps(unittest.TestCase):
         self.assertTrue(list(fixed_tap_failures(self.case)))
         self.case["deliberate_error"]["comparison"] = comparison(float("nan"), 1)
         self.assertTrue(list(fixed_tap_failures(self.case)))
+
+
+class PairedPMD(unittest.TestCase):
+    def setUp(self):
+        self.prior = comparison(0.007319283966353396, 0)
+        self.prior["metrics"]["angle_deg"].update(status="different", maximum_difference=0.00013197670308275067)
+        self.old = {"same_solver_pmd": self.prior}
+        self.before = ["different", self.prior["metrics"]["voltage_V"]["maximum_difference"], 41]
+        release = comparison(0.0073193393695873965, 0)
+        release["metrics"]["angle_deg"].update(status="different", maximum_difference=0.00013197707016258595)
+        self.after = ["different", release["metrics"]["voltage_V"]["maximum_difference"], 41]
+        control = comparison(134, 0)
+        control["metrics"]["angle_deg"].update(status="different", maximum_difference=0.58)
+        self.pair = {"sha256": PMD_DIGESTS, "runtime": {"julia": "1.12.6"}, "wrong_tap": control,
+                     "comparison": release, "identical_voltages": True}
+        self.new = {"pmd_output_sha256": PMD_DIGESTS, "same_solver_pmd": copy.deepcopy(release),
+                    "pmd_release": self.pair}
+
+    def failures(self, **overrides):
+        change = dict(input="opendss-ieee13", output_format="dss", comparison="same_solver_pmd",
+                      metric="voltage_V", before=self.before, after=self.after, coverage_reduced=False)
+        return list(regressions({"changes": [change | overrides]}, paired_pmd(self.old, self.new)))
+
+    def test_paired_measurement_is_scoped_to_the_unchanged_release_deck(self):
+        self.assertFalse(list(pmd_reference_failures(self.new)))
+        self.assertFalse(self.failures())
+        self.assertTrue(self.failures(output_format="pmd-json"))
+        self.assertTrue(self.failures(comparison="direct"))
+        self.assertTrue(self.failures(after=None))
+        self.assertTrue(self.failures(after=["different", self.after[1], 40]))
+        self.assertTrue(self.failures(before=["agree", 0, 41]))
+        self.assertTrue(self.failures(after=["different", self.after[1] + 1e-10, 41]))
+        with patch.dict(self.prior["metrics"]["voltage_V"], {"maximum_difference": 0.004}):
+            self.assertTrue(self.failures())
+        self.old["pmd_output_sha256"] = {"case.dss": "earlier improved writer"}
+        self.assertTrue(self.failures())
+        self.old = copy.deepcopy(self.new)
+        self.assertFalse(self.failures())
+        self.new["pmd_output_sha256"] = {"case.dss": "changed tap"}
+        self.assertTrue(self.failures())
+
+    def test_reference_and_control_must_be_measured(self):
+        for key, wrong in (("wrong_tap", {}), ("wrong_tap", comparison(0, 0)), ("identical_voltages", False),
+                           ("comparison", comparison(0.1, 0)), ("sha256", {}), ("runtime", None)):
+            with self.subTest(key=key), patch.dict(self.pair, {key: wrong}):
+                self.assertTrue(list(pmd_reference_failures(self.new)))
+                self.assertTrue(self.failures())
+        self.new["same_solver_pmd"]["metrics"]["voltage_V"]["maximum_difference"] += 1e-10
+        self.assertTrue(self.failures())
 
 
 class NonRegression(unittest.TestCase):

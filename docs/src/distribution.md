@@ -116,6 +116,10 @@ reports each omission. Unchanged DSS replay preserves the original commands.
 Sequential simulation keeps its separate load bindings and restricted
 command set.
 
+On fresh output the typed active and reactive load demands determine
+the dispatch. The writer reuses a source `pf` while it still gives the
+typed reactive demand. Otherwise it writes `kvar`, including after an IR edit.
+
 OpenDSS load models 1, 5 and 8 carry a typed `BoundedZip` law, including
 low-voltage current interpolation, upper-voltage impedance continuation and ZIP
 dropout. Model 2 remains constant impedance. Models 3 and 4 carry a typed

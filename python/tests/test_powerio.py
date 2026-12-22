@@ -3003,6 +3003,29 @@ def test_dc_index_map_drops_inactive_branch_rows():
     assert net.calc_branch_susceptances().shape == (len(active_rows),)
 
 
+def test_three_winding_zero_leg_is_not_a_huge_finite_admittance():
+    path = DATA / "psse" / "case3_3w_v33.raw"
+    net = powerio.parse(path).value
+    with pytest.raises(powerio.PowerIOError) as ac:
+        net.calc_admittance_matrix()
+    assert ac.value.code == "BUILD.BRANCH.ZERO_IMPEDANCE"
+    with pytest.raises(powerio.PowerIOError) as dc:
+        net.calc_dc_index_map()
+    assert dc.value.code == "BUILD.OPERATOR.ZERO_IMPEDANCE"
+
+    axes = net.calc_dc_index_map(skip_zero_impedance=True)
+    assert axes["skipped_branch_rows"] == [1]
+    assert axes["branch_rows"] == [0, 2]
+    text = path.read_text().replace("'T3W         ',1,", "'T3W         ',2,")
+    opened = powerio.parse(io.StringIO(text), format="psse", name="open.raw").value
+    np.testing.assert_allclose(
+        net.calc_admittance_matrix(skip_zero_impedance=True).toarray(),
+        opened.calc_admittance_matrix().toarray(),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+
 def test_dc_calculations_refuse_or_skip_a_zero_impedance_branch():
     net = powerio.parse(
         io.StringIO(ZERO_IMPEDANCE_CASE), format="matpower", name="zero.m"
