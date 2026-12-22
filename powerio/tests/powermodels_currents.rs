@@ -346,3 +346,84 @@ fn a_network_cut_keeps_both_current_conventions() {
         }
     }
 }
+
+#[test]
+fn surge_extensions_cannot_supply_a_native_ampere_rating() {
+    let base = parse(&with_generator(line()));
+    let unrated = bytes(emit(&base, "surge-json"));
+    let bare =
+        powerio::parse(Source::from_memory("case.surge.json", unrated.clone()).unwrap()).unwrap();
+    let mut doc: Value = serde_json::from_slice(&unrated).unwrap();
+    doc["network"]["branches"][0]["current_rating_a"] = json!(0.5);
+    let source = doc.to_string().into_bytes();
+    let m =
+        powerio::parse(Source::from_memory("case.surge.json", source.clone()).unwrap()).unwrap();
+    assert_eq!(bytes(emit(&m, "surge-json")), source);
+    let saved = restored(&m);
+    let out = emit(&saved, "surge-json");
+    assert!(
+        out.diagnostics()
+            .iter()
+            .any(|d| d.message().contains("No current unit was specified"))
+    );
+    let fresh: Value = serde_json::from_slice(&bytes(out)).unwrap();
+    assert_eq!(fresh["network"]["branches"][0]["current_rating_a"], 0.5);
+    // Compare like representations. Normalizing the zero tap changes
+    // the UCTE row from a line to a unity-ratio transformer.
+    for (value, control, normalized_tap) in [
+        (&saved, &bare, false),
+        (&normalized(&saved), &normalized(&bare), true),
+    ] {
+        // 15 MVA at 100 kV gives 86.6 A. UCTE rounds to whole amperes.
+        let ucte = emit(value, "ucte");
+        assert!(
+            ucte.diagnostics()
+                .iter()
+                .any(|d| d.message().contains("known current base"))
+        );
+        let relabeled = ucte
+            .diagnostics()
+            .iter()
+            .any(|d| d.code().ends_with(".ELEMENT_RELABELED"));
+        assert_eq!(relabeled, normalized_tap);
+        let text = String::from_utf8(bytes(ucte)).unwrap();
+        assert_eq!(text.as_bytes(), bytes(emit(control, "ucte")));
+        assert!(text.lines().any(|row| row.ends_with(" 87")), "{text}");
+        for target in ["xiidm", "jiidm"] {
+            let out = emit(value, target);
+            assert!(
+                out.diagnostics()
+                    .iter()
+                    .any(|d| d.message().contains("known current base")),
+                "{target}"
+            );
+            let text = String::from_utf8(bytes(out)).unwrap();
+            assert!(!text.contains("currentLimits"), "{target}");
+            assert!(text.contains("apparentPowerLimits"), "{target}");
+        }
+    }
+}
+
+#[test]
+fn iidm_amperes_do_not_become_unqualified_surge_extensions() {
+    let base = parse(&with_generator(line()));
+    for target in ["xiidm", "jiidm"] {
+        let iidm = powerio::parse(
+            Source::from_memory(format!("case.{target}"), bytes(emit(&base, target))).unwrap(),
+        )
+        .unwrap();
+        for value in [&iidm, &normalized(&iidm)] {
+            let out = emit(value, "surge-json");
+            assert!(
+                out.diagnostics()
+                    .iter()
+                    .any(|d| d.message().contains("Surge current units")),
+                "{target}"
+            );
+            let doc: Value = serde_json::from_slice(&bytes(out)).unwrap();
+            let line = &doc["network"]["branches"][0];
+            assert!(line.get("current_rating_a").is_none(), "{target}");
+            assert_eq!(line["rating_a_mva"], 15.0);
+        }
+    }
+}

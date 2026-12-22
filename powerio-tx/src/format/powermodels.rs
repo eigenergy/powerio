@@ -36,7 +36,7 @@ use crate::network::{
     BalancedNetwork, BalancedNetworkTables, Branch, BranchCharging, BranchCurrentRatings,
     BranchSolution, Bus, BusId, BusType, CURRENT_BASE, CurrentBase, Extras, GEN_EXTRA_KEYS,
     GenCost, Generator, GeneratorEnergySource, Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat,
-    Storage, Switch, current_base, remember_current_base,
+    Storage, Switch, ampere_source, current_base, remember_current_base,
 };
 use crate::normalize::{self, GEN_PU_KEYS};
 use crate::{Error, Result};
@@ -103,7 +103,7 @@ fn scaled(ratings: BranchCurrentRatings, scale: f64) -> BranchCurrentRatings {
     )
 }
 
-/// Translate PowerModels currents before a target interprets them as A.
+/// Convert or diagnose source currents before a writer assigns them units.
 /// Use an emission-only view so neither the source nor the IR can be
 /// scaled a second time. Never substitute a voltage from another bus.
 pub(super) fn ampere_view(
@@ -112,10 +112,7 @@ pub(super) fn ampere_view(
     warnings: &mut Diagnostics,
 ) -> Option<BalancedNetwork> {
     use super::TargetFormat as T;
-    if !matches!(
-        net.source_format(),
-        SourceFormat::PowerModelsJson | SourceFormat::Normalized | SourceFormat::InMemory
-    ) {
+    if format != T::SurgeJson && ampere_source(net.source_format()) {
         return None;
     }
     let branches = matches!(
@@ -135,11 +132,14 @@ pub(super) fn ampere_view(
     let mut projected = net.clone();
     let mut amperes = |kind: &str, from: BusId, to: BusId, extras: &Extras| {
         if format == T::SurgeJson {
-            // Surge carries the unqualified numbers of a hand-built network.
-            // Never pass a tagged PowerModels or ampere value off as one.
-            if net.source_format() == SourceFormat::InMemory && !extras.contains_key(CURRENT_BASE) {
+            // Retain an existing Surge extension or an unqualified value
+            // supplied in memory. Never discard a known unit silently.
+            if net.source_format() == SourceFormat::SurgeJson
+                || (net.source_format() == SourceFormat::InMemory
+                    && !extras.contains_key(CURRENT_BASE))
+            {
                 warnings.push(&format.emit_family().value_defaulted, format!(
-                    "{kind} current rating from {from} to {to} copied as supplied. No current unit was specified for Surge."
+                    "{kind} current rating from {from} to {to} copied as supplied. No current unit was specified for Surge. Its native reader may ignore this extension."
                 ));
                 return Some(1.0);
             }

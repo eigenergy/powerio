@@ -68,10 +68,13 @@ when both nominal line-to-line voltages are known, positive and equal.
 At voltage `V` kV, `I` A corresponds to `√3 × V × I / 1000` MVA at
 nominal voltage. Unequal voltage levels need separate terminal limits.
 PowerIO keeps an independent apparent-power bound if present and
-diagnoses an unrepresentable current limit. Surge can carry the original
-unqualified branch numbers from a hand-built network with a warning.
-A tagged PowerModels current has no verified conversion to that field
-and is omitted with a diagnostic.
+diagnoses an unrepresentable current limit.
+
+PowerIO can retain unqualified branch current numbers in Surge JSON.
+Surge 0.1.9 drops both `current_rating_a` and `c_rating_a` on native
+readback. A fresh write warns about that extension. When converting
+between Surge and an ampere or PowerModels limit, PowerIO omits the
+unverified current with a diagnostic and keeps the separate MVA rating.
 
 The PowerIO PowerModels JSON profile accepts an optional top-level
 `base_frequency` in Hz as a PowerIO metadata extension, not a standard

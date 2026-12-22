@@ -43,7 +43,7 @@ pub(crate) enum CurrentBase {
     NominalMva(f64),
 }
 
-fn ampere_source(source: SourceFormat) -> bool {
+pub(crate) fn ampere_source(source: SourceFormat) -> bool {
     matches!(
         source,
         SourceFormat::Xiidm | SourceFormat::Jiidm | SourceFormat::Cgmes | SourceFormat::Ucte
