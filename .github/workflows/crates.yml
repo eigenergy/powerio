@@ -106,6 +106,10 @@ jobs:
             -o "$release"
           jq -e '.draft == false and .prerelease == false' "$release" >/dev/null \
             || { echo "$RELEASE_TAG is not a published stable GitHub release" >&2; exit 1; }
+      - name: Diagnose workspace lockfile resolution
+        run: |
+          cargo metadata --format-version 1 --offline >/dev/null
+          git diff -- Cargo.lock
       - name: Build and audit crate archives
         run: |
           cargo package --workspace --exclude powerio-capi --exclude powerio-py --exclude powerio-study \
