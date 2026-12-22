@@ -218,15 +218,20 @@ fn normalization_merges_closed_switches_for_the_builders() {
     IndexedNetwork::new(&normalized)
         .check_closed_switches()
         .unwrap();
-    let (_, flows) = solve_dc(&normalized);
+    // The load table is per unit, while solve_dc returns MW. A lossless
+    // 0.1 pu line carries 0.3 pu with 0.03 radians between the two buses.
+    let (angles, normalized_flows) = solve_dc(&normalized);
+    assert!((normalized.loads()[0].p - 0.3).abs() < 1e-12);
+    assert!((angles[0].1 - angles[1].1 - 0.03).abs() < 1e-12);
     assert!(
-        (flows[0] - normalized.loads()[0].p).abs() < 1e-9,
-        "{flows:?}"
+        (normalized_flows[0] - 30.0).abs() < 1e-9,
+        "{normalized_flows:?}"
     );
 
     // Merging the switch explicitly does the same and recovers its flow.
     let merge = net.merge_buses(&BusMergeRule::closed_switches()).unwrap();
     let (_, flows) = solve_dc(&merge.network);
+    assert!((normalized_flows[0] - flows[0]).abs() < 1e-9);
     assert!((flows[0] - 30.0).abs() < 1e-9);
     let p_to: Vec<f64> = flows.iter().map(|p| -p).collect();
     let recovered = merge

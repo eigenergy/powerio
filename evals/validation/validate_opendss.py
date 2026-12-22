@@ -95,6 +95,50 @@ def append_result(case: Path, mark: str) -> None:
             fh.write(f"{case.as_posix()}\topendss\t{mark}\n")
 
 
+def validate_bmopf_names() -> None:
+    """The native shunts and transformer coils must all survive a shared row name."""
+    import powerio
+
+    header = "clear\nnew circuit.c basekv=.4 phases=3 bus1=b\n"
+    devices = [
+        "new capacitor.x phases=3 bus1=b kv=.4 kvar=5",
+        "new reactor.x phases=1 bus1=b.1 bus2=b.0 r=5 x=0",
+        "new transformer.x phases=3 windings=2 buses=[b out] kvs=[.4 .4] kvas=[30 30] xhl=5",
+        "new transformer.x_1 phases=1 windings=2 buses=[b.1.0 out2.1.0] kvs=[.23 .23] kvas=[5 5] xhl=6",
+    ]
+
+    def native_entry(name: str, other: int = 0) -> complex:
+        if dss.Circuit.SetActiveElement(name) < 0:
+            raise AssertionError(name)
+        values = dss.CktElement.YPrim()
+        return complex(values[2 * other], values[2 * other + 1])
+
+    for order in [devices, devices[::-1]]:
+        deck = header + "\n".join(order) + "\n"
+        dss.Basic.ClearAll()
+        dss(deck)
+        dss("solve")
+        if not dss.Solution.Converged():
+            raise AssertionError(deck)
+        module = powerio.parse(io.StringIO(deck), format="dss")
+        doc = json.loads(powerio.emit(module, "bmopf-json").text)
+        shunts = doc["shunt"]
+        coils = doc["transformer"]["single_phase"]
+        if len(shunts) != 2 or len(coils) != 4:
+            raise AssertionError("BMOPF row count changed on a name collision")
+        admittance = sum(complex(s["G_1_1"], s["B_1_1"]) for s in shunts.values())
+        expected = native_entry("capacitor.x") + native_entry("reactor.x")
+        if abs(admittance - expected) > 1e-12:
+            raise AssertionError((admittance, expected))
+        # Compare mutual admittance, independent of the native anti-float shunt.
+        for row in coils.values():
+            impedance = sum(complex(row[f"r_series_{side}"], row[f"x_series_{side}"]) for side in ("from", "to"))
+            target = row["bus_to"]
+            expected = {"out": native_entry("transformer.x", 4), "out2": native_entry("transformer.x_1", 2)}[target]
+            if abs(-1 / impedance - expected) > 1e-10:
+                raise AssertionError((row, expected))
+
+
 def validate_case(case: Path) -> list[str]:
     import powerio
 
@@ -212,6 +256,72 @@ def validate_open_delta() -> None:
             raise AssertionError("a third coil passed the open-delta oracle")
 
 
+def validate_device_state() -> None:
+    """Compare the final device state with DSS and exercise both output paths."""
+    import powerio
+
+    feeder = (
+        "clear\nnew circuit.c basekv=.4 phases=3 bus1=src\n"
+        "new line.main bus1=src bus2=lb phases=3 r1=.1 x1=.1 r0=.1 x0=.1 c1=0 c0=0\n"
+    )
+    devices = {
+        "load": "phases=1 bus1=lb.1 kv=.23 kw=6 pf=.9",
+        "generator": "phases=1 bus1=lb.1 kv=.23 kw=3 kvar=1",
+        "pvsystem": "phases=1 bus1=lb.1 kv=.23 kva=5 pmpp=3",
+        "capacitor": "phases=1 bus1=lb.1 kv=.23 kvar=5",
+        "reactor": "phases=1 bus1=lb.1 kv=.23 kvar=5",
+        "transformer": "phases=3 buses=[src out] conns=[wye wye] kvs=[.4 .4] kvas=[30 30] xhl=5",
+        "storage": "phases=3 bus1=lb kv=.4 kwrated=15 state=idling",
+    }
+    # Idling storage is a load. The three-phase transformer splits
+    # into three coils, each named after the enabled device.
+    targets = {"pvsystem": "ibr", "capacitor": "shunt", "reactor": "shunt", "storage": "load"}
+    device_tables = ("load", "generator", "ibr", "shunt", "capacitor")
+    for kind, props in devices.items():
+        for tail in [
+            "enabled=yes\ndisable {kind}.x",
+            "\ndisable {kind}.x\nedit {kind}.x enabled=yes",
+            "enabled=no\nenable {kind}.x",
+            "\nenable {kind}.x\nedit {kind}.x enabled=no",
+            "enabled=1",
+            "\ndisable {kind}.*",
+            "enabled=no\nenable {kind}.*",
+            "enabled=no\nnew {kind}.y like=x",
+        ]:
+            copying = "like=" in tail
+            if copying and kind == "storage":
+                continue  # Hidden inverter state is outside the storage profile.
+            deck = feeder + f"new {kind}.x {props} " + tail.format(kind=kind) + "\n"
+            dss.Basic.ClearAll()
+            dss(deck)
+            name = "y" if copying else "x"
+            if dss.Circuit.SetActiveElement(f"{kind}.{name}") < 0:
+                raise AssertionError(deck)
+            enabled = dss.CktElement.Enabled()
+            module = powerio.parse(io.StringIO(deck), format="dss")
+            if powerio.emit(module, "dss").text != deck:
+                raise AssertionError(f"changed replay {deck}")
+            restored = powerio.deserialize(io.StringIO(powerio.serialize(module).text))
+            net = restored.value
+            rows = net.loads + net.generators + net.ibrs + net.shunts + net.capacitors + net.transformers
+            if len(rows) != int(enabled):
+                raise AssertionError((deck, enabled, rows))
+            if enabled and rows[0]["name"] != name:
+                raise AssertionError((deck, rows))
+
+            fresh = powerio.emit(restored, "bmopf-json")
+            tables = json.loads(fresh.text)
+            actual = {t: sorted(tables[t]) for t in device_tables if tables.get(t)}
+            if tables.get("transformer"):
+                actual["transformer"] = sorted(tables["transformer"]["single_phase"])
+            names = [f"{name}_{i}" for i in (1, 2, 3)] if kind == "transformer" else [name]
+            expected = {targets.get(kind, kind): names} if enabled else {}
+            if actual != expected:
+                raise AssertionError((deck, expected, actual))
+            if (copying or not enabled) and not any(f"{kind}.x is disabled" in d.message for d in fresh.diagnostics):
+                raise AssertionError((deck, "missing inactive-element diagnostic"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", action="store_true", help="print the number of validated cases")
@@ -221,12 +331,16 @@ def main() -> int:
         print(len(FIXTURES))
         return 0
 
+    validate_bmopf_names()
+    print("Named BMOPF shunt and winding admittances agree with OpenDSS in both orders")
     validate_cvr_conversion()
     print("The BMOPF CVR load preserves OpenDSS terminal voltage and power")
     validate_open_delta()
     print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
     validate_edited_load_powers()
     print("Edited active and reactive powers agree with eight OpenDSS solves")
+    validate_device_state()
+    print("OpenDSS device states agree after replay, IR and fresh BMOPF emission")
     failures: list[str] = []
     for case in FIXTURES:
         try:

@@ -4,25 +4,33 @@
 //!
 use std::collections::{BTreeMap, BTreeSet};
 
+fn packages() -> &'static [serde_json::Value] {
+    static METADATA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    let metadata = METADATA.get_or_init(|| {
+        let cargo = std::env::var_os("CARGO").expect("cargo sets CARGO for test runs");
+        let output = std::process::Command::new(cargo)
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("cargo metadata runs");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("cargo metadata emits JSON");
+        metadata
+    });
+    metadata["packages"].as_array().expect("packages array")
+}
+
 /// Normal-dependency names per workspace crate, from `cargo metadata`.
 /// Dev-dependencies are excluded: a dev edge (a test or bench convenience)
 /// does not couple the published crates.
 fn normal_dependencies() -> BTreeMap<String, BTreeSet<String>> {
-    let cargo = std::env::var_os("CARGO").expect("cargo sets CARGO for test runs");
-    let output = std::process::Command::new(cargo)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("cargo metadata runs");
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("cargo metadata emits JSON");
     let mut graph = BTreeMap::new();
-    for package in metadata["packages"].as_array().expect("packages array") {
+    for package in packages() {
         let name = package["name"].as_str().expect("package name").to_owned();
         let deps = package["dependencies"]
             .as_array()
@@ -120,18 +128,8 @@ fn the_dependency_graph_matches_the_settled_layout() {
 
 /// The normal dependency `dependency` of workspace `package`, from `cargo
 /// metadata`, so a test can read its `optional` flag.
-fn normal_dependency(package: &str, dependency: &str) -> serde_json::Value {
-    let cargo = std::env::var_os("CARGO").expect("cargo sets CARGO for test runs");
-    let output = std::process::Command::new(cargo)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("cargo metadata runs");
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("cargo metadata emits JSON");
-    metadata["packages"]
-        .as_array()
-        .expect("packages")
+fn normal_dependency(package: &str, dependency: &str) -> &'static serde_json::Value {
+    packages()
         .iter()
         .find(|entry| entry["name"] == package)
         .unwrap_or_else(|| panic!("{package} is a workspace package"))["dependencies"]
@@ -140,7 +138,6 @@ fn normal_dependency(package: &str, dependency: &str) -> serde_json::Value {
         .iter()
         .find(|dep| dep["name"] == dependency && dep["kind"].is_null())
         .unwrap_or_else(|| panic!("{package} names {dependency}"))
-        .clone()
 }
 
 #[test]
@@ -152,7 +149,7 @@ fn the_facade_matrix_dependency_is_optional() {
 /// Integration is available without enabling SQLite adapters.
 #[test]
 fn sincal_storage_dependencies_are_optional() {
-    for dependency in ["rusqlite", "zip", "sha2"] {
+    for dependency in ["powerio-archive", "rusqlite", "zip", "sha2"] {
         assert_eq!(
             normal_dependency("powerio-tnd", dependency)["optional"],
             true
@@ -166,4 +163,59 @@ fn sincal_storage_dependencies_are_optional() {
         normal_dependency("powerio", "powerio-tnd")["uses_default_features"],
         false
     );
+}
+
+/// The book shows every workspace member and direct normal dependency.
+/// Keep its display check independent of the architectural assertions.
+#[test]
+fn book_matches_workspace_dependencies() {
+    use std::fmt::Write as _;
+    let graph = normal_dependencies();
+    let mut table = String::from(
+        "| Crate | Required dependencies | Optional dependencies |\n| --- | --- | --- |\n",
+    );
+    let cell = |names: Vec<String>| {
+        if names.is_empty() {
+            String::from("—")
+        } else {
+            names.join(", ")
+        }
+    };
+    for name in graph.keys() {
+        let (mut required, mut optional) = (Vec::new(), Vec::new());
+        for dep in workspace_deps_of(&graph, name) {
+            let column = if normal_dependency(name, dep)["optional"].as_bool().unwrap() {
+                &mut optional
+            } else {
+                &mut required
+            };
+            column.push(format!("`{dep}`"));
+        }
+        writeln!(
+            table,
+            "| `{name}` | {} | {} |",
+            cell(required),
+            cell(optional)
+        )
+        .unwrap();
+    }
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/src/crate-graph.md");
+    let book = std::fs::read_to_string(&path).unwrap();
+    let (before, rest) = book.split_once("<!-- crate-graph:start -->").unwrap();
+    let (current, after) = rest.split_once("<!-- crate-graph:end -->").unwrap();
+    let mut generated = format!("\n\n{table}\n");
+    if rest.starts_with("\r\n") {
+        generated = generated.replace('\n', "\r\n");
+    }
+    if std::env::var("POWERIO_UPDATE_CRATE_GRAPH").as_deref() == Ok("1") {
+        let book =
+            format!("{before}<!-- crate-graph:start -->{generated}<!-- crate-graph:end -->{after}");
+        std::fs::write(path, book).unwrap();
+    } else {
+        assert_eq!(
+            current, generated,
+            "regenerate with POWERIO_UPDATE_CRATE_GRAPH=1 cargo test -p powerio --test crate_graph"
+        );
+    }
 }

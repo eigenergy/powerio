@@ -210,6 +210,51 @@ fn unlimited_transformer_primary_rating_is_numeric_and_round_trips() {
 }
 
 #[test]
+fn policy_writes_keep_original_metadata_and_do_not_mutate_the_module() {
+    let options = powerio_tx::EmitOptions {
+        missing_gen_cost: powerio_tx::MissingGenCostPolicy::zero(),
+        ..Default::default()
+    };
+    for version in 0..=4 {
+        let mut net = network();
+        for g in net.generators_mut() {
+            g.cost = None;
+        }
+        let mut doc = document(&net, version);
+        extra_mut(&mut doc, version, "Line", 0)["future_metadata"] = json!({"label":"retained"});
+        let mut module = parse(&doc, version);
+        let original = emit_module(&module, format(version)).unwrap();
+        let converted =
+            helpers::emit_module_with_options(&module, format(version), &options).unwrap();
+        assert_eq!(
+            converted.diagnostics[0].code(),
+            "TRANSFORM.GEN_COST.POLICY_APPLIED"
+        );
+        let written: Value = serde_json::from_str(&converted.text).unwrap();
+        assert_eq!(
+            extra(&written, version, "Line", 0)["future_metadata"],
+            json!({"label":"retained"})
+        );
+        assert!(
+            parse(&written, version)
+                .value()
+                .generators()
+                .iter()
+                .all(|g| g.cost.is_some())
+        );
+        assert!(module.value().generators().iter().all(|g| g.cost.is_none()));
+        assert_eq!(
+            emit_module(&module, format(version)).unwrap().text,
+            original.text
+        );
+
+        module.value_mut().branches_mut()[0].rate_a = -1.0;
+        assert!(emit_module(&module, format(version)).is_err());
+        assert!(helpers::emit_module_with_options(&module, format(version), &options).is_err());
+    }
+}
+
+#[test]
 fn absent_cost_survives_retained_edits_but_a_real_zero_cost_clears_the_marker() {
     for version in 0..=4 {
         let mut net = network();

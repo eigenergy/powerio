@@ -1208,9 +1208,34 @@ fn mc_initial_point(
 }
 
 fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::DcPfInstance> {
-    // The stored instance is its network; reading it back derives the
-    // specifications under the stated HVDC treatment.
+    // Unlike the AC record, the DC record has no explicit specifications.
+    // A projection from an AC override is writable only if the reader
+    // can reconstruct exactly the same DC boundary conditions.
     let network = with_component_ids(instance.network().clone());
+    let derived = powerio_prob::DcPfInstance::from_network_with_hvdc(
+        network.clone(),
+        instance.hvdc_treatment(),
+    )
+    .map_err(|error| {
+        powerio_core::Error::new(
+            &codes::EMIT_MODULE_SERIALIZE_FAILED,
+            format!("cannot reconstruct DC bus specifications from the stored network: {error}"),
+        )
+    })?;
+    if let Some(row) = instance
+        .specifications()
+        .iter()
+        .zip(derived.specifications())
+        .position(|(given, from_network)| given != from_network)
+    {
+        return Err(powerio_core::Error::new(
+            &codes::EMIT_MODULE_SERIALIZE_FAILED,
+            format!(
+                "the DC bus specification at bus {} differs from the one the stored network implies; serialize the AC instance to preserve explicit specifications",
+                network.buses()[row].id,
+            ),
+        ));
+    }
     Ok(dto::DcPfInstance {
         initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),

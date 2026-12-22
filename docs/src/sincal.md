@@ -521,5 +521,5 @@ electrical fields, native echo and IR. CSIRO12 retains its existing explicit
 compatibility assumptions. Additional shared-decoder checks cover CSIRO03
 (774 routes, up to 40 vertices) and CSIRO13 (874 routes); these are geometry-only
 checks and do not claim complete electrical parsing of either case. See the
-[implementation and evidence](../design/pss-sincal-geospatial.md)
+[implementation and evidence](https://github.com/eigenergy/powerio/blob/main/docs/design/pss-sincal-geospatial.md)
 for case accounting and the deferred georeferencing and desktop acceptance gates.

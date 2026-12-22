@@ -407,6 +407,9 @@ fn explicit_switch_state_is_not_silently_replaced_by_control_action() {
         "action=close state=open",
         "state=open action=close",
         "state=closed",
+        "state=open enabled=no",
+        "enabled=no state=open",
+        "state=open\ndisable swtcontrol.s1",
     ] {
         let text = format!(
             "New Circuit.c\nNew Line.sw bus1=sourcebus bus2=b2 switch=y\nNew SwtControl.s1 SwitchedObj=Line.sw {props}"

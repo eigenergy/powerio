@@ -1658,3 +1658,93 @@ fn initial_point_from_an_unrelated_same_size_network_is_rejected_before_writing(
     assert_eq!(err.diagnostics()[0].code(), "EMIT.MODULE.SERIALIZE_FAILED");
     assert!(err.to_string().contains("bus_voltage_magnitude"));
 }
+
+#[test]
+fn dc_ir_refuses_to_substitute_rederived_boundary_conditions() {
+    for (angle, active) in [(25.0, -40.0), (0.0, -117.0)] {
+        let ac = AcPfInstance::new(
+            network(),
+            vec![
+                AcBusSpecification::Reference { vm: 1.0, va: angle },
+                AcBusSpecification::Pq {
+                    p: active,
+                    q: -22.0,
+                },
+            ],
+        )
+        .unwrap();
+        let (dc, _) = ac.to_dc_pf();
+        let solution = DcPfSolution::new(
+            Arc::new(dc.clone()),
+            Termination::Converged,
+            vec![0.0, -0.02],
+            vec![40.0, -40.0],
+            vec![40.0],
+            vec![-40.0],
+            Vec::new(),
+        )
+        .unwrap();
+        // DC instances have no collection layout in this release.
+        let error = powerio::PioTimeSeries::from_values(
+            vec![TimePoint::new("one", None).unwrap()],
+            vec![PioValue::DcPfInstance(dc.clone())],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostics()[0].code(),
+            "VALIDATE.COLLECTION.ELEMENT_TYPE"
+        );
+        for value in [PioValue::DcPfInstance(dc), PioValue::DcPfSolution(solution)] {
+            let error = serialize(&PioModule::new(value)).unwrap_err();
+            assert_eq!(
+                error.diagnostics()[0].code(),
+                "EMIT.MODULE.SERIALIZE_FAILED"
+            );
+            assert!(error.to_string().contains("bus specification"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn dc_ir_allows_an_explicit_ac_projection_with_the_same_dc_specifications() {
+    let ac = AcPfInstance::new(
+        network(),
+        vec![
+            AcBusSpecification::Reference { vm: 1.02, va: 0.0 },
+            AcBusSpecification::Pq { p: -40.0, q: -22.0 },
+        ],
+    )
+    .unwrap();
+    let (dc, _) = ac.to_dc_pf();
+    let text = serialize(&PioModule::new(PioValue::DcPfInstance(dc.clone()))).unwrap();
+    let PioValue::DcPfInstance(back) = deserialize(&text).unwrap().into_value() else {
+        panic!("DC instance expected")
+    };
+    assert_eq!(back.specifications(), dc.specifications());
+}
+
+#[test]
+fn dc_ir_keeps_normalized_ac_projections_with_either_hvdc_treatment() {
+    use powerio_tx::HvdcTreatment;
+    let mut raw = hvdc_network();
+    raw.buses_mut()[0].va = 30.0;
+    for (treatment, injection) in [
+        (HvdcTreatment::FixedInjection, -30.5),
+        (HvdcTreatment::Ignore, -40.0),
+    ] {
+        let ac =
+            AcPfInstance::from_network_with_hvdc(raw.to_normalized().unwrap(), treatment).unwrap();
+        let (dc, _) = ac.to_dc_pf();
+        let text = round_trip(PioValue::DcPfInstance(dc), "normalized AC projection");
+        let PioValue::DcPfInstance(back) = deserialize(&text).unwrap().into_value() else {
+            panic!("DC instance expected")
+        };
+        assert!(back.network().is_normalized());
+        assert_eq!(back.hvdc_treatment(), treatment);
+        let DcBusSpecification::Reference { va_degrees } = back.specifications()[0] else {
+            panic!("reference bus expected")
+        };
+        assert!((va_degrees - 30.0).abs() < 1e-12);
+        assert!((dc_net_active_power(&back, 1) - injection).abs() < 1e-12);
+    }
+}

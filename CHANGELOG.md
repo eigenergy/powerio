@@ -37,8 +37,16 @@
   neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
   separate from emergency limits (#835).
 
+- BMOPF export keeps separately named shunt rows when an OpenDSS
+  capacitor and reactor share a name. Generated wye-wye coils also
+  avoid explicit transformer names (#1069).
+
 - OpenDSS export writes a balanced, grounded CIM source with its sequence
   impedance and folds a generated RAVENS impedance branch exactly once (#797).
+
+- The OpenDSS snapshot honors the final enabled state of devices and
+  controls. Disabled equipment no longer contributes demand, injection,
+  shunt admittance or transformer windings to BMOPF (#1066).
 
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
@@ -52,6 +60,13 @@
 
 - C and Julia network views report physical units on normalized inputs.
   Julia now assembles the same admittance matrix from either unit basis (#1057).
+
+- DC power flow and C bus specifications report MW and degrees for normalized
+  inputs. Typed edits convert powers and phase shifts to the destination
+  units. Rust AC instances expose `physical_specification` (#1048).
+
+- Serializing a DC power flow refuses explicit specifications the stored
+  network cannot reproduce. Retain the AC instance for those cases (#1049).
 
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
