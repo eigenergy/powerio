@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Offline pandapower generators and external grids no longer set a bus to PV
+  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
+  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
@@ -11,6 +15,9 @@
 - A BMOPF regulator's series impedance is the sum of its two stated sides and no
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
+
+- Fresh UCTE output avoids the ambiguous country prefix `4` for unnamed
+  areas when a spare code exists. Stated codes stay intact (#1059).
 
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
@@ -29,8 +36,14 @@
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
+- A cached balanced index now rebuilds its bus order, load, shunt and HVDC
+  totals after the network changes (#1038).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
+
+- XIIDM and JIIDM element maps identify the emitted bus, line, transformer
+  and generator rows and report missing or ambiguous matches (#954).
 
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
@@ -38,12 +51,18 @@
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
 
+- `pio_balanced_network_expand_transformers_3w` exposes the analysis network
+  with star buses and per-winding states for AC matrix assembly (#1051).
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 
 - Pandapower reverse and zero DC transfers preserve the power flow losses,
   bus order and directional limits. Lossy links report the distinct native
   OPF constraint (#843).
+
+- IR writing keeps initial-point values with their bus, device or terminal IDs
+  when orders differ. It rejects incompatible identities before writing (#1045).
 
 ## 0.12.7
 
