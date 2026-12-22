@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- PowerSystems `SLACK` bus spellings map to the format-neutral angle reference with a retained-source diagnostic; unchanged source replay preserves the original spelling, while fresh output writes `REF`.
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
