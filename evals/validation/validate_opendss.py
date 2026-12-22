@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import math
 import os
 import sys
@@ -10,7 +12,6 @@ import tempfile
 from pathlib import Path
 
 from opendssdirect import dss
-
 
 FIXTURES = [
     Path("tests/data/dist/micro/fourwire_linecode.dss"),
@@ -49,7 +50,7 @@ def solve_voltage_magnitudes(path: Path) -> dict[str, float]:
         )
     return {
         name.lower(): math.hypot(re, im)
-        for name, re, im in zip(names, volts[0::2], volts[1::2])
+        for name, re, im in zip(names, volts[0::2], volts[1::2], strict=True)
     }
 
 
@@ -89,6 +90,94 @@ def validate_case(case: Path) -> list[str]:
     return failures
 
 
+def validate_cvr_conversion() -> None:
+    """An exponential BMOPF load follows its exponents away from rated voltage."""
+    import powerio
+
+    path = Path("tests/data/dist/micro/onephase_cvr_load.dss")
+    original = path.read_text(encoding="utf-8")
+    doc = json.loads(powerio.emit(powerio.parse(path, format="dss"), "bmopf-json").text)
+
+    def fresh() -> str:
+        model = powerio.parse(io.StringIO(json.dumps(doc)), format="bmopf-json")
+        return powerio.emit(model, "dss").text
+
+    def solve(deck: str) -> tuple[complex, complex]:
+        dss.Basic.ClearAll()
+        for command in deck.splitlines():
+            if command.strip():
+                dss(command)
+        dss("Set Tolerance=1e-10 MaxIterations=1000")
+        dss("Solve")
+        if not dss.Solution.Converged() or dss.Circuit.SetActiveElement("Load.ld1") < 0:
+            raise AssertionError("missing or unsolved CVR load")
+        v = dss.CktElement.Voltages()
+        s = dss.CktElement.Powers()
+        return complex(v[0] - v[2], v[1] - v[3]), complex(s[0] + s[2], s[1] + s[3])
+
+    voltage, power = solve(original)
+    v, s = solve(fresh())
+    if not (abs(v - voltage) <= 1e-6 and abs(s - power) <= 1e-7):
+        raise AssertionError(f"CVR changes by {v - voltage} V, {s - power} kVA through BMOPF")
+
+    # With zero exponents the same load draws rated power at this voltage.
+    doc["load"]["ld1"].update(gamma_p=[0.0], gamma_q=[0.0])
+    v, s = solve(fresh())
+    if not (abs(v - voltage) > 1 and abs(s - power) > 1 and abs(s - (15 + 5j)) < 1e-7):
+        raise AssertionError("the constant power control did not separate the two load laws")
+
+
+def validate_open_delta() -> None:
+    """Compare the actual emitted single-phase rows with OpenDSS's load YPrim."""
+    import powerio
+
+    for suffix, last in (("1.2", 0), ("1.2.3", 3)):
+        deck = (
+            "New Circuit.c bus1=b basekv=0.4 phases=3\n"
+            f"New Load.d bus1=b.{suffix} phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n"
+        )
+        dss.Basic.ClearAll()
+        for line in deck.splitlines():
+            dss(line)
+        dss("Solve")
+        dss.Circuit.SetActiveElement("Load.d")
+        order = dss.CktElement.NodeOrder()
+        values = dss.CktElement.YPrim()
+        expected = [complex(a, b) for a, b in zip(values[::2], values[1::2], strict=True)]
+        if order != [1, 2, last] or not dss.Solution.Converged():
+            raise AssertionError(f"unexpected OpenDSS solution at {suffix}, nodes {order}")
+
+        module = powerio.parse(io.StringIO(deck), format="dss")
+        restored = powerio.deserialize(io.StringIO(powerio.serialize(module).text))
+        doc = json.loads(powerio.emit(restored, "bmopf-json").text)
+        grounded = set(doc["bus"]["b"]["perfectly_grounded_terminals"])
+        loads = doc["load"]
+        if len(loads) != 2:
+            raise AssertionError(f"expected two coils at {suffix}")
+        actual = [0j] * 9
+        for load in loads.values():
+            if load["configuration"] != "SINGLE_PHASE" or load["model"] != "CONSTANT_IMPEDANCE":
+                raise AssertionError(load)
+            i, j = (order.index(0 if t in grounded else int(t)) for t in load["terminal_map"])
+            y = complex(load["p_nom"][0], -load["q_nom"][0]) / load["v_nom"][0] ** 2
+            for row, col in ((i, j), (j, i)):
+                actual[3 * row + row] += y
+                actual[3 * row + col] -= y
+
+        def agrees(candidate: list[complex], reference: list[complex]) -> bool:
+            return all(abs(a - b) <= 1e-12 for a, b in zip(candidate, reference, strict=True))
+
+        if not agrees(actual, expected):
+            raise AssertionError(f"BMOPF admittance differs from OpenDSS at {suffix}")
+        # Inject a fictitious third 1 kW coil between the outer two nodes.
+        closed = actual.copy()
+        for row, col in ((0, 2), (2, 0)):
+            closed[3 * row + row] += 1000 / 400**2
+            closed[3 * row + col] -= 1000 / 400**2
+        if agrees(closed, expected):
+            raise AssertionError("a third coil passed the open-delta oracle")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", action="store_true", help="print the number of validated cases")
@@ -98,11 +187,15 @@ def main() -> int:
         print(len(FIXTURES))
         return 0
 
+    validate_cvr_conversion()
+    print("The BMOPF CVR load preserves OpenDSS terminal voltage and power")
+    validate_open_delta()
+    print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
     failures: list[str] = []
     for case in FIXTURES:
         try:
             case_failures = validate_case(case)
-        except Exception as err:  # noqa: BLE001
+        except Exception as err:
             case_failures = [str(err)]
         mark = "ok" if not case_failures else "FAIL"
         append_result(case, mark)

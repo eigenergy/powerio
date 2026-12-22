@@ -739,7 +739,7 @@ pub(crate) fn emit_value_text_with_options(
         }
         DistTargetFormat::Dss => crate::dss::emit_validated_dss_text(net, &options.dss)?,
         DistTargetFormat::BmopfJson => {
-            crate::bmopf::emit_bmopf_json_text_with_options(net, options.bmopf)
+            crate::bmopf::emit_bmopf_json_text_with_options(net, options.bmopf)?
         }
         DistTargetFormat::PmdJson => crate::pmd::emit_pmd_json_text(net),
         DistTargetFormat::PmdMathJson => {
