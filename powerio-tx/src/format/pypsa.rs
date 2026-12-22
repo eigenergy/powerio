@@ -785,6 +785,9 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             displaced.join(", ")
         ));
     }
+    if let Some(message) = super::static_var_compensator_loss(net) {
+        warnings.push(&F.record_dropped, message);
+    }
     if !net.hvdc().is_empty() {
         warnings.push(
             &F.record_dropped,

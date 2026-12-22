@@ -1346,8 +1346,27 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
     Ok(conv)
 }
 
+/// Count disconnected devices too. Their parameters and their switching state are lost.
+fn static_var_compensator_loss(net: &BalancedNetwork) -> Option<String> {
+    let count = net.static_var_compensators().len();
+    (count != 0).then(|| {
+        format!("{count} static var compensator(s) dropped because this writer does not model them")
+    })
+}
+
 /// Shared post-writer checks for scalar and time-series canonical emission.
 fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
+    if matches!(
+        format,
+        TargetFormat::PowerModelsJson
+            | TargetFormat::PandapowerJson
+            | TargetFormat::Pslf
+            | TargetFormat::PowerWorld
+            | TargetFormat::SurgeJson
+    ) && let Some(message) = static_var_compensator_loss(net)
+    {
+        conv.push(&format.emit_family().record_dropped, message);
+    }
     let legacy_family = match format {
         TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
         TargetFormat::PowerModelsJson => Some(&codes::EMIT_POWERMODELS),

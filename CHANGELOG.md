@@ -29,6 +29,9 @@
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
+- PowerModels, pandapower, PSLF, PowerWorld, Surge and PyPSA writers report
+  how many static var compensators they omit (#741).
+
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
 
