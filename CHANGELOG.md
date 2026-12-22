@@ -9,6 +9,9 @@
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
 
+- Serializing a DC power flow refuses explicit specifications the stored
+  network cannot reproduce. Retain the AC instance for those cases (#1049).
+
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
