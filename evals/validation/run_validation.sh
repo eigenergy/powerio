@@ -145,6 +145,7 @@ echo "=== pandapower (parse + Y_bus) ==="
 "$PY" evals/validation/validate_pandapower.py "${MCASES[@]}" || true
 echo "=== pandapower JSON converter ==="
 "$PY" evals/validation/validate_pandapower_converter.py "${MCASES[@]}" || true
+run "pandapower bus roles" "$PY" evals/validation/validate_bus_controls.py
 
 # 4c. PyPSA CSV converter output loaded by PyPSA itself.
 echo "=== PyPSA CSV converter ==="
