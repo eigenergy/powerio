@@ -159,6 +159,16 @@ the bus location and the line route), raise
 neutral branch for `WYE`, the terminal pair for `SINGLE_PHASE`, or a line to
 line branch for `DELTA`.
 
+A three-terminal BMOPF `DELTA` closes the triangle. OpenDSS `phases=2
+conn=delta` spans only terminal pairs 1–2 and 2–3 in map order. PowerIO
+keeps the load and its two branch powers in IR. For BMOPF it writes two
+`SINGLE_PHASE` loads with the original voltage law per coil, subject to
+BMOPF's nominal-law limits. The first keeps the original name. The second
+uses a unique `__coil2` suffix. `EMIT.BMOPF.OPEN_DELTA_LOAD` names both.
+An implicit third conductor remains grounded. Use the emitted single-phase
+records for OPF preparation. Canonical three-terminal `DELTA` still
+requires three phase terminals and all three coil powers.
+
 | BMOPF | PowerIO | Note |
 | --- | --- | --- |
 | `bus`, `terminal_map`, `configuration` | the same names | `configuration` reads case-insensitively; an unrecognized value reads as `WYE` with `READ.BMOPF.VALUE_UNSUPPORTED`. |

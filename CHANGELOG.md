@@ -29,8 +29,15 @@
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
+- BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
+  coils. It reports the split and refuses an incomplete equivalent (#778).
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
+
+- Pandapower reverse and zero DC transfers preserve the power flow losses,
+  bus order and directional limits. Lossy links report the distinct native
+  OPF constraint (#843).
 
 ## 0.12.7
 

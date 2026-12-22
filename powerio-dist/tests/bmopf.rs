@@ -6208,3 +6208,113 @@ fn generator_cost_uses_the_native_neutral_name_when_dispatch_is_unspecified() {
         serde_json::json!([0.5, 0.5])
     );
 }
+
+#[test]
+fn two_phase_delta_load_emits_only_the_two_adjacent_coils() {
+    for (suffix, last) in [("1.2", "4"), ("1.2.3", "3")] {
+        let input = parse_dss_str(&format!(
+            "New Circuit.c bus1=b basekv=0.4 phases=3\n\
+             New Load.d bus1=b.{suffix} phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n",
+        ));
+        let emission = emit_bmopf_json(&input);
+        let saved = parse_bmopf_str(&emission.text).unwrap();
+        let mut coils = saved.loads().iter().collect::<Vec<_>>();
+        coils.sort_by_key(|load| &load.name);
+        assert_eq!(coils.len(), 2);
+        assert_eq!(coils[0].name, "d");
+        assert_eq!(coils[0].terminal_map, ["1", "2"]);
+        assert_eq!(coils[1].terminal_map, ["2", last]);
+        if last == "4" {
+            assert!(saved.bus("b").unwrap().grounded.iter().any(|t| t == last));
+        }
+        let mut y = [[0.; 3]; 3];
+        for (i, load) in coils.into_iter().enumerate() {
+            assert_eq!(load.configuration, Configuration::SinglePhase);
+            assert_eq!(load.p_nom, [1000.]);
+            assert_eq!(load.q_nom, [0.]);
+            assert!(matches!(
+                load.voltage_model,
+                powerio_dist::DistLoadVoltageModel::ConstantImpedance { .. }
+            ));
+            assert_eq!(load.voltage_model.v_nom(), [400.]);
+            let conductance = load.p_nom[0] / load.voltage_model.v_nom()[0].powi(2);
+            for (a, b) in [(i, i + 1), (i + 1, i)] {
+                y[a][a] += conductance;
+                y[a][b] -= conductance;
+            }
+        }
+        for (observed, expected) in y
+            .iter()
+            .flatten()
+            .zip([1., -1., 0., -1., 2., -1., 0., -1., 1.])
+        {
+            assert!((observed - 0.00625 * expected).abs() < 1e-14);
+        }
+        assert!(
+            emission
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == "EMIT.BMOPF.OPEN_DELTA_LOAD")
+        );
+        assert_eq!(input.loads().len(), 1);
+    }
+}
+
+#[test]
+fn delta_projection_preserves_other_loads_and_per_coil_voltage_laws() {
+    let mut input = parse_dss_str(
+        "New Circuit.c bus1=b basekv=0.4 phases=3\n\
+         New Load.d bus1=b.1.2.3 phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n\
+         New Load.d__coil2 bus1=b.2.3 phases=1 conn=delta kv=0.4 kw=4 kvar=0 model=2\n\
+         New Load.full bus1=b.1.2.3 phases=3 conn=delta kv=0.4 kw=3 kvar=0 model=2\n",
+    );
+    let d = &mut input.loads_mut()[0];
+    d.p_nom = vec![500., 1500.];
+    d.q_nom = vec![100., -200.];
+    d.voltage_model = powerio_dist::DistLoadVoltageModel::Exponential {
+        v_nom: vec![400., 410.],
+        gamma_p: vec![1.3, 1.4],
+        gamma_q: vec![0.7, 0.8],
+    };
+    let saved = parse_bmopf_str(&emit_bmopf_json(&input).text).unwrap();
+    let get = |id: &str| saved.loads().iter().find(|load| load.name == id).unwrap();
+    assert_eq!(saved.loads().len(), 4);
+    assert_eq!(get("d__coil2").p_nom, [4000.]);
+    assert_eq!(get("d__coil2").configuration, Configuration::SinglePhase);
+    assert_eq!(get("full").configuration, Configuration::Delta);
+    assert_eq!(get("full").p_nom.len(), 3);
+    assert_eq!(get("d").p_nom, [500.]);
+    let split = saved
+        .loads()
+        .iter()
+        .find(|load| load.p_nom == [1500.])
+        .unwrap();
+    assert_eq!(split.q_nom, [-200.]);
+    assert_eq!(
+        split.voltage_model,
+        powerio_dist::DistLoadVoltageModel::Exponential {
+            v_nom: vec![410.],
+            gamma_p: vec![1.4],
+            gamma_q: vec![0.8],
+        }
+    );
+}
+
+#[test]
+fn an_open_delta_with_inconsistent_vectors_fails_before_emission() {
+    let mut case = parse_dss_str(
+        "New Circuit.c bus1=b basekv=0.4 phases=3\n\
+        New Load.d bus1=b.1.2 phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n",
+    );
+    case.module.value_mut().loads_mut()[0].q_nom.pop();
+    let error = powerio_dist::emit(
+        &case.module,
+        powerio_dist::DistTargetFormat::BmopfJson,
+        powerio_core::Destination::memory("bad.json").unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.diagnostics()[0].code(),
+        "EMIT.BMOPF.OPEN_DELTA_INVALID"
+    );
+}
