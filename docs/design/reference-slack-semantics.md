@@ -28,6 +28,35 @@ do not all encode the two roles the same way.
 - `Island::is_supplied()` reports whether the island has an in-service
   generator; it is not a test for whether a reference bus is designated.
 
+## Proposed 1.0 contract
+
+The following is a format-neutral contract for review; it is not a claim that
+the current public model already carries all of these properties.
+
+- Keep one independent angle datum per connected AC island for formulations
+  that require it. Angle grounding says nothing by itself about the island's
+  ability to balance active power.
+- Represent balancing participation by equipment identity, including each
+  participant's eligibility and participation weight. Do not infer the
+  participating equipment or its contribution from the reference-bus marker.
+- Treat area-interchange slack as a separate relation from both angle
+  grounding and equipment-level balancing participation.
+- Where redispatch is required, require a named balancing source or an
+  explicit external-supply model. A grounded matrix alone is not evidence
+  that power balance can be achieved.
+- If an island has an angle reference but no eligible balancing source or
+  external-supply model, report a solver-readiness finding. Preserve the
+  angle reference and load in the supplied model; do not silently remove
+  either as a side effect of checking readiness.
+- Keep de-energization as an explicit transformation with its own report.
+  It must not be an implicit consequence of parsing or merely discovering
+  that an island lacks a balancing participant.
+
+The existing `Stated`, `DesignateMissing`, `DesignateMissingSupplied`,
+and `PerIsland` assignment policies retain their documented, distinct
+normalization semantics. They are reference-assignment policies, not a
+replacement for the proposed equipment-level balancing-participation model.
+
 ## Projection rule
 
 Readers should preserve source reference designation and source equipment
