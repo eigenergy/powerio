@@ -326,6 +326,16 @@ counts and the identity rule; `READ.CGMES.CONNECTIVITY_INSUFFICIENT`, an error,
 says which data is missing when a set has neither TopologicalNode records nor
 calculable connectivity, such as a bus branch EQ without TP.
 
+CGMES angle references belong to individual AC islands. A fresh SV file
+states the buses and angle reference of each island. A closed AC tie joins
+components. A DC transfer does not. When an island has several references,
+the writer names the lowest bus ID and reports the others. With none, it
+omits that SV island record and reports the omission. The reader keeps
+stated references. On each component lacking one it considers only local
+in-service equipment in priority order, then external injections, then the
+largest synchronous machine. It reports the choice or the missing reference.
+This does not assign balancing participation.
+
 The calculated topology has limits. SvVoltage observations reference
 TopologicalNodes, so bus voltages keep their defaults and
 `READ.CGMES.RECORD_UNMAPPED` counts the observations. No TopologicalIsland
