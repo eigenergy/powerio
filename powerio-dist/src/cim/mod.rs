@@ -74,7 +74,7 @@ pub(crate) fn is_wire_neutral(terminal: &str) -> bool {
 }
 
 pub(crate) use read::parse_cim_collecting;
-pub(crate) use write::emit_cim_dist_text;
+pub(crate) use write::{emit_cim_dist_text, stated_sequence};
 
 /// Per phase and distribution only classes: CGMES never uses them, so one of
 /// them in a header-less CIM document marks distribution CIM. The IEC 61968

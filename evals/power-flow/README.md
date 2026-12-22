@@ -100,10 +100,26 @@ in `seed_checks`. The summary also gives the number of checks that passed.
   difference requires diagnostics for all three omitted controls.
 
 The [v0.12.7 run](https://github.com/eigenergy/powerio/actions/runs/49923381545)
-sets floors of 40 profiles, 37 available inputs, 25 solved sources,
-905 voltage comparisons, 619 pairs with independent readers and 860
-admittance comparisons. Auxiliary checks such as the fixed-tap test do
-not count toward those floors. Pass `--previous path/to/report.json` to
+covered 40 profiles, 37 available inputs, 25 solved sources, 905 voltage
+comparisons, 619 pairs with independent readers and 860 admittance comparisons.
+[The IIDM element maps](https://github.com/eigenergy/powerio/actions/runs/50940780505)
+raise the last three floors to **919, 631 and 874**. For both XIIDM and
+JIIDM, require full agreement on PowerModels case30 and Egret case14 in
+both the direct and target-to-return comparisons. The direct OPFData check
+requires numerical agreement and shares a reader. Surge case14 requires
+admittance agreement. Its four voltage and power comparisons still differ,
+by up to 4.3641e-7 pu, 0.00042921 degrees, 0.003945 MW and 0.001591 MVAr.
+The gate bounds each discrepancy and checks its reported status.
+
+Surge 0.1.9 distributes the balancing mismatch by default. PowSyBl uses
+single-slack balancing here. Run Surge again on the original and each
+returned file with `distributed_slack=False`. Keep the original solves in
+the matrix and require all five metrics to agree on 14 nodes and 20
+branches in each of the four controls. Both solvers still read their
+own files. The control changes only the balancing policy.
+
+Auxiliary checks such as the fixed-tap test do not count toward those
+floors. Pass `--previous path/to/report.json` to
 **both** `benchmark.py` and `check_coverage.py` for a release comparison.
 CI requires a successful main report. It tries the base commit first,
 then earlier main pushes if that run is pending or its artifact has expired.
@@ -115,6 +131,10 @@ up to one part per million allow for solver roundoff. Pass tolerances stay
 fixed. Review input hashes in `changes.json`, including generated metadata,
 and requalify any change to solver versions, settings or tolerances before
 replacing a baseline.
+
+PowerSystems runs all requests in one Julia process. Its ten-minute
+budget includes PowerFlows compilation on a cold runner. If the batch
+times out, every request is unavailable and the coverage gate fails.
 
 The full electrical job runs on main, manual dispatch and changes to its
 inputs. The ordinary conversion matrix gate also runs for lockfile changes.

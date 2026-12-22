@@ -271,13 +271,16 @@ pub(crate) fn parse_pandapower_source(
         for row in gen_frame.rows() {
             let idx = row.index_usize()?;
             let bus = bus_ref("gen", &row, "bus", &bus_of_pp)?;
-            let slack = row.bool_or("slack", false);
-            set_bus_kind(
-                &mut buses,
-                &bus_pos,
-                bus,
-                if slack { BusType::Ref } else { BusType::Pv },
-            );
+            let in_service = row.bool_or("in_service", true);
+            if in_service {
+                let slack = row.bool_or("slack", false);
+                set_bus_kind(
+                    &mut buses,
+                    &bus_pos,
+                    bus,
+                    if slack { BusType::Ref } else { BusType::Pv },
+                );
+            }
             generators.push(Generator {
                 bus,
                 energy_source: GeneratorEnergySource::default(),
@@ -289,7 +292,7 @@ pub(crate) fn parse_pandapower_source(
                 qmin: row.f_or("min_q_mvar", f64::NEG_INFINITY),
                 vg: row.f_or("vm_pu", 1.0),
                 mbase: row.f_or("sn_mva", base_mva),
-                in_service: row.bool_or("in_service", true),
+                in_service,
                 cost: costs.get(&(CostElement::Gen, idx)).cloned(),
                 caps: [None; crate::network::GEN_EXTRA_KEYS.len()],
                 voltage_regulation_on: true,
@@ -304,7 +307,10 @@ pub(crate) fn parse_pandapower_source(
         for row in ext_grid_frame.rows() {
             let idx = row.index_usize()?;
             let bus = bus_ref("ext_grid", &row, "bus", &bus_of_pp)?;
-            set_bus_kind(&mut buses, &bus_pos, bus, BusType::Ref);
+            let in_service = row.bool_or("in_service", true);
+            if in_service {
+                set_bus_kind(&mut buses, &bus_pos, bus, BusType::Ref);
+            }
             let solved = res_ext_grid.get(&idx).copied().unwrap_or((0.0, 0.0));
             generators.push(Generator {
                 bus,
@@ -317,7 +323,7 @@ pub(crate) fn parse_pandapower_source(
                 qmin: row.f_or("min_q_mvar", f64::NEG_INFINITY),
                 vg: row.f_or("vm_pu", 1.0),
                 mbase: base_mva,
-                in_service: row.bool_or("in_service", true),
+                in_service,
                 cost: costs.get(&(CostElement::ExtGrid, idx)).cloned(),
                 caps: [None; crate::network::GEN_EXTRA_KEYS.len()],
                 voltage_regulation_on: true,
@@ -3896,6 +3902,88 @@ mod tests {
         let zb = 110.0 * 110.0 / 100.0;
         let want = 100.0e-9 * 2.0 * std::f64::consts::PI * 60.0 * zb;
         assert!((parsed.network.branches()[0].b - want).abs() < 1e-15);
+    }
+
+    #[test]
+    fn only_online_voltage_controllers_determine_bus_types() {
+        let parsed = parse_pandapower_json(&pp_net(vec![
+            (
+                "bus",
+                pp_frame(
+                    &["vn_kv", "in_service"],
+                    json!([0, 1, 2, 3, 4]),
+                    json!([
+                        [110, true],
+                        [110, true],
+                        [110, true],
+                        [110, true],
+                        [110, false]
+                    ]),
+                ),
+            ),
+            (
+                "gen",
+                pp_frame(
+                    &["bus", "slack", "in_service"],
+                    json!([0, 1, 2, 3]),
+                    json!([
+                        [1, true, false],
+                        [2, false, false],
+                        [3, false, true],
+                        [4, true, true]
+                    ]),
+                ),
+            ),
+            (
+                "ext_grid",
+                pp_frame(
+                    &["bus", "in_service"],
+                    json!([0, 1, 2]),
+                    json!([[0, true], [2, false], [3, false]]),
+                ),
+            ),
+        ]))
+        .unwrap();
+        let net = &parsed.network;
+        assert_eq!(
+            net.buses().iter().map(|b| b.kind).collect::<Vec<_>>(),
+            [
+                BusType::Ref,
+                BusType::Pq,
+                BusType::Pq,
+                BusType::Pv,
+                BusType::Isolated
+            ]
+        );
+        assert_eq!(
+            net.generators()
+                .iter()
+                .map(|g| g.in_service)
+                .collect::<Vec<_>>(),
+            [false, false, true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn online_slack_and_pv_order_does_not_change_reference_coverage() {
+        for first in [true, false] {
+            let parsed = parse_pandapower_json(&pp_net(vec![
+                bus_table(json!([0])),
+                (
+                    "gen",
+                    pp_frame(
+                        &["bus", "slack"],
+                        json!([0, 1]),
+                        json!([[0, first], [0, !first]]),
+                    ),
+                ),
+            ]))
+            .unwrap();
+            assert_eq!(parsed.network.buses()[0].kind, BusType::Ref);
+            crate::IndexedNetwork::new(&parsed.network)
+                .check_reference_coverage()
+                .unwrap();
+        }
     }
 
     #[test]
