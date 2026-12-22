@@ -124,6 +124,43 @@ def validate_case(case: Path) -> list[str]:
     return failures
 
 
+def validate_cvr_conversion() -> None:
+    """An exponential BMOPF load follows its exponents away from rated voltage."""
+    import powerio
+
+    path = Path("tests/data/dist/micro/onephase_cvr_load.dss")
+    original = path.read_text(encoding="utf-8")
+    doc = json.loads(powerio.emit(powerio.parse(path, format="dss"), "bmopf-json").text)
+
+    def fresh() -> str:
+        model = powerio.parse(io.StringIO(json.dumps(doc)), format="bmopf-json")
+        return powerio.emit(model, "dss").text
+
+    def solve(deck: str) -> tuple[complex, complex]:
+        dss.Basic.ClearAll()
+        for command in deck.splitlines():
+            if command.strip():
+                dss(command)
+        dss("Set Tolerance=1e-10 MaxIterations=1000")
+        dss("Solve")
+        if not dss.Solution.Converged() or dss.Circuit.SetActiveElement("Load.ld1") < 0:
+            raise AssertionError("missing or unsolved CVR load")
+        v = dss.CktElement.Voltages()
+        s = dss.CktElement.Powers()
+        return complex(v[0] - v[2], v[1] - v[3]), complex(s[0] + s[2], s[1] + s[3])
+
+    voltage, power = solve(original)
+    v, s = solve(fresh())
+    if not (abs(v - voltage) <= 1e-6 and abs(s - power) <= 1e-7):
+        raise AssertionError(f"CVR changes by {v - voltage} V, {s - power} kVA through BMOPF")
+
+    # With zero exponents the same load draws rated power at this voltage.
+    doc["load"]["ld1"].update(gamma_p=[0.0], gamma_q=[0.0])
+    v, s = solve(fresh())
+    if not (abs(v - voltage) > 1 and abs(s - power) > 1 and abs(s - (15 + 5j)) < 1e-7):
+        raise AssertionError("the constant power control did not separate the two load laws")
+
+
 def validate_open_delta() -> None:
     """Compare the actual emitted single-phase rows with OpenDSS's load YPrim."""
     import powerio
@@ -184,6 +221,8 @@ def main() -> int:
         print(len(FIXTURES))
         return 0
 
+    validate_cvr_conversion()
+    print("The BMOPF CVR load preserves OpenDSS terminal voltage and power")
     validate_open_delta()
     print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
     validate_edited_load_powers()

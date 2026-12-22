@@ -117,6 +117,10 @@ powers follow the native fallback independently of those exponents. The Rust
 distinct tagged models; readers without a configuration reject it. Canonical DSS
 writes the typed exponents and voltage limits ahead of stale extras or writer
 defaults. Unequal per-branch parameters emit separate single-phase loads.
+For a nominal exponential law, including one read from BMOPF, the writer
+sets `model=4` and both CVR exponents. It reports that OpenDSS uses its
+own continuation outside the voltage band. A BMOPF round trip cannot
+recover the original band.
 
 PowerModelsDistribution engineering JSON imports every component section the
 typed model has a slot for. Its `time_series` section has none: the series

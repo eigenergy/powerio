@@ -2,15 +2,26 @@
 
 ## Unreleased
 
+- Offline pandapower generators and external grids no longer set a bus to PV
+  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
+  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
 - CGMES reads and writes angle references per AC island. Missing and
   competing references produce diagnostics (#1036).
 
+- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
+  `REF`. Source replay preserves the spelling. Fresh output writes `REF`
+  for an available reference bus (#713).
+
 - A BMOPF regulator's series impedance is the sum of its two stated sides and no
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
+
+- Fresh UCTE output avoids the ambiguous country prefix `4` for unnamed
+  areas when a spare code exists. Stated codes stay intact (#1059).
 
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
@@ -23,11 +34,15 @@
   neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
   separate from emergency limits (#835).
 
-- OpenDSS output preserves edits to both active and reactive demand when a
-  retained power factor disagrees with the new load (#1063).
+- OpenDSS export writes a balanced, grounded CIM source with its sequence
+  impedance and folds a generated RAVENS impedance branch exactly once (#797).
 
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
+
+- `build_mc_ac_opf_preparation_with_unbalance` returns selected voltage
+  unbalance limits alongside the IVR preparation. The existing builder still
+  refuses active caps (#1019, Frederik Geth in #1023).
 
 - A cached balanced index now rebuilds its bus order, load, shunt and HVDC
   totals after the network changes (#1038).
@@ -43,6 +58,15 @@
 
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
+
+- OpenDSS export writes exponential load exponents from BMOPF as model 4
+  and reports the voltage band limits (#1062).
+
+- OpenDSS output preserves edits to both active and reactive demand when a
+  retained power factor disagrees with the new load (#1063).
+
+- `pio_balanced_network_expand_transformers_3w` exposes the analysis network
+  with star buses and per-winding states for AC matrix assembly (#1051).
 
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).

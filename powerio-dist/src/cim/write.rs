@@ -1926,7 +1926,7 @@ fn sequence_impedance(source: &VoltageSource) -> Option<(f64, f64, f64, f64)> {
 /// The sequence values a CIM read stated, while the `rs`/`xs` matrices are
 /// still exactly the ones it built from them.
 #[allow(clippy::float_cmp)] // the matrices must be the reader's own, bit for bit
-fn stated_sequence(source: &VoltageSource) -> Option<(f64, f64, f64, f64)> {
+pub(crate) fn stated_sequence(source: &VoltageSource) -> Option<(f64, f64, f64, f64)> {
     let stated = source.extras.get("cim_sequence_impedance")?;
     let value = |key: &str| stated.get(key).and_then(serde_json::Value::as_f64);
     let (r1, x1, r0, x0) = (value("r")?, value("x")?, value("r0")?, value("x0")?);

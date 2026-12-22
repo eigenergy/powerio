@@ -13578,6 +13578,38 @@ pub unsafe extern "C" fn pio_balanced_network_area_count(
         .map_or(0, |network| network.areas().len())
 }
 
+/// Return the analysis network used by the AC and DC matrix builders.
+/// Each in-service three-winding transformer adds one star bus and three
+/// winding branches, with the service flags, tap ratios, phase shifts and
+/// magnetizing admittance of the original unit. Without a live transformer
+/// this retains the input handle. The original tables are unchanged.
+/// Release the returned handle with pio_balanced_network_release.
+///
+/// # Safety
+/// Pointers and handles must satisfy the crate-level safety requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pio_balanced_network_expand_transformers_3w(
+    network: *const PioBalancedNetwork,
+    error: *mut *mut PioError,
+) -> *mut PioBalancedNetwork {
+    unsafe {
+        entry(error, std::ptr::null_mut(), || {
+            let original = require_balanced_network(network)?;
+            if !original.transformers_3w().iter().any(|t| t.in_service) {
+                return Ok(PioBalancedNetwork::retain_raw(network));
+            }
+            let view = IndexedNetwork::new(original);
+            let owner = ModuleInner {
+                module: powerio::PioModule::new(PioValue::BalancedNetwork(view.network().clone())),
+            };
+            Ok(make_balanced_network_view(
+                &ValueInner::root(Arc::new(owner)),
+                BalancedNetworkProjection::Direct,
+            ))
+        })
+    }
+}
+
 unsafe fn require_balanced_network<'a>(
     network: *const PioBalancedNetwork,
 ) -> Result<&'a BalancedNetwork, *mut PioError> {
@@ -26430,6 +26462,74 @@ mpc.gencost = [
             pio_value_release(value);
             assert!(!network.is_null(), "{}", error_text(error));
             network
+        }
+    }
+
+    #[test]
+    fn three_winding_analysis_view_retains_owners_and_exposes_each_leg_status() {
+        let raw = include_str!("../../tests/data/psse/case3_3w_v33.raw")
+            .replace("3.00000E-1, 100.00", "2.50000E-1, 100.00");
+        unsafe {
+            let mut error = std::ptr::null_mut();
+            let missing = pio_balanced_network_expand_transformers_3w(std::ptr::null(), &mut error);
+            assert!(missing.is_null());
+            assert!(!error.is_null());
+            pio_error_release(error);
+            error = std::ptr::null_mut();
+            for (stat, open) in [
+                (0, None),
+                (1, None),
+                (2, Some(1)),
+                (3, Some(2)),
+                (4, Some(0)),
+            ] {
+                let text = raw.replace("'T3W         ',1,", &format!("'T3W         ',{stat},"));
+                let name = b"three.raw";
+                let source = pio_source_from_memory(
+                    name.as_ptr().cast(),
+                    name.len(),
+                    text.as_ptr(),
+                    text.len(),
+                    &mut error,
+                );
+                assert!(!source.is_null(), "{}", error_text(error));
+                let module = pio_parse(source, std::ptr::null(), 0, &mut error);
+                pio_source_release(source);
+                assert!(!module.is_null(), "{}", error_text(error));
+                let net = balanced_network_of(module);
+                pio_module_release(module);
+                let view = pio_balanced_network_expand_transformers_3w(net, &mut error);
+                assert!(!view.is_null(), "{}", error_text(error));
+                assert_eq!(pio_balanced_network_three_winding_transformer_count(net), 1);
+                assert_eq!(pio_balanced_network_bus_count(net), 3);
+                assert_eq!(pio_balanced_network_branch_count(net), 0);
+                pio_balanced_network_release(net);
+                let again = pio_balanced_network_expand_transformers_3w(view, &mut error);
+                assert!(!again.is_null(), "{}", error_text(error));
+                pio_balanced_network_release(view);
+                assert_eq!(
+                    pio_balanced_network_bus_count(again),
+                    if stat == 0 { 3 } else { 4 }
+                );
+                assert_eq!(
+                    pio_balanced_network_branch_count(again),
+                    if stat == 0 { 0 } else { 3 }
+                );
+                for index in 0..pio_balanced_network_branch_count(again) {
+                    let mut out = std::mem::MaybeUninit::uninit();
+                    assert!(pio_balanced_network_branch_at(
+                        again,
+                        index,
+                        out.as_mut_ptr(),
+                        &mut error
+                    ));
+                    let leg = out.assume_init();
+                    assert_eq!((leg.from_bus_id, leg.to_bus_id), (index + 1, 4));
+                    assert_eq!(leg.in_service, Some(index) != open);
+                    assert!((leg.reactance_pu - [0.075, 0.025, 0.175][index]).abs() < 1e-14);
+                }
+                pio_balanced_network_release(again);
+            }
         }
     }
 
