@@ -9,8 +9,8 @@ import sys
 from benchmark import MEASURED, PAIRWISE, REFERENCE_CASES, TOLERANCE, coverage, report_changes
 from native_fidelity import CASES
 
-# Full v0.12.7 corpus, f3fad6ff. These also apply when no previous run can be downloaded.
-MINIMUM = {"profiles": 40, "fixtures": 37, "solved": 25, "voltages": 905, "independent": 619, "admittances": 860}
+# Full v0.12.7 corpus plus the IIDM comparisons enabled by #1052.
+MINIMUM = {"profiles": 40, "fixtures": 37, "solved": 25, "voltages": 919, "independent": 631, "admittances": 874}
 YBUS = "admittance_relative_2_norm"
 
 
@@ -59,8 +59,46 @@ def lost_stages(name, previous, current):
                 yield f"{name}/{target} lost {stage}"
 
 
+IIDM_FLOWS = ("branch_active_MW", "branch_reactive_Mvar")
+# Surge case14 remains exploratory. Keep its current discrepancies
+# visible even if the previous main run predates the new element maps.
+SURGE_MAXIMUM = {"voltage_pu": 4.365e-7, "angle_deg": 4.293e-4,
+                 "branch_active_MW": 3.945e-3, "branch_reactive_Mvar": 1.591e-3}
+
+
+def iidm_failures(cases):
+    """Require the fourteen comparisons unlocked by the IIDM element maps."""
+    for source, buses, branches in (("powermodels-case30", 30, 41), ("egret-case14", 14, 20),
+                                    ("surge-case14", 14, 20), ("deepmind-opfdata", 14, 20)):
+        independent = source != "deepmind-opfdata"
+        directions = ("direct", "target_vs_return") if independent else ("direct",)
+        for target in ("xiidm", "jiidm"):
+            pair = cases.get(source, {}).get("conversions", {}).get(target, {})
+            for direction in directions:
+                name = f"{source}/{target}/{direction}"
+                result = pair.get(direction, {})
+                metrics = result.get("metrics", {})
+                if independent and result.get("independent_readers") is not True:
+                    yield f"{name} needs independent readers"
+                for field in IIDM_FLOWS:
+                    if metrics.get(field, {}).get("branches_compared") != branches:
+                        yield f"{name} needs all {branches} branches for {field}"
+                if source != "surge-case14":
+                    yield from reference_failures(result, name, buses, ("voltage_pu", "angle_deg", *IIDM_FLOWS, YBUS))
+                    continue
+                yield from reference_failures(result, name, buses, (YBUS,))
+                for field, bound in SURGE_MAXIMUM.items():
+                    metric = metrics.get(field, {})
+                    error = metric.get("maximum_difference")
+                    if not finite(error) or error > bound:
+                        yield f"{name} missing or worse {field} ({error}, maximum {bound})"
+                    elif metric.get("status") != ("agree" if error <= TOLERANCE[field] else "different"):
+                        yield f"{name} mislabeled {field} ({error})"
+
+
 def corpus_failures(report, previous=None):
     cases = report["cases"]
+    yield from iidm_failures(cases)
     counts = coverage(cases)
     for key, required in MINIMUM.items():
         if counts[key] < required:

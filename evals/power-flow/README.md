@@ -100,10 +100,19 @@ in `seed_checks`. The summary also gives the number of checks that passed.
   difference requires diagnostics for all three omitted controls.
 
 The [v0.12.7 run](https://github.com/eigenergy/powerio/actions/runs/49923381545)
-sets floors of 40 profiles, 37 available inputs, 25 solved sources,
-905 voltage comparisons, 619 pairs with independent readers and 860
-admittance comparisons. Auxiliary checks such as the fixed-tap test do
-not count toward those floors. Pass `--previous path/to/report.json` to
+covered 40 profiles, 37 available inputs, 25 solved sources, 905 voltage
+comparisons, 619 pairs with independent readers and 860 admittance comparisons.
+[The IIDM element maps](https://github.com/eigenergy/powerio/actions/runs/50940780505)
+raise the last three floors to **919, 631 and 874**. For both XIIDM and
+JIIDM, require full agreement on PowerModels case30 and Egret case14 in
+both the direct and target-to-return comparisons. The direct OPFData check
+requires numerical agreement and shares a reader. Surge case14 requires
+admittance agreement. Its four voltage and power comparisons still differ,
+by up to 4.3641e-7 pu, 0.00042921 degrees, 0.003945 MW and 0.001591 MVAr.
+The gate bounds each discrepancy and checks its reported status.
+
+Auxiliary checks such as the fixed-tap test do not count toward those
+floors. Pass `--previous path/to/report.json` to
 **both** `benchmark.py` and `check_coverage.py` for a release comparison.
 CI requires a successful main report. It tries the base commit first,
 then earlier main pushes if that run is pending or its artifact has expired.
