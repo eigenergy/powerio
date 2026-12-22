@@ -15,6 +15,9 @@
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
+- C and Julia network views report physical units on normalized inputs.
+  Julia now assembles the same admittance matrix from either unit basis (#1057).
+
 - OpenDSS parsing preserves a normally open switch when either terminal is
   fully open and the switch uses the default electrical parameters (#991,
   Burhan Abdullah in #1017).
