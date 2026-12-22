@@ -683,6 +683,40 @@ fn a_phase_shift_and_a_voltage_control_write_regulation_records() {
     assert!((control.band_min - 1.03).abs() < 1e-9);
 }
 
+/// Areas 31 and 67 both start at the fallback table entry for prefix `4`,
+/// which the pinned PowSybl 1.17 reader rejects. Fresh output must avoid that
+/// prefix and give the two areas different letters, while area 30 keeps its
+/// own entry.
+#[test]
+fn an_unnamed_area_avoids_the_rejected_country_prefix() {
+    let module = powerio_tx::parse(
+        Source::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/case9.m")).unwrap(),
+    )
+    .unwrap();
+    let mut network = module.value().clone();
+    // Bus 1 is in area 30, buses 2 to 4 in area 31, and buses 5 to 9 in area 67.
+    for bus in network.buses_mut() {
+        bus.area = match bus.id.0 {
+            1 => 30,
+            2..=4 => 31,
+            _ => 67,
+        };
+    }
+
+    let fresh = emit_value(&network, TargetFormat::Ucte).unwrap();
+    let reread = parse_ucte_text("areas.uct", &fresh.text);
+    let mut letters: Vec<char> = reread
+        .value()
+        .buses()
+        .iter()
+        .map(|bus| bus.name.as_deref().unwrap().chars().next().unwrap())
+        .collect();
+    letters.sort_unstable();
+    // Area 30 is RS (`J`). Area 31 takes the next free entry after RU (`8`,
+    // SE), and area 67 the one after that (`L`, SI).
+    assert_eq!(letters, ['8', '8', '8', 'J', 'L', 'L', 'L', 'L', 'L']);
+}
+
 /// A `##R` record stating both regulations folds the phase regulation's
 /// ratio into the angle formula, as PowSybl's importer does, rather than
 /// multiplying the two results.

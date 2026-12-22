@@ -602,7 +602,10 @@ at its record through a source span.
 Fresh output writes nodes grouped by country in bus order. A bus keeps its name
 when it is a UCTE node code; otherwise it receives
 `<country><spot><level><busbar>`: the country letter of its area's ISO name,
-else the area number's entry in the UCTE country table in ISO order; the bus id
+else a fallback letter from the UCTE country table in ISO order. The fallback
+starts at the area number's entry and takes the next letter when that entry is
+prefix `4` (which PowSybl 1.17 rejects) or a letter a named area or an earlier
+unnamed area already holds, so unnamed areas do not share a country. The bus id
 in base 36 as the five character spot; the voltage level digit nearest its base
 kV (380 kV when the bus has none); and busbar `1`, bumped on a collision. Each
 derived code is reported with `EMIT.UCTE.VALUE_SUBSTITUTED`. A base kV that is

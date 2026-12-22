@@ -114,9 +114,10 @@ struct Losses {
 ///
 /// A bus whose name is a UCTE node code keeps it. Any other bus gets
 /// `<country><spot><level><busbar>`: the country letter of its area's ISO
-/// code when the area name is one, else the area number's entry in the UCTE
-/// country table in ISO order; the bus id in base 36 as the five character
-/// spot; the voltage level digit nearest its base kV (level 1, 380 kV, for a
+/// code when the area name is one, else a fallback letter from the UCTE
+/// country table in ISO order (see [`assign_fallback_letters`]); the bus id in
+/// base 36 as the five character spot; the voltage level digit nearest its
+/// base kV (level 1, 380 kV, for a
 /// bus whose base kV is not stated); and busbar `1`, bumped on a collision.
 fn assign_node_codes(net: &BalancedNetwork, losses: &mut Losses) -> Result<Vec<NodeCode>> {
     let area_iso: HashMap<usize, &str> = net
@@ -162,19 +163,79 @@ fn assign_node_codes(net: &BalancedNetwork, losses: &mut Losses) -> Result<Vec<N
             codes.push(None);
         }
     }
+    let named_letter = |area: usize| area_iso.get(&area).and_then(|iso| country_letter(iso));
+    let mut claimed: BTreeSet<char> = area_iso
+        .values()
+        .filter_map(|iso| country_letter(iso))
+        .collect();
+    let unnamed_areas: BTreeSet<usize> = net
+        .buses()
+        .iter()
+        .zip(&codes)
+        .filter(|(bus, code)| code.is_none() && named_letter(bus.area).is_none())
+        .map(|(bus, _)| bus.area.max(1))
+        .collect();
+    let fallback_letters = assign_fallback_letters(&unnamed_areas, &fallback, &mut claimed);
     let mut assigned = Vec::with_capacity(net.buses().len());
     for (bus, code) in net.buses().iter().zip(codes) {
         if let Some(code) = code {
             assigned.push(code);
             continue;
         }
-        let letter = area_iso
-            .get(&bus.area)
-            .and_then(|iso| country_letter(iso))
-            .unwrap_or_else(|| fallback[(bus.area.max(1) - 1) % fallback.len()]);
+        let letter = named_letter(bus.area).unwrap_or_else(|| fallback_letters[&bus.area.max(1)]);
         assigned.push(derive_node_code(bus, letter, &mut used, losses)?);
     }
     Ok(assigned)
+}
+
+/// The country prefix no fallback area takes: the pinned PowSybl 1.17 UCTE
+/// reader rejects a node whose code starts with `4`, so a fresh file with that
+/// prefix cannot be read back by it.
+const REJECTED_PREFIX: char = '4';
+
+/// The fallback country letter of each unnamed area number in `areas`, for a
+/// bus whose area name is not an ISO code.
+///
+/// Each area starts at its entry in `fallback` (the country table in ISO
+/// order, indexed by `(area - 1) % len`). Pass one gives every area that
+/// starts at a letter other than [`REJECTED_PREFIX`] and that no named area or
+/// earlier area holds that letter, keeping its entry. Pass two gives each
+/// remaining area the next free letter from its entry, skipping
+/// [`REJECTED_PREFIX`]; only when every letter is held does it share one. Areas
+/// are taken in ascending order, so the result does not depend on bus order.
+/// `claimed` holds the named areas' letters on entry and every letter given
+/// out on exit.
+fn assign_fallback_letters(
+    areas: &BTreeSet<usize>,
+    fallback: &[char],
+    claimed: &mut BTreeSet<char>,
+) -> HashMap<usize, char> {
+    let len = fallback.len();
+    let start = |area: usize| (area - 1) % len;
+    let mut letters = HashMap::new();
+    for &area in areas {
+        let letter = fallback[start(area)];
+        if letter != REJECTED_PREFIX && claimed.insert(letter) {
+            letters.insert(area, letter);
+        }
+    }
+    for &area in areas {
+        if letters.contains_key(&area) {
+            continue;
+        }
+        let order: Vec<char> = (0..len)
+            .map(|step| fallback[(start(area) + step) % len])
+            .filter(|letter| *letter != REJECTED_PREFIX)
+            .collect();
+        let letter = order
+            .iter()
+            .copied()
+            .find(|letter| !claimed.contains(letter))
+            .unwrap_or(order[0]);
+        claimed.insert(letter);
+        letters.insert(area, letter);
+    }
+    letters
 }
 
 /// The derived node code of a bus whose name is not one (see
@@ -1143,7 +1204,7 @@ fn report_losses(net: &BalancedNetwork, losses: &Losses, warnings: &mut Diagnost
         warnings.push(
             &F.value_substituted,
             format!(
-                "{} bus name(s) are not UCTE node codes; each was given <country letter of the area's ISO name, else the area number's UCTE country in ISO order><bus id in base 36, five characters><voltage level digit><busbar 1, bumped on collision>: {}",
+                "{} bus name(s) are not UCTE node codes; each was given <country letter of the area's ISO name, else a fallback UCTE country letter not held by a named area or another unnamed area and never prefix 4><bus id in base 36, five characters><voltage level digit><busbar 1, bumped on collision>: {}",
                 losses.derived_codes.len(),
                 sample(&losses.derived_codes)
             ),
