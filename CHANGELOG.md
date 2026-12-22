@@ -59,6 +59,9 @@
 - XIIDM and JIIDM element maps identify the emitted bus, line, transformer
   and generator rows and report missing or ambiguous matches (#954).
 
+- IIDM export preserves PSS/E two-terminal DC losses at the stated transfer,
+  uses LCC stations and reports control approximations or missing data (#1054).
+
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
