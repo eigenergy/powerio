@@ -97,11 +97,24 @@ already taken in the same OpenDSS class, and reports each replacement
 (`EMIT.DSS.VALUE_SUBSTITUTED`). The written deck reads back with every
 element connected; the model keeps the original names.
 
-Direct `Open`/`Close` commands and explicit `SwtControl.State` on lines
-preserve their fixed terminal states through equivalent circuits. Other device
-classes remain unresolved. Active `Action`/`Normal` control execution is
-excluded and reported. Unsupported geometry blocks numerical use or canonical
-conversion. These restrictions do not establish complete static OpenDSS support.
+Direct `Open` and `Close` commands on lines use the supported terminal
+equivalents. Explicit `SwtControl.State` changes the line terminals even
+when the control is disabled. PowerIO refuses this case with
+`READ.DSS.LINE_UNRESOLVED`. PowerIO reports active controls without
+executing their `Action` or `Normal` settings. Unsupported geometry blocks
+numerical use or canonical conversion.
+
+The static snapshot resolves `enabled`, `Enable` and `Disable` in script
+order for loads, generators, PV systems, storage, capacitors, reactors,
+transformers, autotransformers and inverter, switch and regulator controls.
+A class wildcard affects existing elements. A successful `like=` copy
+starts enabled. The target's later assignments still apply. A disabled
+device stays in `untyped_objects()` with its class, name and a final
+`enabled=no` property. It contributes no electrical device or bus.
+Read diagnostics identify the inactive records. Fresh BMOPF output
+reports each omission. Unchanged DSS replay preserves the original commands.
+Sequential simulation keeps its separate load bindings and restricted
+command set.
 
 OpenDSS load models 1, 5 and 8 carry a typed `BoundedZip` law, including
 low-voltage current interpolation, upper-voltage impedance continuation and ZIP

@@ -192,13 +192,8 @@ pub(super) fn lower_network_with_profile(
     if let Err(error) = rd.resolved_lines(raw) {
         rd.warn(&C::READ_DSS_LINE_UNRESOLVED, error);
     }
-    for (index, obj) in raw
-        .objects
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| o.class == "transformer")
-    {
-        match rd.transformer(obj, raw, index) {
+    for (index, obj) in raw.active_elements("transformer") {
+        match rd.transformer(&obj, raw, index) {
             Ok(t) => rd.net.transformers_mut().push(t),
             Err(e) => rd.warn(
                 &C::READ_DSS_TRANSFORMER_UNRESOLVED,
@@ -207,30 +202,39 @@ pub(super) fn lower_network_with_profile(
         }
     }
     rd.autotrans_objects(raw);
-    for obj in raw.of_class("load") {
-        let l = rd.load(obj, raw);
-        rd.net.loads_mut().push(l);
+    if profile == LoweringProfile::SequentialSimulation {
+        // Sequential simulation keeps the load table aligned with its
+        // explicit enabled bindings, including disabled loads.
+        for obj in raw.of_class("load") {
+            let load = rd.load(obj, raw);
+            rd.net.loads_mut().push(load);
+        }
+    } else {
+        for (_, obj) in raw.active_elements("load") {
+            let load = rd.load(&obj, raw);
+            rd.net.loads_mut().push(load);
+        }
     }
-    for obj in raw.of_class("capacitor") {
-        rd.capacitor(obj, raw);
+    for (_, obj) in raw.active_elements("capacitor") {
+        rd.capacitor(&obj, raw);
     }
-    for obj in raw.of_class("reactor") {
-        rd.reactor(obj, raw);
+    for (_, obj) in raw.active_elements("reactor") {
+        rd.reactor(&obj, raw);
     }
-    for obj in raw.of_class("generator") {
-        if rd.fixed_motor(obj, raw) {
+    for (_, obj) in raw.active_elements("generator") {
+        if rd.fixed_motor(&obj, raw) {
             continue;
         }
-        let g = rd.generator(obj);
+        let g = rd.generator(&obj);
         rd.net.generators_mut().push(g);
     }
     read_ibr_objects(&mut rd, raw);
     rd.static_storage_objects(raw);
-    for obj in raw.of_class("swtcontrol") {
-        rd.swtcontrol(obj);
+    for (_, obj) in raw.active_elements("swtcontrol") {
+        rd.swtcontrol(&obj);
     }
-    for obj in raw.of_class("regcontrol") {
-        rd.regcontrol(obj);
+    for (_, obj) in raw.active_elements("regcontrol") {
+        rd.regcontrol(&obj);
     }
     rd.classify_regulators();
     // Register all original terminals before allocating virtual source nodes.
@@ -239,8 +243,26 @@ pub(super) fn lower_network_with_profile(
     }
     let mut outside_profile: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
-    for obj in &raw.objects {
-        if !TYPED_DSS_CLASSES.contains(&obj.class.as_str()) {
+    for (index, obj) in raw.objects.iter().enumerate() {
+        if raw.disabled(index)
+            && !(profile == LoweringProfile::SequentialSimulation && obj.class == "load")
+        {
+            // SwtControl.State changes the controlled terminals immediately.
+            // A disabled controller leaves that side effect in place.
+            if obj.class == "swtcontrol" && obj.get("state").is_some() {
+                rd.warn(&C::READ_DSS_LINE_UNRESOLVED,format!("swtcontrol {} changed line terminals through explicit State before the snapshot",obj.name));
+            }
+            let mut retained = UntypedObject::from(obj);
+            retained.props.push((Some("enabled".into()), "no".into()));
+            rd.net.untyped_objects_mut().push(retained);
+            rd.warn(
+                &C::READ_DSS_RETAINED_SOURCE_ONLY,
+                format!(
+                    "{}.{} is disabled and retained without an active electrical element",
+                    obj.class, obj.name
+                ),
+            );
+        } else if !TYPED_DSS_CLASSES.contains(&obj.class.as_str()) {
             if let Some(class) = CALCULATION_DSS_CLASSES
                 .iter()
                 .find(|class| **class == obj.class)
@@ -421,14 +443,14 @@ fn finish_buses(
 }
 
 fn read_ibr_objects(rd: &mut Reader<'_>, raw: &RawDss) {
-    for obj in raw.of_class("pvsystem") {
-        rd.pvsystem(obj);
+    for (_, obj) in raw.active_elements("pvsystem") {
+        rd.pvsystem(&obj);
     }
     for obj in raw.of_class("xycurve") {
         rd.xycurve(obj);
     }
-    for obj in raw.of_class("invcontrol") {
-        rd.invcontrol(obj);
+    for (_, obj) in raw.active_elements("invcontrol") {
+        rd.invcontrol(&obj);
     }
 }
 

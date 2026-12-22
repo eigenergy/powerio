@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The OpenDSS snapshot honors the final enabled state of devices and
+  controls. Disabled equipment no longer contributes demand, injection,
+  shunt admittance or transformer windings to BMOPF (#1066).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 

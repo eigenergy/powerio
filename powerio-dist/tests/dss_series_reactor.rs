@@ -59,11 +59,15 @@ fn disabled_series_reactor_does_not_create_an_energized_branch() {
 }
 
 #[test]
-fn disabled_property_cannot_hide_an_unresolved_enable_command() {
+fn enable_command_restores_the_series_reactor_after_a_disabled_property() {
     let net = parse(
         "new circuit.c\nnew reactor.r bus1=sourcebus bus2=end x=12 enabled=no\nenable reactor.r\n",
     );
-    assert!(!powerio_dist::audit_electrical_readiness(&net).is_ready());
+    assert!(powerio_dist::audit_electrical_readiness(&net).is_ready());
+    let original = parse("new circuit.c\nnew reactor.r bus1=sourcebus bus2=end x=12\n");
+    assert!(net.lines().iter().any(|line| line.name == "_pio_reactor_r"));
+    assert_eq!(net.lines(), original.lines());
+    assert_eq!(net.line_codes(), original.line_codes());
 }
 
 #[test]
