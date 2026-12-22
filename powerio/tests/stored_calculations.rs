@@ -1722,3 +1722,29 @@ fn dc_ir_allows_an_explicit_ac_projection_with_the_same_dc_specifications() {
     };
     assert_eq!(back.specifications(), dc.specifications());
 }
+
+#[test]
+fn dc_ir_keeps_normalized_ac_projections_with_either_hvdc_treatment() {
+    use powerio_tx::HvdcTreatment;
+    let mut raw = hvdc_network();
+    raw.buses_mut()[0].va = 30.0;
+    for (treatment, injection) in [
+        (HvdcTreatment::FixedInjection, -30.5),
+        (HvdcTreatment::Ignore, -40.0),
+    ] {
+        let ac =
+            AcPfInstance::from_network_with_hvdc(raw.to_normalized().unwrap(), treatment).unwrap();
+        let (dc, _) = ac.to_dc_pf();
+        let text = round_trip(PioValue::DcPfInstance(dc), "normalized AC projection");
+        let PioValue::DcPfInstance(back) = deserialize(&text).unwrap().into_value() else {
+            panic!("DC instance expected")
+        };
+        assert!(back.network().is_normalized());
+        assert_eq!(back.hvdc_treatment(), treatment);
+        let DcBusSpecification::Reference { va_degrees } = back.specifications()[0] else {
+            panic!("reference bus expected")
+        };
+        assert!((va_degrees - 30.0).abs() < 1e-12);
+        assert!((dc_net_active_power(&back, 1) - injection).abs() < 1e-12);
+    }
+}
