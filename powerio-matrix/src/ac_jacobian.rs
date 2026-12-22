@@ -19,7 +19,7 @@
 //! across operating points with the same bus axis and admittance.
 
 use crate::matrix::YbusParts;
-use crate::{IndexCore, IndexedNetwork, SparseMatrix};
+use crate::{IndexedNetwork, SparseMatrix};
 use powerio_core::Error;
 use powerio_tx::{BalancedNetwork, BusId, network::BranchCharging};
 use std::sync::Arc;
@@ -117,12 +117,9 @@ pub struct PowerFlowJacobian {
     coordinates: VoltageCoordinates,
     matrix: SparseMatrix,
     admittance: Arc<Admittance>,
-    /// The instance network's derived index, cached so
-    /// [`update`](Self::update) rebinds a view over a fresh instance with
-    /// [`IndexedNetwork::with_core`] instead of re-deriving it on every
-    /// refresh. `None` for a Jacobian assembled
-    /// [`from_admittance`](Self::from_admittance), which has no instance.
-    index_core: Option<(IndexCore, AdmittanceInputs)>,
+    /// Present only for a Jacobian built from an instance. Refresh needs
+    /// the admittance inputs and bus order, independent of the load totals.
+    inputs: Option<AdmittanceInputs>,
 }
 
 impl PowerFlowJacobian {
@@ -161,21 +158,23 @@ impl PowerFlowJacobian {
         instance: &AcPfInstance,
         point: &OperatingPoint<powerio_tx::BalancedNetwork>,
     ) -> Result<(), Error> {
-        let Some((index_core, inputs)) = &self.index_core else {
+        let Some(inputs) = &self.inputs else {
             return Err(Error::new(
                 &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
                 "a Jacobian assembled from an admittance matrix has no instance to pair an \
                  operating point with; refresh it with update_from_voltages",
             ));
         };
-        // `with_core` rebinds a view over the cached derivation with no
-        // allocation when the instance's network has no 3-winding
-        // transformer (the common case); it only re-derives the core when
-        // one is present, matching `new`'s behavior exactly either way.
-        let view = IndexedNetwork::with_core(instance.network(), index_core);
-        // Read the incoming network directly. The cached core belongs to
-        // the original network and cannot establish identity or shunt equality.
-        let net = view.network();
+        // The point and stamp checks only need the lowered network.
+        // A load-only edit leaves the admittance intact. Skip deriving
+        // unrelated demand and HVDC aggregates on the common path.
+        let raw = instance.network();
+        let lowered = raw
+            .transformers_3w()
+            .iter()
+            .any(|t| t.in_service)
+            .then(|| IndexedNetwork::new(raw));
+        let net = lowered.as_ref().map_or(raw, IndexedNetwork::network);
         if !net
             .buses()
             .iter()
@@ -193,7 +192,7 @@ impl PowerFlowJacobian {
                 "the instance's admittance inputs changed, rebuild the Jacobian",
             ));
         }
-        let voltages = point_voltages(instance, point, self.bus_ids(), &view)?;
+        let voltages = point_voltages(instance, point, self.bus_ids(), lowered.as_ref())?;
         let injection = calc_injection(&self.admittance, &voltages.magnitude, &voltages.angle);
         fill_values(
             &mut self.matrix,
@@ -393,7 +392,7 @@ fn assemble(
     susceptance: &SparseMatrix,
     bus_ids: Vec<BusId>,
     coordinates: VoltageCoordinates,
-    index_core: Option<(IndexCore, AdmittanceInputs)>,
+    inputs: Option<AdmittanceInputs>,
 ) -> PowerFlowJacobian {
     let n = bus_ids.len();
     let admittance_rows = merge_admittance_rows(conductance, susceptance);
@@ -416,7 +415,7 @@ fn assemble(
             bus_ids,
             rows: admittance_rows,
         }),
-        index_core,
+        inputs,
     }
 }
 
@@ -439,17 +438,13 @@ pub fn calc_power_flow_jacobian(
     coordinates: VoltageCoordinates,
 ) -> Result<PowerFlowJacobian, Error> {
     let network = instance.network();
-    // Derived once here and cached on the returned Jacobian, so
-    // `update` rebinds a view over it with `IndexedNetwork::with_core`
-    // instead of re-deriving it on every refresh.
-    let index_core = IndexCore::build(network);
     // The analysis axis comes from the same lowered view the admittance is
     // built from, so a three winding expansion's star buses are part of the
     // pattern and the assembled dimension always equals the admittance
     // dimension.
-    let view = IndexedNetwork::with_core(network, &index_core);
+    let view = IndexedNetwork::new(network);
     let bus_ids: Vec<BusId> = (0..view.n()).map(|idx| view.bus_id(idx)).collect();
-    let voltages = point_voltages(instance, point, &bus_ids, &view)?;
+    let voltages = point_voltages(instance, point, &bus_ids, Some(&view))?;
     let inputs = AdmittanceInputs::new(network.buses().len(), view.network());
 
     let parts = crate::calc_admittance_matrix(
@@ -468,13 +463,7 @@ pub fn calc_power_flow_jacobian(
         )
     })?;
 
-    let mut jacobian = assemble(
-        &parts.g,
-        &parts.b,
-        bus_ids,
-        coordinates,
-        Some((index_core, inputs)),
-    );
+    let mut jacobian = assemble(&parts.g, &parts.b, bus_ids, coordinates, Some(inputs));
     let injection = calc_injection(&jacobian.admittance, &voltages.magnitude, &voltages.angle);
     fill_values(
         &mut jacobian.matrix,
@@ -491,7 +480,7 @@ fn point_voltages(
     instance: &AcPfInstance,
     point: &OperatingPoint<powerio_tx::BalancedNetwork>,
     bus_ids: &[BusId],
-    view: &IndexedNetwork<'_>,
+    lowered: Option<&IndexedNetwork<'_>>,
 ) -> Result<Voltages, Error> {
     // The point must share the instance's own bus identity list exactly, in
     // the same order; the analysis axis may extend it with the expansion's
@@ -543,19 +532,21 @@ fn point_voltages(
         // A star bus the three winding expansion synthesized: the point
         // cannot state it, so its voltage comes from the lowered network's
         // own stated values, through a checked lookup.
-        let star = view
-            .network()
-            .buses()
-            .get(idx)
-            .filter(|star| star.id == bus);
-        let Some(star) = star else {
+        let star = lowered.and_then(|view| {
+            view.network()
+                .buses()
+                .get(idx)
+                .filter(|star| star.id == bus)
+                .map(|star| (star.vm, view.to_radians(star.va)))
+        });
+        let Some((vm, va)) = star else {
             return Err(Error::new(
                 &codes::BUILD_OPERATING_POINT_IDENTITY_UNKNOWN,
                 "the operating point's network does not share the instance's bus identities",
             ));
         };
-        magnitude.push(star.vm);
-        angle.push(view.to_radians(star.va));
+        magnitude.push(vm);
+        angle.push(va);
     }
     Ok(Voltages { magnitude, angle })
 }

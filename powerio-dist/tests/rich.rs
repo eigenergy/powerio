@@ -294,7 +294,7 @@ fn assert_nominal_json_projection(
         dss_back
             .warnings
             .iter()
-            .any(|w| w.contains("load cp3:") && w.contains("exponential voltage model"))
+            .any(|w| w.contains("load cp3:") && w.contains("outside the nominal voltage interval"))
     );
     let reparsed = parse_dss_str(&dss_back.text);
     assert_switch_impedance(&reparsed);
@@ -308,6 +308,16 @@ fn assert_nominal_json_projection(
             ..
         }
     ));
+    let cp3 = load_model(&reparsed, "cp3");
+    assert_eq!(
+        &cp3.without_voltage_bounds(),
+        load_model(&from_bmopf, "cp3")
+    );
+    for phase in 0..3 {
+        let [p, q] = cp3.power_scale(phase, 0.75 * dss_v_nom).unwrap();
+        assert!((p - 1.0).abs() < 1e-14);
+        assert!((q - 0.75_f64.powi(2)).abs() < 1e-14);
+    }
     assert_eq!(load_model(&reparsed, "cz"), load_model(net, "cz"));
     assert_eq!(
         load_model(&reparsed, "zip")

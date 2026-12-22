@@ -6,7 +6,8 @@ use super::{BTreeSet, C, DistBus, DssWriter, MulticonductorNetwork, num};
 use crate::{DistLine, VoltageSource};
 
 struct Native<'a> {
-    line: &'a DistLine,
+    // An imported CIM source can state its impedance directly.
+    line: Option<&'a DistLine>,
     kv: f64,
     angle: f64,
     sequence: &'static str,
@@ -145,7 +146,10 @@ fn isolated(net: &MulticonductorNetwork, source: &VoltageSource) -> bool {
 
 fn voltage(source: &VoltageSource) -> Option<(f64, f64, &'static str)> {
     let magnitude = *source.v_magnitude.first()?;
-    if magnitude <= 0.0 || source.v_magnitude.len() != 3 || source.v_angle.len() != 3 {
+    if magnitude <= 0.0
+        || !matches!(source.v_magnitude.len(), 3 | 4)
+        || source.v_angle.len() != source.v_magnitude.len()
+    {
         return None;
     }
     let factor = crate::sequence::calc_polygon_chord(3);
@@ -164,6 +168,7 @@ fn voltage(source: &VoltageSource) -> Option<(f64, f64, &'static str)> {
             .v_magnitude
             .iter()
             .zip(&source.v_angle)
+            .take(3)
             .enumerate()
             .all(|(i, (&m, &a))| {
                 let native = Complex64::from_polar(
@@ -213,27 +218,121 @@ fn generated_source_impedance_identity(
         _ => false,
     }
 }
-fn equivalent<'a>(net: &'a MulticonductorNetwork, source: &VoltageSource) -> Option<Native<'a>> {
-    if !source.name.eq_ignore_ascii_case("source") || source.terminal_map.len() != 3 {
-        return None;
-    }
-    let bus = net
-        .buses()
+
+/// Read the stated CIM sequence only while it still agrees with every
+/// phase-matrix entry. A changed, balanced pair of matrices can speak for
+/// itself. Asymmetry, missing entries and singular sequences stay on the
+/// general path, which diagnoses the omitted impedance.
+fn grounded_impedance(source: &VoltageSource) -> Option<(Complex64, Complex64)> {
+    let (r1, x1, r0, x0) = if let Some(z) = crate::cim::stated_sequence(source) {
+        z
+    } else {
+        let parts = |key: &str| {
+            let rows = source.extras.get(key)?.as_array()?;
+            let n = rows.len();
+            if n != source.terminal_map.len() {
+                return None;
+            }
+            let diagonal = rows.first()?.get(0)?.as_f64()?;
+            let mutual = rows.first()?.get(1)?.as_f64()?;
+            for (i, row) in rows.iter().enumerate() {
+                let cells = row.as_array()?;
+                if cells.len() != n {
+                    return None;
+                }
+                for (j, cell) in cells.iter().enumerate() {
+                    if cell.as_f64()?.to_bits()
+                        != (if i == j { diagonal } else { mutual }).to_bits()
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some((
+                n,
+                crate::sequence::calc_sequence_from_phase(diagonal, mutual),
+            ))
+        };
+        let (nr, (r1, r0)) = parts("rs")?;
+        let (nx, (x1, x0)) = parts("xs")?;
+        if nr != nx {
+            return None;
+        }
+        (r1, x1, r0, x0)
+    };
+    let zero = Complex64::new(r0, x0);
+    let positive = Complex64::new(r1, x1);
+    [zero, positive]
         .iter()
-        .find(|b| b.id.eq_ignore_ascii_case(&source.bus))?;
+        .all(|&z| z.is_finite() && z != Complex64::default())
+        .then_some((zero, positive))
+}
+
+fn equivalent<'a>(net: &'a MulticonductorNetwork, source: &VoltageSource) -> Option<Native<'a>> {
+    let bus = net.bus(&source.bus)?;
+    let phases = source.terminal_map.get(..3)?;
     if source
         .reference_terminal
         .as_ref()
         .is_some_and(|r| !bus.grounded.contains(r))
-        || source.terminal_map.iter().any(|t| bus.grounded.contains(t))
-        || source.terminal_map.iter().collect::<BTreeSet<_>>().len() != 3
-        || !net.component_locations().is_empty()
+        || phases.iter().any(|t| bus.grounded.contains(t))
+        || phases.iter().collect::<BTreeSet<_>>().len() != 3
+        || source.terminal_map.len() != source.v_magnitude.len()
     {
         return None;
     }
+    let grounded = match source.terminal_map.as_slice() {
+        [_, _, _] => false,
+        [_, _, _, n]
+            if crate::cim::is_wire_neutral(n)
+                && bus.grounded.contains(n)
+                && source.v_magnitude[3] == 0.0 =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    // Only the CIM reader declares a series impedance here. Other
+    // readers retain matrices alongside the ideal terminal constraints.
+    // Converting those would insert an extra impedance in their network.
+    if grounded && source.extras.contains_key("cim_sequence_impedance") {
+        let (zero, positive) = grounded_impedance(source)?;
+        let (kv, angle, sequence) = voltage(source)?;
+        return Some(Native {
+            line: None,
+            kv,
+            angle,
+            sequence,
+            zero,
+            positive,
+            mva: None,
+        });
+    }
+    if grounded && !source.extras.contains_key("cim_mrid") {
+        return None;
+    }
+    isolated_equivalent(net, source, bus, phases, grounded)
+}
+
+fn isolated_equivalent<'a>(
+    net: &'a MulticonductorNetwork,
+    source: &VoltageSource,
+    bus: &DistBus,
+    phases: &[String],
+    grounded: bool,
+) -> Option<Native<'a>> {
+    if !source.name.eq_ignore_ascii_case("source") || !net.component_locations().is_empty() {
+        return None;
+    }
+    // The CIM hop gives the generated source branch and bus mRIDs. No
+    // user data, operational bounds or additional attachments may vanish.
+    let metadata = |extras: &crate::Extras| extras.keys().all(|key| grounded && key == "cim_mrid");
     // Preserve any user-added metadata, bounds or location on the EMF bus.
     let mut plain = DistBus::new(&bus.id, bus.terminals.clone());
     plain.grounded.clone_from(&bus.grounded);
+    if metadata(&bus.extras) {
+        plain.extras.clone_from(&bus.extras);
+    }
     if *bus != plain || !isolated(net, source) {
         return None;
     }
@@ -241,12 +340,12 @@ fn equivalent<'a>(net: &'a MulticonductorNetwork, source: &VoltageSource) -> Opt
         .lines()
         .iter()
         .find(|l| l.bus_from.eq_ignore_ascii_case(&source.bus))?;
-    if line.terminal_map_from != source.terminal_map
+    if line.terminal_map_from != phases
         || line.terminal_map_to.len() != 3
         || line.route.is_some()
         || line.i_max.is_some()
         || line.s_max.is_some()
-        || !line.extras.is_empty()
+        || !metadata(&line.extras)
         || !line.length.is_finite()
         || line.length <= 0.0
     {
@@ -260,7 +359,7 @@ fn equivalent<'a>(net: &'a MulticonductorNetwork, source: &VoltageSource) -> Opt
         || code.n_conductors != 3
         || code.i_max.is_some()
         || code.s_max.is_some()
-        || !code.extras.is_empty()
+        || !metadata(&code.extras)
         || [&code.g_from, &code.g_to, &code.b_from, &code.b_to]
             .into_iter()
             .any(|m| m.iter().flatten().any(|&v| v != 0.0))
@@ -299,7 +398,7 @@ fn equivalent<'a>(net: &'a MulticonductorNetwork, source: &VoltageSource) -> Opt
     };
 
     Some(Native {
-        line,
+        line: Some(line),
         kv,
         angle,
         sequence,
@@ -324,7 +423,11 @@ impl DssWriter {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or("converted");
         self.check_name("circuit", circuit);
-        let port = self.bus_ref(&native.line.bus_to, &native.line.terminal_map_to);
+        let port = if let Some(line) = native.line {
+            self.bus_ref(&line.bus_to, &line.terminal_map_to)
+        } else {
+            self.bus_ref(&source.bus, &source.terminal_map[..3])
+        };
         let impedance = if let Some(mva) = native.mva {
             format!(
                 "mvasc3={} mvasc1={} x1r1={} x0r0={}",
@@ -350,21 +453,31 @@ impl DssWriter {
             num(native.kv), num(native.angle), native.sequence,
             num(net.base_frequency()), num(net.base_frequency()),
         ));
-        self.native_source_line = Some(native.line.name.clone());
-        if net
-            .lines()
-            .iter()
-            .filter(|line| line.linecode.eq_ignore_ascii_case(&native.line.linecode))
-            .count()
-            == 1
-        {
-            self.native_source_code = Some(native.line.linecode.clone());
+        if let Some(branch) = native.line {
+            self.native_source_line = Some(branch.name.clone());
+            if net
+                .lines()
+                .iter()
+                .filter(|l| l.linecode.eq_ignore_ascii_case(&branch.linecode))
+                .count()
+                == 1
+            {
+                self.native_source_code = Some(branch.linecode.clone());
+            }
+            self.warn(&C::EMIT_DSS_SOURCE_EQUIVALENT, format!(
+                "source {} and isolated series branch {} emitted as native Vsource.source from their current typed voltages and impedance", source.name, branch.name));
+            if branch.extras.contains_key("cim_mrid") {
+                self.warn(&C::EMIT_DSS_EXTRAS_DROPPED,format!("source {}: the folded CIM branch, impedance and bus identifiers have no Vsource property",source.name));
+            }
+        } else {
+            self.warn(&C::EMIT_DSS_SOURCE_EQUIVALENT,format!("source {}: grounded three-phase voltage and sequence impedance emitted as native Vsource.source", source.name));
         }
-        self.warn(&C::EMIT_DSS_SOURCE_EQUIVALENT, format!(
-            "source {} and isolated series branch {} emitted as native Vsource.source from their current typed voltages and impedance",
-            source.name, native.line.name,
-        ));
         for key in source.extras.keys() {
+            if native.line.is_none()
+                && matches!(key.as_str(), "rs" | "xs" | "cim_sequence_impedance")
+            {
+                continue;
+            }
             self.warn(
                 &C::EMIT_DSS_EXTRAS_DROPPED,
                 format!(

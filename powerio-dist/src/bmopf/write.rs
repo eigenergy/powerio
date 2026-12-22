@@ -3418,7 +3418,10 @@ fn classify(t: &DistTransformer) -> Kind {
             // general pair table instead of silently symmetrizing them.
             let xhl = t.xsc_pct.first().copied().unwrap_or(0.0);
             let xht = t.xsc_pct.get(1).copied().unwrap_or(xhl);
-            if (xhl - xht).abs() > 0.0 {
+            // Reconstructing the two equal tests from a PMD star network
+            // can separate them by a few rounding units. Use only a relative
+            // allowance so even a very small nonzero test differs from zero.
+            if (xhl - xht).abs() > 8.0 * f64::EPSILON * xhl.abs().max(xht.abs()) {
                 Kind::NWinding
             } else {
                 Kind::CenterTap

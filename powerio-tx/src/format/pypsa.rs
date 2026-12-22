@@ -2544,6 +2544,23 @@ mod tests {
     }
 
     #[test]
+    fn slack_and_pv_on_the_same_bus_preserve_the_slack_in_both_orders() {
+        let dir = folder(
+            "control-order",
+            &[
+                ("buses.csv", "name,v_nom\n1,110\n2,110\n"),
+                (
+                    "generators.csv",
+                    "name,bus,control,p_set\na,1,Slack,1\nb,1,PV,1\nc,2,PV,1\nd,2,Slack,1\n",
+                ),
+            ],
+        );
+        let net = read_pypsa_csv_folder(&dir).unwrap().network;
+        assert_eq!(net.buses()[0].kind, BusType::Ref);
+        assert_eq!(net.buses()[1].kind, BusType::Ref);
+    }
+
+    #[test]
     fn transformer_read_rebases_to_system_base() {
         let dir = folder(
             "xf-read",
