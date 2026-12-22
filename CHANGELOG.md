@@ -16,6 +16,10 @@
   fully open and the switch uses the default electrical parameters (#991,
   Burhan Abdullah in #1017).
 
+- Split-phase service transformers keep both coil directions and the shared
+  neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
+  separate from emergency limits (#835).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
