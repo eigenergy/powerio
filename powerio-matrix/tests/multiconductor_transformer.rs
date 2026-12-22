@@ -215,7 +215,9 @@ fn type_b_autotransformer_matches_bmopf_winding_primitive() {
     let n_eff = 1.0 / tap;
     let p_source = autotransformer("B", tap);
     let p = calc_transformer_primitive_admittance(&p_source).unwrap();
-    let z = Complex64::new(0.5 + n_eff * n_eff * 0.25, 2.0 + n_eff * n_eff * 0.5);
+    // The series impedance is the sum of the two stated sides at every tap;
+    // only the winding incidence carries the ratio.
+    let z = Complex64::new(0.5 + 0.25, 2.0 + 0.5);
     let y = z.finv();
     assert_eq!(p.terminals.len(), 4);
     assert!((p.primitive[0][0] - y).norm() < 1e-12);

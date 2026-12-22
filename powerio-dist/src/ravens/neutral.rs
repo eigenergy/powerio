@@ -45,6 +45,12 @@ fn return_requests(net: &MulticonductorNetwork) -> Vec<(Owner, String, bool, boo
             if w.conn != DistWindingConn::Wye {
                 continue;
             }
+            // Both terminals of a split-phase coil are explicit. Its
+            // center tap may reach earth only through a separate reactor.
+            if crate::cim::split_phase_service(t) && w.r_neutral.is_none() && w.x_neutral.is_none()
+            {
+                continue;
+            }
             let grounded = w.r_neutral.unwrap_or(0.0) == 0.0 && w.x_neutral.unwrap_or(0.0) == 0.0;
             let missing_return = !has_neutral(&w.terminal_map) && w.terminal_map.len() == t.phases;
             let missing_ground = grounded
