@@ -51,7 +51,8 @@ RUSTDOCFLAGS="-D warnings" run cargo doc --workspace --no-deps --all-features
 # which left the old spelling decorative.
 echo "=== dependency boundaries ==="
 cargo check -q -p powerio-prob --no-default-features
-if cargo tree -p powerio-prob --no-default-features --edges normal | grep -q powerio-matrix; then
+tree=$(cargo tree -p powerio-prob --no-default-features --edges normal)
+if grep -q powerio-matrix <<<"$tree"; then
   echo "error: powerio-prob reaches powerio-matrix" >&2; exit 1
 fi
 
