@@ -272,5 +272,10 @@
 <path fill="none" stroke="#4a5568" d="M810.11,-455.43C780.95,-466.05 743.2,-479.79 710.77,-491.6"/>
 <polygon fill="#4a5568" stroke="#4a5568" points="709.61,-488.3 701.41,-495.01 712.01,-494.87 709.61,-488.3"/>
 </g>
+<g id="node17" class="node">
+<title>powerio&#45;study</title>
+<path fill="#fff8e1" stroke="#4a5568" stroke-dasharray="5,2" d="M535,-82C535,-82 335,-82 335,-82 329,-82 323,-76 323,-70 323,-70 323,-58 323,-58 323,-52 329,-46 335,-46 335,-46 535,-46 535,-46 541,-46 547,-52 547,-58 547,-58 547,-70 547,-70 547,-76 541,-82 535,-82"/>
+<text xml:space="preserve" text-anchor="middle" x="435" y="-60.5" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#1a202c">powerio&#45;study — experimental study DAG prototype</text>
+</g>
 </g>
 </svg>
