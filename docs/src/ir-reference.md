@@ -277,11 +277,16 @@ Schema definition: `BranchRatingSet`.
 | `name` | string | | | | required |
 | `rate_mva` | float | MVA | | 0 is a zero bound; +Inf is unbounded | required |
 
+Branch, storage and switch current ratings keep their
+[source units](format-fidelity.md#conventions). For example, IIDM uses
+amperes. A PowerModels current can instead be per unit or the equivalent
+MVA at nominal voltage. These fields are independent of thermal MVA limits.
+
 Schema definition: `BranchCurrentRatings`.
 
 | field | type | unit | sign | invariant | if absent |
 |---|---|---|---|---|---|
-| `c_rating_a` | float | source units (amperes for PSS/E) | | | required |
+| `c_rating_a` | float | source units | | | required |
 | `c_rating_b` | float | source units | | | required |
 | `c_rating_c` | float | source units | | | required |
 
@@ -374,7 +379,7 @@ Schema definition: `Storage`.
 | `charge_efficiency` | float | fraction | | in `[0, 1]` | required |
 | `discharge_efficiency` | float | fraction | | in `[0, 1]` | required |
 | `thermal_rating` | float | MVA | | | required |
-| `current_rating` | float or null | amperes | | | null |
+| `current_rating` | float or null | source units | | | null |
 | `qmin` | float | MVAr | | `qmin <= qmax` | required |
 | `qmax` | float | MVAr | | | required |
 | `r` | float | p.u. | | | required |
@@ -456,7 +461,7 @@ Schema definition: `Switch`.
 | `to` | id | | | names a bus | required |
 | `closed` | boolean | | | | required |
 | `thermal_rating` | float or null | MVA | | | null |
-| `current_rating` | float or null | amperes | | | null |
+| `current_rating` | float or null | source units | | | null |
 | `pf` | float or null | MW | positive flows into the switch at the from terminal | | null |
 | `qf` | float or null | MVAr | positive flows into the switch at the from terminal | | null |
 | `pt` | float or null | MW | positive flows into the switch at the to terminal | | null |

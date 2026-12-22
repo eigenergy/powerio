@@ -46,18 +46,22 @@ and `rate_c` are separate MVA limits. A numeric zero binds in the model.
 PowerModels validation removes zero ratings, so PowerIO reports a loss
 when projecting a binding zero.
 
-The 0.12 typed current fields keep the source numbers. For a newly read
-PowerModels row, its `extras` carry the current base under
+The 0.12 typed current fields keep the source numbers in Rust, C, Python
+and Julia. The suffix in a field such as `current_rating_a` does not
+guarantee amperes. Keep the source unit system with these values.
+
+For a newly read PowerModels row, its `extras` carry the current base under
 `org.eigenergy.powerio.powermodels.current` through IR. A writer uses
 this base without changing the source numbers. A subset or normalized
 network also records native ampere units when the new network loses the
 source format. These markers survive IR and stay out of PowerModels
-output. An older IR row can lack that information. PowerIO reports the loss and omits a rating that
-cannot be converted safely. Reparse the original PowerModels file
-when the older IR lacks the base. Folding line sections through a
-passthrough bus keeps the current base of the rated section. If both
-PowerModels sections state currents, reduction requires a common known
-base before comparing their limits.
+output. An older IR row can lack that information. PowerIO reports the
+loss and omits a rating that cannot be converted safely. Reparse the
+original PowerModels file when the older IR lacks the base.
+
+Folding line sections through a passthrough bus keeps the current base
+of the rated section. If both PowerModels sections state currents,
+reduction requires a common known base before comparing their limits.
 
 For interchange with ampere limits, one compact rating can be converted
 when both nominal line-to-line voltages are known, positive and equal.
