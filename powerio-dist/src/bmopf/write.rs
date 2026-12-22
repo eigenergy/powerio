@@ -335,6 +335,45 @@ impl Writer {
         }
     }
 
+    // A DSS name is unique within its class. Two source classes can
+    // share a BMOPF table and a generated coil can match a real unit.
+    // Reserve all declared names before assigning any suffix. Keep the
+    // next unused suffix per stem so repeated names take one scan in all.
+    fn distinct_row<'a>(
+        &mut self,
+        names: &mut Option<BTreeMap<String, usize>>,
+        declared: impl Iterator<Item = &'a str>,
+        table: &str,
+        candidate: &str,
+    ) -> String {
+        let reserved =
+            names.get_or_insert_with(|| declared.map(|id| (id.to_lowercase(), 2)).collect());
+        let key = candidate.to_lowercase();
+        let Some(&start) = reserved.get(&key) else {
+            reserved.insert(key, 2);
+            return candidate.to_owned();
+        };
+        let mut next = start;
+        let name = loop {
+            let name = format!("{candidate}__{next}");
+            next += 1;
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                reserved.entry(name.to_lowercase())
+            {
+                slot.insert(2);
+                break name;
+            }
+        };
+        reserved.insert(key, next);
+        self.warn(
+            &C::EMIT_BMOPF_VALUE_SUBSTITUTED,
+            format!(
+                "{table} {candidate} emitted as {name} to preserve both records with the same name"
+            ),
+        );
+        name
+    }
+
     fn warn(&mut self, info: &'static DiagnosticInfo, msg: impl Into<String>) {
         self.warnings.push(info, msg);
     }
@@ -1384,6 +1423,7 @@ impl Writer {
         }
         if !net.shunts().is_empty() {
             let mut shunts = Map::new();
+            let mut reserved = None;
             for s in net.shunts() {
                 let mut o = Map::new();
                 o.insert("bus".into(), json!(s.bus));
@@ -1411,8 +1451,18 @@ impl Writer {
                 }
                 self.required_matrix(&mut o, "G", &s.g, dim, &s.name);
                 self.required_matrix(&mut o, "B", &s.b, dim, &s.name);
-                self.extras_dropped(&s.extras, &format!("shunt {}", s.name));
-                shunts.insert(s.name.clone(), Value::Object(o));
+                let name = if shunts.contains_key(&s.name) {
+                    self.distinct_row(
+                        &mut reserved,
+                        net.shunts().iter().map(|row| row.name.as_str()),
+                        "shunt",
+                        &s.name,
+                    )
+                } else {
+                    s.name.clone()
+                };
+                self.extras_dropped(&s.extras, &format!("shunt {name}"));
+                shunts.insert(name, Value::Object(o));
             }
             doc.insert("shunt".into(), Value::Object(shunts));
         }
@@ -1904,14 +1954,8 @@ impl Writer {
     /// example networks use.
     fn transformers(&mut self, net: &MulticonductorNetwork) -> Map<String, Value> {
         let mut by_subtype: Map<String, Value> = Map::new();
-        let insert = |sub: &str, name: String, v: Value, map: &mut Map<String, Value>| {
-            map.entry(sub.to_string())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .expect("subtype maps are objects")
-                .insert(name, v);
-        };
         let merged = self.open_delta_pairs(net, &mut by_subtype);
+        let mut reserved = None;
         for t in net.transformers() {
             if merged.contains(&t.name) {
                 continue;
@@ -1947,11 +1991,11 @@ impl Writer {
                         );
                     }
                     let v = self.two_winding(t, &t.windings[0], &t.windings[1], 1.0, true, true);
-                    insert("single_phase", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("single_phase", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::SinglePhaseShape(sub) => {
                     let v = self.two_winding(t, &t.windings[0], &t.windings[1], 1.0, true, true);
-                    insert(sub, t.name.clone(), v, &mut by_subtype);
+                    insert_transformer(sub, t.name.clone(), v, &mut by_subtype);
                 }
                 kind @ (Kind::Autotransformer | Kind::OpenDeltaLeg) => {
                     // A lone Kind::OpenDeltaLeg is a leg whose partner is
@@ -1961,7 +2005,7 @@ impl Writer {
                         self.warn_unpaired_open_delta_leg(t);
                     }
                     let v = self.autotransformer(t);
-                    insert(
+                    insert_transformer(
                         "single_phase_autotransformer",
                         t.name.clone(),
                         v,
@@ -1970,24 +2014,30 @@ impl Writer {
                 }
                 Kind::CenterTap => {
                     let v = self.center_tap(t);
-                    insert("center_tap", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("center_tap", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::WyeDelta => {
                     let v = self.three_phase(t, 0);
-                    insert("wye_delta", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("wye_delta", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::DeltaWye => {
                     let v = self.three_phase(t, 1);
-                    insert("delta_wye", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("delta_wye", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::WyeWye3 => {
                     for (k, v) in self.decompose_wye_wye(t) {
-                        insert("single_phase", k, v, &mut by_subtype);
+                        let name = self.distinct_row(
+                            &mut reserved,
+                            net.transformers().iter().map(|row| row.name.as_str()),
+                            "transformer.single_phase",
+                            &k,
+                        );
+                        insert_transformer("single_phase", name, v, &mut by_subtype);
                     }
                 }
                 Kind::NWinding => {
                     let v = self.n_winding(t);
-                    insert("n_winding", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("n_winding", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::Unsupported(why) => {
                     let mut details = Map::new();
@@ -3029,6 +3079,14 @@ impl Writer {
             }
         }
     }
+}
+
+fn insert_transformer(sub: &str, name: String, v: Value, map: &mut Map<String, Value>) {
+    map.entry(sub.to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .expect("subtype maps are objects")
+        .insert(name, v);
 }
 
 /// Spells the two-winding tap ratio the way the schema names it.

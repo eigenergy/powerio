@@ -1207,6 +1207,13 @@ and remaining limitations.
 
 ## BMOPF schema
 
+OpenDSS names are unique within a class. A capacitor and a reactor
+can both be named `x` and map to the same BMOPF shunt table. PowerIO
+keeps the first row as `x` and adds `__2`, `__3` or the next available
+suffix to later rows. Generated wye-wye transformer coils yield to
+explicit device names in either order. Each changed key produces
+`EMIT.BMOPF.VALUE_SUBSTITUTED`. Original network names remain unchanged.
+
 There is one BMOPF. PowerIO reads and writes the schema proposed in
 [dsopt-schema#2](https://github.com/distribution-system-opt/dsopt-schema/pull/2),
 subject to Task Force ratification. No PowerIO format token, option, or type

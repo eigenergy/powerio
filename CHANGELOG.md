@@ -37,6 +37,10 @@
   neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
   separate from emergency limits (#835).
 
+- BMOPF export keeps separately named shunt rows when an OpenDSS
+  capacitor and reactor share a name. Generated wye-wye coils also
+  avoid explicit transformer names (#1069).
+
 - OpenDSS export writes a balanced, grounded CIM source with its sequence
   impedance and folds a generated RAVENS impedance branch exactly once (#797).
 

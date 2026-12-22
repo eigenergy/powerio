@@ -95,6 +95,50 @@ def append_result(case: Path, mark: str) -> None:
             fh.write(f"{case.as_posix()}\topendss\t{mark}\n")
 
 
+def validate_bmopf_names() -> None:
+    """The native shunts and transformer coils must all survive a shared row name."""
+    import powerio
+
+    header = "clear\nnew circuit.c basekv=.4 phases=3 bus1=b\n"
+    devices = [
+        "new capacitor.x phases=3 bus1=b kv=.4 kvar=5",
+        "new reactor.x phases=1 bus1=b.1 bus2=b.0 r=5 x=0",
+        "new transformer.x phases=3 windings=2 buses=[b out] kvs=[.4 .4] kvas=[30 30] xhl=5",
+        "new transformer.x_1 phases=1 windings=2 buses=[b.1.0 out2.1.0] kvs=[.23 .23] kvas=[5 5] xhl=6",
+    ]
+
+    def native_entry(name: str, other: int = 0) -> complex:
+        if dss.Circuit.SetActiveElement(name) < 0:
+            raise AssertionError(name)
+        values = dss.CktElement.YPrim()
+        return complex(values[2 * other], values[2 * other + 1])
+
+    for order in [devices, devices[::-1]]:
+        deck = header + "\n".join(order) + "\n"
+        dss.Basic.ClearAll()
+        dss(deck)
+        dss("solve")
+        if not dss.Solution.Converged():
+            raise AssertionError(deck)
+        module = powerio.parse(io.StringIO(deck), format="dss")
+        doc = json.loads(powerio.emit(module, "bmopf-json").text)
+        shunts = doc["shunt"]
+        coils = doc["transformer"]["single_phase"]
+        if len(shunts) != 2 or len(coils) != 4:
+            raise AssertionError("BMOPF row count changed on a name collision")
+        admittance = sum(complex(s["G_1_1"], s["B_1_1"]) for s in shunts.values())
+        expected = native_entry("capacitor.x") + native_entry("reactor.x")
+        if abs(admittance - expected) > 1e-12:
+            raise AssertionError((admittance, expected))
+        # Compare mutual admittance, independent of the native anti-float shunt.
+        for row in coils.values():
+            impedance = sum(complex(row[f"r_series_{side}"], row[f"x_series_{side}"]) for side in ("from", "to"))
+            target = row["bus_to"]
+            expected = {"out": native_entry("transformer.x", 4), "out2": native_entry("transformer.x_1", 2)}[target]
+            if abs(-1 / impedance - expected) > 1e-10:
+                raise AssertionError((row, expected))
+
+
 def validate_case(case: Path) -> list[str]:
     import powerio
 
@@ -287,6 +331,8 @@ def main() -> int:
         print(len(FIXTURES))
         return 0
 
+    validate_bmopf_names()
+    print("Named BMOPF shunt and winding admittances agree with OpenDSS in both orders")
     validate_cvr_conversion()
     print("The BMOPF CVR load preserves OpenDSS terminal voltage and power")
     validate_open_delta()
