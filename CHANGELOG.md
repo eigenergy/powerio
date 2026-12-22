@@ -59,6 +59,9 @@
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
 
+- OpenDSS export writes exponential load exponents from BMOPF as model 4
+  and reports the voltage band limits (#1062).
+
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).
 
