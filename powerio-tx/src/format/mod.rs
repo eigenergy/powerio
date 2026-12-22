@@ -2420,8 +2420,9 @@ pub(super) fn thermal_limit_differs(value: f64, reference: f64) -> bool {
     value.is_finite() && value != reference
 }
 
-/// Set a bus's kind through the `bus_pos` index, leaving Isolated buses alone.
-/// Shared by the readers that derive bus kinds from generator/slack tables.
+/// Callers choose which controllers participate in their format. A PV controller
+/// sharing a bus with a slack cannot demote that reference. An isolated
+/// bus stays isolated, regardless of the generator row order.
 pub(crate) fn set_bus_kind(
     buses: &mut [Bus],
     bus_pos: &HashMap<BusId, usize>,
@@ -2429,7 +2430,7 @@ pub(crate) fn set_bus_kind(
     kind: BusType,
 ) {
     if let Some(&idx) = bus_pos.get(&bus)
-        && buses[idx].kind != BusType::Isolated
+        && !matches!(buses[idx].kind, BusType::Isolated | BusType::Ref)
     {
         buses[idx].kind = kind;
     }

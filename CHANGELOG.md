@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Offline pandapower generators and external grids no longer set a bus to PV
+  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
+  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
@@ -12,8 +16,8 @@
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
 
-- OpenDSS export writes exponential load exponents from BMOPF as model 4
-  and reports the voltage band limits (#1062).
+- Fresh UCTE output avoids the ambiguous country prefix `4` for unnamed
+  areas when a spare code exists. Stated codes stay intact (#1059).
 
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
@@ -43,6 +47,12 @@
 
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
+
+- OpenDSS export writes exponential load exponents from BMOPF as model 4
+  and reports the voltage band limits (#1062).
+
+- `pio_balanced_network_expand_transformers_3w` exposes the analysis network
+  with star buses and per-winding states for AC matrix assembly (#1051).
 
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
