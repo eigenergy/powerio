@@ -1069,12 +1069,16 @@ def test_diagnostic_records_are_json_ready():
     reported = _parse(
         DATA / "pandapower" / "example.json", value_type=powerio.BalancedNetwork
     ).diagnostics
-    record = powerio.diagnostic_record(reported[0])
-    assert list(record) == ["code", "severity", "message", "target"]
-    assert record["code"] == "READ.PANDAPOWER.TABLE_UNSUPPORTED"
-    assert record["severity"] == "warning"
-    assert record["target"] is None
-    assert len(powerio.diagnostic_records(reported)) == len(reported)
+    diagnostics = powerio.diagnostic_records(reported)
+    assert len(diagnostics) == len(reported) == 2
+    for record in diagnostics:
+        assert list(record) == ["code", "severity", "message", "target"]
+        assert record["target"] is None
+    assert {record["code"]: record["severity"] for record in diagnostics} == {
+        "READ.PANDAPOWER.TABLE_UNSUPPORTED": "warning",
+        "READ.PANDAPOWER.DCLINE_PF_ONLY": "remark",
+    }
+    assert powerio.diagnostic_record(reported[0]) == diagnostics[0]
 
 
 def test_pio_module_multiconductor_accessor_keeps_every_diagnostic():
@@ -2251,6 +2255,27 @@ def test_emit_result_id_map_names_each_written_row():
     assert powerio.serialize(module).id_map["branch"]["10-20"] == {
         "table": "branches",
         "index": 0,
+        "flip": False,
+    }
+
+
+@pytest.mark.parametrize("target", ["xiidm", "jiidm"])
+def test_iidm_id_map_uses_distinct_line_and_transformer_positions(target):
+    module = powerio.parse(DATA / "case4par.m")
+    rows = powerio.emit(module, target).id_map
+    assert rows["format"] == target
+    assert rows["bus"]["10"]["key"] == "B10"
+    assert rows["gen"]["bus-10-2"]["key"] == "bus-10-2"
+    assert rows["branch"]["30-20"] == {
+        "table": "twoWindingsTransformer",
+        "index": 0,
+        "key": "30-20",
+        "flip": False,
+    }
+    assert rows["branch"]["20-10"] == {
+        "table": "line",
+        "index": 4,
+        "key": "20-10",
         "flip": False,
     }
 

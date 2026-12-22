@@ -136,21 +136,59 @@ service. `de_energize_buses(&buses)` is the step it builds on, the same one
 `assign_island_references` applies to an island with no source; it also takes
 the generators at those buses out of service.
 
-A power flow needs one reference bus per island, and an island with no source
-cannot be solved. `assign_island_references` with the per island policy gives
-each island exactly one, on a bus that hosts an in-service generator:
+### Angle references and balancing sources
 
-- a stated reference that hosts no in-service generator cannot balance its
-  island and is demoted to PQ first; the rules below count only the
-  references that remain;
-- an island with one reference keeps it;
+An angle reference fixes a voltage angle. A balancing source adjusts active
+power to cover demand and losses. A bus marked `Ref` can supply the first
+condition even when it has no generator. An AC power flow instance specifies
+voltage magnitude and angle there. A DC power flow instance specifies angle.
+Neither specification identifies the machines that can absorb a mismatch.
+`IndexedNetwork::check_reference_coverage` checks grounding across components.
+Check supply and balancing eligibility separately.
+
+For example, consider buses 1 through 4 in a line. Bus 1 states the reference,
+bus 2 draws 60 MW, and generators at buses 3 and 4 have 50 and 120 MW maximum
+output. The network has a reference and two possible sources. A formulation
+that requires the reference bus to supply the mismatch needs an explicit
+choice before solving.
+
+| `assign_island_references` policy | Reference in this example | Behavior on a supplied island |
+| --- | --- | --- |
+| `Stated` | 1 | Preserve all stated references, even if none exists. |
+| `DesignateMissing` | 1 | Keep all stated references. Add one only when absent. |
+| `DesignateMissingSupplied` | 4 | Keep every generator-backed reference. Add one if none remains. |
+| `PerIsland` | 4 | Keep or select exactly one generator-backed reference. |
+
+The last three assignment policies de-energize islands without an online
+generator, including an island whose only infeed is a scheduled HVDC link.
+`Stated` leaves the network untouched. Normalization first demotes a
+reference without an online generator. It chooses bus 4 in this example
+under all four settings. Only `PerIsland` applies the full island rule.
+The other settings designate a reference only if none survives anywhere.
+
+MATPOWER type 3 and PSS/E IDE 3 map to `Ref`. A PSS/E area interchange
+slack is a separate area field. CGMES can specify an angle-reference
+topological node. The pandapower adapter derives the reference from
+external grids and slack generators. A bus kind alone cannot encode
+per-generator slack weights. [PowerSystems and Sienna](sienna.md)
+also distinguish source labels that share a PowerIO projection.
+[The 1.0 review](https://github.com/eigenergy/powerio/issues/713) tracks the
+rules for choosing and weighting balancing sources.
+
+### Assigning a generator-backed reference
+
+`PerIsland` chooses the reference as follows.
+
+- a stated reference without an online generator becomes PQ. Only the
+  remaining references count in the rules below.
+- an island with one reference keeps it.
 - an island with none takes the bus of its largest `pmax` in-service
-  generator, the smallest bus id breaking ties;
+  generator, the smallest bus id breaking ties.
 - an island with several keeps the one hosting the most generation and
-  demotes the others to PV;
-- an island with no in-service generator is de-energized: its buses are typed
-  isolated and the equipment on or touching them is taken out of service.
-  Three winding transformers lose only windings on those buses; the whole
+  demotes the others to PV.
+- an island without an online generator is de-energized. Its buses become
+  isolated and the equipment on or touching them goes out of service.
+  Three-winding transformers lose only windings on those buses. The whole
   transformer goes out when fewer than two live windings remain.
   Supply counts in-service generators only, so an island that only an HVDC
   line feeds is de-energized too, and the line with it. It gets its own code,
@@ -158,10 +196,8 @@ each island exactly one, on a bus that hosts an in-service generator:
   power they schedule into the island; model that infeed as a generator at
   the converter bus to keep the island.
 
-Every change is reported under `CANONICALIZE.ISLAND`. Normalization applies
-the same rule when asked, picks the same reference buses, and leaves the
-unsupplied islands out of the normalized network; by default it keeps the
-case's references and designates one only when none survives.
+Every change is reported under `CANONICALIZE.ISLAND`. Normalization with
+`PerIsland` leaves unsupplied islands out of the normalized network.
 `powerio summary` lists the islands under `topology.islands`.
 
 ```python

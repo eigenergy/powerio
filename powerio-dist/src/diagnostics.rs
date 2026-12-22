@@ -325,6 +325,10 @@ pub mod codes {
             "a matrix dimension beyond the supported maximum was clamped";
         EMIT_BMOPF_VALUE_SUBSTITUTED = "EMIT.BMOPF.VALUE_SUBSTITUTED", Warning,
             "a stated value was replaced by one the BMOPF schema can hold";
+        EMIT_BMOPF_OPEN_DELTA_LOAD = "EMIT.BMOPF.OPEN_DELTA_LOAD", Remark,
+            "a two-coil open delta was written as two single-phase loads";
+        EMIT_BMOPF_OPEN_DELTA_INVALID = "EMIT.BMOPF.OPEN_DELTA_INVALID", Error,
+            "a two-coil open delta cannot be split without losing its electrical data", category = Output;
         EMIT_BMOPF_SOURCE_COUNT = "EMIT.BMOPF.SOURCE_COUNT", Warning,
             "the BMOPF formulation expects exactly one voltage source";
 

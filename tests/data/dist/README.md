@@ -51,6 +51,12 @@ license in `opendss/License.txt`, with no relicensing.
   `Version8/Distrib/IEEETestCases/`.
 - `ieee13/`: `IEEE13Nodeckt.dss`, `IEEELineCodes.DSS`, `IEEE13Node_BusXY.csv`
   (from `13Bus/`).
+- `ieee13-v0.12.7/` contains the fresh OpenDSS output of the same
+  IEEE 13-bus feeder from PowerIO 0.12.7 under the same distribution
+  license. Reproduce it with the published Python wheel by calling
+  `serialize(parse(path), ir)` on `IEEE13Nodeckt.dss` and
+  `emit(deserialize(ir), "dss", directory)`. The AC benchmark solves
+  this snapshot alongside the current writer and checks both SHA-256 digests.
 - `ieee34/`: `ieee34Mod1.dss`, `IEEELineCodes.DSS` (from `34Bus/`; the
   upstream Run wrapper is not vendored, it references a coordinates csv and
   show/plot commands outside the converter's scope).
