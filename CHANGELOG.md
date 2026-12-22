@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- CGMES reads and writes angle references per AC island. Missing and
+  competing references produce diagnostics (#1036).
+
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
