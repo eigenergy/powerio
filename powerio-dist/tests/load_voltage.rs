@@ -9,6 +9,78 @@ fn parse(text: &str) -> powerio_core::PioModule<powerio_dist::MulticonductorNetw
 }
 
 #[test]
+fn retained_load_power_factor_must_still_reproduce_typed_powers() {
+    for phases in [1, 3] {
+        for pf in [0.8, -0.8, 0.95, -0.95, 1.0] {
+            let original = parse(&format!(
+                "New Circuit.c phases={phases} basekv=.24\nNew Load.l bus1=b phases={phases} kv=.24 kw=12 pf={pf}\n",
+            ));
+            for (p_scale, q_scale, q_add, factor_valid) in [
+                (1., 1., 0., true),
+                (0.5, 0.5, 0., true),
+                (1., 0.5, 0., pf == 1.),
+                (0.5, 1., 0., pf == 1.),
+                (0., 0., 500., false),
+                (1., 0., 0., pf == 1.),
+                (-1., -1., 0., true),
+                (1., 1., 1e-10, false),
+            ] {
+                let mut edited = original.value().clone();
+                let load = &mut edited.loads_mut()[0];
+                for p in &mut load.p_nom {
+                    *p *= p_scale;
+                }
+                for q in &mut load.q_nom {
+                    *q = *q * q_scale + q_add;
+                }
+                let output = emit_value(&edited, DistTargetFormat::Dss);
+                let row = output
+                    .text
+                    .lines()
+                    .find(|line| line.starts_with("New Load.l "))
+                    .unwrap();
+                assert_eq!(
+                    row.contains(" pf="),
+                    factor_valid,
+                    "{phases} {pf} {p_scale} {q_scale} {row}"
+                );
+                assert_eq!(row.contains(" kvar="), !factor_valid, "{row}");
+                let back = parse(&output.text);
+                let restored = &back.value().loads()[0];
+                let expected = &edited.loads()[0];
+                for (a, b) in restored
+                    .p_nom
+                    .iter()
+                    .chain(&restored.q_nom)
+                    .zip(expected.p_nom.iter().chain(&expected.q_nom))
+                {
+                    assert!(
+                        (a - b).abs() <= 8. * f64::EPSILON * a.abs().max(b.abs()),
+                        "{a} != {b}, {row}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_invalid_retained_factor_cannot_override_finite_reactive_power() {
+    let mut module = parse(
+        "New Circuit.c phases=1 basekv=.24\nNew Load.l bus1=b phases=1 kv=.24 kw=1 kvar=-0.1\n",
+    );
+    for pf in [0., 1.1, 1e-200] {
+        module.value_mut().loads_mut()[0]
+            .extras
+            .insert("pf".into(), pf.into());
+        let output = emit_value(module.value(), DistTargetFormat::Dss);
+        assert!(output.text.contains(" kvar=-0.1"));
+        let back = parse(&output.text);
+        assert_eq!(back.value().loads()[0].q_nom, [-100.]);
+    }
+}
+
+#[test]
 fn native_limits_are_typed_and_edits_override_source_extras() {
     let mut module = parse(
         "New Circuit.c phases=1 basekv=0.24\nNew Load.l phases=1 bus1=b.1.0 kv=0.24 kw=1 kvar=0.5 model=1\n",
@@ -211,6 +283,74 @@ fn exponential_bands_preserve_native_defaults_and_typed_edits() {
                     .warnings
                     .iter()
                     .any(|s| s.contains("voltage-band transitions"))
+            );
+        }
+    }
+}
+
+#[test]
+fn bmopf_exponents_return_as_native_cvr_with_a_voltage_band() {
+    let module = parse(include_str!(
+        "../../tests/data/dist/micro/onephase_cvr_load.dss"
+    ));
+    let nominal = emit_value(module.value(), DistTargetFormat::BmopfJson);
+    assert!(
+        nominal
+            .warnings
+            .iter()
+            .any(|s| s.contains("voltage-band transitions"))
+    );
+    let net = helpers::parse_bmopf_str(&nominal.text).unwrap();
+    let expected = &net.loads()[0].voltage_model;
+    assert!(matches!(expected, DistLoadVoltageModel::Exponential { .. }));
+    let fresh = emit_value(&net, DistTargetFormat::Dss);
+    assert!(fresh.text.contains("model=4 cvrwatts=1.4 cvrvars=2"));
+    assert!(
+        fresh
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("EMIT.DSS.VALUE_SUBSTITUTED") && w.contains("outside"))
+    );
+    let restored = parse(&fresh.text);
+    let load = restored
+        .value()
+        .loads()
+        .iter()
+        .find(|l| l.name == "ld1")
+        .unwrap();
+    assert_eq!(&load.voltage_model.without_voltage_bounds(), expected);
+    for volts in [48., 180., 222., 240., 270.] {
+        assert_eq!(
+            load.voltage_model.power_scale(0, volts),
+            expected.power_scale(0, volts)
+        );
+    }
+}
+
+#[test]
+fn nominal_exponents_split_by_phase_and_override_stale_cvr_values() {
+    let mut module = parse(
+        "New Circuit.c phases=3 basekv=.416\nNew Load.l phases=3 bus1=b.1.2.3.0 kv=.416 kw=3 kvar=1.5 model=4\n",
+    );
+    let load = &mut module.value_mut().loads_mut()[0];
+    load.voltage_model = DistLoadVoltageModel::Exponential {
+        v_nom: vec![240.; 3],
+        gamma_p: vec![0., 0.8, 1.4],
+        gamma_q: vec![2., 1.4, 0.4],
+    };
+    for key in ["cvrwatts", "cvrvars"] {
+        load.extras.insert(key.into(), 9.0.into());
+    }
+    let expected = load.voltage_model.clone();
+    let output = emit_value(module.value(), DistTargetFormat::Dss);
+    assert_eq!(output.text.matches("model=4").count(), 3);
+    let back = parse(&output.text);
+    assert_eq!(back.value().loads().len(), 3);
+    for (phase, branch) in back.value().loads().iter().enumerate() {
+        for volts in [186., 240., 260.] {
+            assert_eq!(
+                branch.voltage_model.power_scale(0, volts),
+                expected.power_scale(phase, volts)
             );
         }
     }
@@ -484,4 +624,49 @@ fn an_inactive_component_is_not_evaluated() {
         zip.power_scale(0, 8.0).unwrap(),
         zip.power_scale_where(0, 8.0, [true, true]).unwrap()
     );
+}
+
+#[test]
+fn nominal_exponential_emits_native_model_4_cvr() {
+    let mut module = parse(
+        "New Circuit.c phases=1 basekv=0.24\nNew Load.ld1 phases=1 bus1=b.1.0 kv=0.24 kw=15 kvar=5 model=1\n",
+    );
+    module.value_mut().loads_mut()[0].voltage_model = DistLoadVoltageModel::Exponential {
+        v_nom: vec![240.],
+        gamma_p: vec![1.4],
+        gamma_q: vec![2.0],
+    };
+    let output = emit_value(module.value(), DistTargetFormat::Dss);
+    assert!(
+        output.text.contains("model=4 cvrwatts=1.4 cvrvars=2"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output
+            .warnings
+            .iter()
+            .any(|s| s.contains("native voltage-band fallback")),
+        "{:?}",
+        output.warnings
+    );
+    assert!(
+        !output
+            .warnings
+            .iter()
+            .any(|s| s.contains("no OpenDSS load model code")),
+        "{:?}",
+        output.warnings
+    );
+    let back = parse(&output.text);
+    let law = &back.value().loads()[0].voltage_model;
+    let expected = &module.value().loads()[0].voltage_model;
+    // Inside the nominal interval the native law is the stated exponential.
+    for voltage in [228., 240., 252.] {
+        assert_eq!(
+            law.power_scale(0, voltage).unwrap(),
+            expected.power_scale(0, voltage).unwrap(),
+            "at {voltage} V"
+        );
+    }
 }

@@ -102,8 +102,17 @@ jobs:
         with:
           name: powerio-converter-site
           path: apps/converter/dist
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Install browser and system dependencies
         working-directory: apps/converter
+        run: |
+          # Allow a transient apt mirror or browser download failure.
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if npx playwright install --with-deps ${{ matrix.browser }}; then
+              exit 0
+            fi
+          done
+          exit 1
       - run: npm run test:browser -- --project=${{ matrix.browser }}
         working-directory: apps/converter
       - uses: actions/upload-artifact@v7

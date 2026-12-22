@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use super::lex::{Scanner, Value, VarMap};
 use super::prop::{self, DssClass};
 
+mod enabled;
 pub(super) mod static_loads;
 use crate::diagnostics::codes as C;
 use crate::error::{Error, Result};
@@ -245,6 +246,7 @@ pub struct RawDss {
     load_shapes: BTreeMap<usize, super::loadshape::Shape>,
     growth_shapes: BTreeMap<usize, super::growthshape::GrowthShapeRaw>,
     load_sim: BTreeMap<usize, static_loads::RawLoadSimBinding>,
+    disabled_elements: std::collections::BTreeSet<usize>,
     pub(super) sim_events: Vec<super::sim::RawSimEvent>,
     solve_seen: bool,
     /// Where a second `New Circuit` appeared without an intervening
@@ -1367,32 +1369,6 @@ impl<L: Loader> Executor<'_, L> {
     }
 
     /// `Enable`/`Disable` of one load, or every load with `Load.*`.
-    fn do_load_enabled(&mut self, name: &str, enabled: bool) {
-        if name == "*" {
-            // Charge each visited object, as the Line and Vsource
-            // wildcards do, so repeated wildcards stay within the
-            // whole parse budget.
-            let count = self.raw.objects.len();
-            if self.raw.total_props.saturating_add(count) > self.limits.max_properties {
-                self.raw
-                    .halt("load state assignments exceeded the whole parse budget".into());
-                return;
-            }
-            self.raw.total_props += count;
-            for (idx, obj) in self.raw.objects.iter().enumerate() {
-                if obj.class == "load" {
-                    self.raw.load_sim.entry(idx).or_default().enabled = enabled;
-                }
-            }
-        } else if let Some(&idx) = self
-            .raw
-            .index
-            .get(&("load".into(), name.to_ascii_lowercase()))
-        {
-            self.raw.load_sim.entry(idx).or_default().enabled = enabled;
-        }
-    }
-
     fn do_enabled(&mut self, verb: &str, scan: &mut Scanner, ctx: &dyn Fn(String) -> String) {
         let canonical = COMMANDS[command_index(verb).unwrap()];
         if !self.raw.charge_preserved() {
@@ -1429,9 +1405,8 @@ impl<L: Loader> Executor<'_, L> {
             .iter()
             .any(|known| class.eq_ignore_ascii_case(known));
         if !materialized {
-            // The static reader keeps only Line, Load, and Vsource enable
-            // state. Any other target would leave the sequential importer's
-            // circuit different from the script's, so it is refused there.
+            // Only Line, Load and Vsource commands are qualified for
+            // sequential simulation. Static snapshots cover more classes.
             self.raw
                 .sim_events
                 .push(super::sim::RawSimEvent::UnsupportedCommand {
@@ -1452,8 +1427,16 @@ impl<L: Loader> Executor<'_, L> {
             self.do_line_enabled(name, canonical == "enable", ctx);
             return;
         }
-        if class.eq_ignore_ascii_case("load") {
-            self.do_load_enabled(name, canonical == "enable");
+        let lower = class.to_ascii_lowercase();
+        if enabled::supported(&lower) {
+            self.set_circuit_state(&lower, name, canonical == "enable", ctx);
+            // The snapshot consumes this command. Leaving it among the
+            // unexecuted commands makes a resolved state look ambiguous
+            // to the legacy readiness checks. Keep the load history used
+            // by earlier versions of the sequential reader.
+            if lower != "load" {
+                self.raw.commands.pop();
+            }
             return;
         }
         if !class.eq_ignore_ascii_case("vsource") {
@@ -2170,6 +2153,9 @@ impl<L: Loader> Executor<'_, L> {
                     return;
                 }
                 self.raw.total_props += src_len + replay_charge;
+                if enabled::supported(&class) {
+                    self.raw.disabled_elements.remove(&idx);
+                }
                 if self.raw.line_history.contains_key(&idx) {
                     let source = self.raw.line_snapshot(src);
                     let edit_start = self.raw.objects[idx].edits.len();
@@ -2409,6 +2395,9 @@ impl<L: Loader> Executor<'_, L> {
             }
             if !self.bind_geometry_references(idx, &p, ctx) {
                 return;
+            }
+            if p.name.as_deref() == Some("enabled") {
+                self.raw.circuit_property(idx, &p.value.text);
             }
             self.static_load_property(idx, &p, vars, ctx);
             self.source_reference(idx, &p);

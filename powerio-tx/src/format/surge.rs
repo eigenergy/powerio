@@ -580,6 +580,11 @@ fn storage_gen_obj(storage: &Storage, counts: &mut BTreeMap<BusId, usize>) -> Va
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    // A typed edit can clear the limit as well as change it.
+    storage_obj.remove("current_rating");
+    if let Some(rating) = storage.current_rating {
+        storage_obj.insert("current_rating".into(), jnum(rating));
+    }
     storage_obj.insert("energy_capacity_mwh".into(), jnum(storage.energy_rating));
     storage_obj.insert("soc_initial_mwh".into(), jnum(storage.energy));
     storage_obj.insert("soc_min_mwh".into(), jnum(0.0));

@@ -121,9 +121,12 @@ pub enum TransformerLeakageBase {
     /// A two winding regulator stating its series impedance in ohms on each
     /// side (`r_series_from`, `x_series_from`, `r_series_to`, `x_series_to`
     /// in the extras), with the second winding's `tap` its regulated over
-    /// source voltage ratio. The second side is referred through
-    /// `n = 1 / tap`, and the result is ohms on the first side:
-    /// `z = (r_from + n² r_to) + j (x_from + n² x_to)`.
+    /// source voltage ratio. Both sides are stated on the regulator's one
+    /// nominal voltage, so the series impedance is their sum and does not
+    /// move with the tap: `z = (r_from + r_to) + j (x_from + x_to)`. This is
+    /// the BMOPF regulator convention, which matches OpenDSS's two winding
+    /// equivalent tapped on the regulated winding (its ohms scale with the
+    /// tap squared, so the sum referred to the source side is constant).
     StatedOhms,
 }
 
@@ -231,7 +234,7 @@ pub fn calc_transformer_leakage_impedances(
 }
 
 /// [`TransformerLeakageBase::StatedOhms`]: a regulator's series impedance,
-/// ohms on the first side.
+/// ohms on the first side, independent of the tap.
 fn stated_ohms_leakage(transformer: &DistTransformer) -> Result<Vec<Vec<Complex64>>> {
     if transformer.windings.len() != 2 {
         return Err(invalid_leakage(
@@ -246,9 +249,8 @@ fn stated_ohms_leakage(transformer: &DistTransformer) -> Result<Vec<Vec<Complex6
             "the regulated winding tap is not finite and positive",
         ));
     }
-    let n = 1.0 / tap;
     let [r_from, x_from, r_to, x_to] = calc_regulator_series_ohms(transformer)?;
-    let z = Complex64::new(r_from + n.powi(2) * r_to, x_from + n.powi(2) * x_to);
+    let z = Complex64::new(r_from + r_to, x_from + x_to);
     let zero = Complex64::new(0.0, 0.0);
     Ok(vec![vec![zero, z], vec![z, zero]])
 }

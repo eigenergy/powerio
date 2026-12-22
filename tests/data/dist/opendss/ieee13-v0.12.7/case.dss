@@ -1,0 +1,61 @@
+Clear
+Set DefaultBaseFrequency=60
+
+New Circuit.IEEE13Nodeckt phases=3 bus1=SourceBus.1.2.3 basekv=115.01149999999998 pu=1 angle=30 sequence=positive frequency=60 basefreq=60 z0=[0.17960358301233562 0.5388107490370069] z1=[0.16037668205527514 0.6415067282211007] z2=[0.16037668205527514 0.6415067282211007]
+
+New Linecode.mtx601 nphases=3 units=m rmatrix=(0.0002153051181102362 | 0.00009693390598902409 0.00020971277738010023 | 0.00009817664837349876 0.00009538047800843076 0.0002121361250298258) xmatrix=(0.0006324937365783822 | 0.00031174192714547046 0.0006510727352262786 | 0.00026321283703173464 0.00023916577189214984 0.0006429949097271931) cmatrix=(0.0017398393382645353 | -0.0003728227153424004 0.0017398393382645353 | -0.0003728227153424004 -0.0003728227153424004 0.0017398393382645353)
+New Linecode.mtx602 nphases=3 units=m rmatrix=(0.00046764395927781756 | 0.00009817664837349876 0.00046447496619740717 | 0.00009693390598902409 0.00009538047800843076 0.00046205161854768155) xmatrix=(0.0007340879265091863 | 0.00026321283703173464 0.0007445890996579972 | 0.00031174192714547046 0.00023916577189214984 0.000752604788037859) cmatrix=(0.0017398393382645353 | -0.0003728227153424004 0.0017398393382645353 | -0.0003728227153424004 -0.0003728227153424004 0.0017398393382645353)
+New Linecode.mtx603 nphases=2 units=m rmatrix=(0.0008225711842837827 | 0.0001283752883162332 0.0008260508629603117) xmatrix=(0.0008431385707468385 | 0.00028527151435616 0.0008370491330629126) cmatrix=(0.0017398393382645353 | -0.0003728227153424004 0.0017398393382645353)
+New Linecode.mtx606 nphases=3 units=m rmatrix=(0.0004919526216893343 | 0.00019789181181897715 0.00048569417104111985 | 0.0001761276644396723 0.00019789181181897715 0.0004919526216893343) xmatrix=(0.0002723793048596198 | 0.000017201915811659906 0.0002464960878469737 | -0.000011445905909488587 0.000017201915811659906 0.0002723793048596198) cmatrix=(0.2385742265171399 | 0 0.2385742265171399 | 0 0 0.2385742265171399)
+New Linecode.mtx604 nphases=2 units=m rmatrix=(0.0008225711842837827 | 0.0001283752883162332 0.0008260508629603117) xmatrix=(0.0008431385707468385 | 0.00028527151435616 0.0008370491330629126) cmatrix=(0.0017398393382645353 | -0.0003728227153424004 0.0017398393382645353)
+New Linecode.mtx605 nphases=1 units=m rmatrix=(0.0008259265887218643) xmatrix=(0.0008372976815398074) cmatrix=(0.0017398393382645353)
+New Linecode.mtx607 nphases=1 units=m rmatrix=(0.0008341908255786208) xmatrix=(0.0003183905989024099) cmatrix=(0.1466436013680108)
+New Linecode._pio_line_671692 nphases=3 units=m rmatrix=(0.00000010000000000000001 | 0 0.00000010000000000000001 | 0 0 0.00000010000000000000001) xmatrix=(0 | 0 0 | 0 0 0) cmatrix=(0 | 0 0 | 0 0 0)
+
+New Line.650632 bus1=RG60.1.2.3 bus2=632.1.2.3 phases=3 linecode=mtx601 length=609.6 units=m normamps=400
+New Line.632670 bus1=632.1.2.3 bus2=670.1.2.3 phases=3 linecode=mtx601 length=203.3016 units=m normamps=400
+New Line.670671 bus1=670.1.2.3 bus2=671.1.2.3 phases=3 linecode=mtx601 length=406.2984 units=m normamps=400
+New Line.671680 bus1=671.1.2.3 bus2=680.1.2.3 phases=3 linecode=mtx601 length=304.8 units=m normamps=400
+New Line.632633 bus1=632.1.2.3 bus2=633.1.2.3 phases=3 linecode=mtx602 length=152.4 units=m normamps=400
+New Line.632645 bus1=632.3.2 bus2=645.3.2 phases=2 linecode=mtx603 length=152.4 units=m normamps=400
+New Line.645646 bus1=645.3.2 bus2=646.3.2 phases=2 linecode=mtx603 length=91.44 units=m normamps=400
+New Line.692675 bus1=692.1.2.3 bus2=675.1.2.3 phases=3 linecode=mtx606 length=152.4 units=m normamps=400
+New Line.671684 bus1=671.1.3 bus2=684.1.3 phases=2 linecode=mtx604 length=91.44 units=m normamps=400
+New Line.684611 bus1=684.3 bus2=611.3 phases=1 linecode=mtx605 length=91.44 units=m normamps=400
+New Line.684652 bus1=684.1 bus2=652.1 phases=1 linecode=mtx607 length=243.84 units=m normamps=400
+New Line.671692 bus1=671.1.2.3 bus2=692.1.2.3 phases=3 linecode=_pio_line_671692 length=1 units=m normamps=400
+
+
+New Transformer.Sub phases=3 windings=2 buses=(SourceBus.1.2.3, 650.1.2.3.0) conns=(delta, wye) kvs=(115, 4.16) kvas=(5000, 5000) %Rs=(0.0005, 0.0005) taps=(1, 1) xhl=0.008
+New Transformer.Reg1 phases=1 windings=2 buses=(650.1.0, RG60.1.0) conns=(wye, wye) kvs=(2.4, 2.4) kvas=(1666, 1666) %Rs=(0.005, 0.005) taps=(1, 1) xhl=0.01 bank=reg1
+New Transformer.Reg2 phases=1 windings=2 buses=(650.2.0, RG60.2.0) conns=(wye, wye) kvs=(2.4, 2.4) kvas=(1666, 1666) %Rs=(0.005, 0.005) taps=(1, 1) xhl=0.01 bank=reg1
+New Transformer.Reg3 phases=1 windings=2 buses=(650.3.0, RG60.3.0) conns=(wye, wye) kvs=(2.4, 2.4) kvas=(1666, 1666) %Rs=(0.005, 0.005) taps=(1, 1) xhl=0.01 bank=reg1
+New Transformer.XFM1 phases=3 windings=2 buses=(633.1.2.3.0, 634.1.2.3.0) conns=(wye, wye) kvs=(4.16, 0.48) kvas=(500, 500) %Rs=(0.55, 0.55) taps=(1, 1) xhl=2
+
+New Load.671 bus1=671.1.2.3 phases=3 conn=delta kv=4.16 kw=1155 kvar=660 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.634a bus1=634.1.0 phases=1 conn=wye kv=0.277 kw=160 kvar=110 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.634b bus1=634.2.0 phases=1 conn=wye kv=0.277 kw=120 kvar=90 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.634c bus1=634.3.0 phases=1 conn=wye kv=0.277 kw=120 kvar=90 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.645 bus1=645.2.0 phases=1 conn=wye kv=2.4 kw=170 kvar=125 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.646 bus1=646.2.3 phases=1 conn=delta kv=4.16 kw=230 kvar=132 model=2 vlowpu=0 vmaxpu=2 vminpu=0
+New Load.692 bus1=692.3.1 phases=1 conn=delta kv=4.16 kw=170 kvar=151 model=5 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.675a bus1=675.1.0 phases=1 conn=wye kv=2.4 kw=485 kvar=190 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.675b bus1=675.2.0 phases=1 conn=wye kv=2.4 kw=68 kvar=60 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.675c bus1=675.3.0 phases=1 conn=wye kv=2.4 kw=290 kvar=212 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.611 bus1=611.3.0 phases=1 conn=wye kv=2.4 kw=170 kvar=80 model=5 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.652 bus1=652.1.0 phases=1 conn=wye kv=2.4 kw=128 kvar=86 model=2 vlowpu=0 vmaxpu=2 vminpu=0
+New Load.670a bus1=670.1.0 phases=1 conn=wye kv=2.4 kw=17 kvar=10 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.670b bus1=670.2.0 phases=1 conn=wye kv=2.4 kw=66 kvar=38 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+New Load.670c bus1=670.3.0 phases=1 conn=wye kv=2.4 kw=117 kvar=68 vlowpu=0.5 vmaxpu=1.05 vminpu=0.95
+
+New Capacitor.Cap1 bus1=675.1.2.3 phases=3 conn=wye kv=4.16 kvar=600
+New Capacitor.Cap2 bus1=611.3 phases=1 conn=wye kv=2.4 kvar=100
+
+
+Set Mode=Snapshot ControlMode=Off
+Set Frequency=60
+Set VoltageBases=[0.48004800000000014, 4.160416000000001, 115.01149999999998]
+Calcvoltagebases
+Makebuslist
+Buscoords buscoords.csv
+Solve

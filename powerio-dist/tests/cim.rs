@@ -1824,30 +1824,26 @@ fn tank_banks_round_trip() {
     }
 }
 
-/// A dss center tap writes CIM (the `PowerTransformerEnd` form, decision D2)
-/// and reads back as the transformer the dss reader produced, except the
-/// reversed second half: a terminal `PhaseCode` names a set, not an order,
-/// so `4, 2` comes back as `2, 4`, with a finding on output. The tank form
-/// (`s2`) carries it.
+/// Split-phase codes and the half-turn clock preserve the reversed leg
+/// even in the PowerTransformerEnd form.
 #[test]
 fn dss_center_tap_writes_and_rereads() {
     let net = parse_file(micro("xfmr_center_tap.dss"), None).unwrap();
     let out = emit_value(&net, DistTargetFormat::CimDist);
     assert!(!out.text.contains("TransformerTank"));
-    assert!(
-        findings(&out.warnings, "EMIT.CIM_DIST.VALUE_COLLAPSED")
-            .iter()
-            .any(|f| f.contains("winding 3") && f.contains("[4, 2]")),
-        "{:#?}",
-        out.warnings
+    assert!(out.text.contains("PhaseCode.s1N"));
+    assert!(out.text.contains("PhaseCode.s2N"));
+    assert!(out.text.contains("PowerTransformerEnd.phaseAngleClock>6<"));
+    assert_eq!(
+        findings(&out.warnings, "EMIT.CIM_DIST.VALUE_COLLAPSED"),
+        [] as [&String; 0]
     );
     let back = parse_str(&out.text, "cim-dist").unwrap();
     let (a, b) = (transformer(&net, "t1"), transformer(&back, "t1"));
-    assert_eq!(b.windings[2].terminal_map, ["2", "4"]);
-    for (wa, wb) in a.windings.iter().zip(&b.windings).take(2) {
-        assert_eq!(wa.terminal_map, wb.terminal_map);
-    }
+    assert_eq!(b.windings[2].terminal_map, ["4", "2"]);
+    assert_eq!(back.bus("secondary").unwrap().grounded, ["4"]);
     for (wa, wb) in a.windings.iter().zip(&b.windings) {
+        assert_eq!(wa.terminal_map, wb.terminal_map);
         assert_eq!(wa.conn, wb.conn);
         assert!(close(wa.v_ref, wb.v_ref));
         assert!(close(wa.r_pct, wb.r_pct));
