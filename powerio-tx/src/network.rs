@@ -64,15 +64,19 @@ pub(crate) fn remember_current_base(extras: &mut Extras, unit: CurrentBase) {
     extras.insert(CURRENT_BASE.to_owned(), Value::Object(basis));
 }
 
+pub(crate) fn uses_current_tags(source: SourceFormat) -> bool {
+    matches!(
+        source,
+        SourceFormat::PowerModelsJson | SourceFormat::Normalized | SourceFormat::InMemory
+    )
+}
+
 pub(crate) fn current_base(net: &BalancedNetwork, extras: &Extras) -> Option<CurrentBase> {
     let source = net.source_format();
     if ampere_source(source) {
         return Some(CurrentBase::Amperes);
     }
-    if !matches!(
-        source,
-        SourceFormat::PowerModelsJson | SourceFormat::Normalized | SourceFormat::InMemory
-    ) {
+    if !uses_current_tags(source) {
         return None;
     }
     let basis = extras.get(CURRENT_BASE)?;

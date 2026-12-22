@@ -50,6 +50,7 @@ use crate::{Error, Result};
 use routing::{Detection, JsonClass, SourceFormat as DetectedFormat, TransmissionFormat};
 
 mod cgmes;
+mod current;
 mod decode;
 mod egret;
 pub(crate) mod element_map;
@@ -1289,8 +1290,8 @@ fn emit_model_text(
     }
     check_acdc_target(net, format)?;
     let mut units = Diagnostics::new();
-    let amperes = powermodels::ampere_view(net, format, &mut units);
-    let net = amperes.as_ref().unwrap_or(net);
+    let projected = current::project(net, format, &mut units);
+    let net = projected.as_ref().unwrap_or(net);
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
         TargetFormat::EgretJson => write_egret_json(net),

@@ -596,9 +596,8 @@ fn format_error(message: impl Into<String>) -> Error {
 
 pub(crate) fn artifacts(network: &BalancedNetwork) -> Result<(Vec<MemoryArtifact>, Diagnostics)> {
     let mut diagnostics = Diagnostics::new();
-    let amperes =
-        super::powermodels::ampere_view(network, crate::TargetFormat::Cgmes, &mut diagnostics);
-    let output = write::write_cgmes(amperes.as_ref().unwrap_or(network), CgmesVersion::V3_0)?;
+    let projected = super::current::project(network, crate::TargetFormat::Cgmes, &mut diagnostics);
+    let output = write::write_cgmes(projected.as_ref().unwrap_or(network), CgmesVersion::V3_0)?;
     let artifacts = output
         .files
         .into_iter()

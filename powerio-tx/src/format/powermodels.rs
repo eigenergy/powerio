@@ -24,6 +24,7 @@
 
 use serde_json::{Map, Value};
 
+use super::current::{Voltages, mva_per_amp, scaled, terminal_voltages};
 use super::decode::{
     lenient_bool, lenient_f64, lenient_flag, lenient_i64, lenient_string, lenient_table,
     lenient_u64, sorted_rows,
@@ -36,44 +37,10 @@ use crate::network::{
     BalancedNetwork, BalancedNetworkTables, Branch, BranchCharging, BranchCurrentRatings,
     BranchSolution, Bus, BusId, BusType, CURRENT_BASE, CurrentBase, Extras, GEN_EXTRA_KEYS,
     GenCost, Generator, GeneratorEnergySource, Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat,
-    Storage, Switch, ampere_source, current_base, remember_current_base,
+    Storage, Switch, current_base, remember_current_base, uses_current_tags,
 };
 use crate::normalize::{self, GEN_PU_KEYS};
 use crate::{Error, Result};
-
-// Only these readers supply native ampere limits. A branch or switch
-// stores a single current per band. Unequal terminal voltages would
-// require two different limits and cannot use this projection.
-type Voltages = std::collections::HashMap<BusId, f64>;
-
-fn voltages(net: &BalancedNetwork) -> Voltages {
-    net.buses()
-        .iter()
-        .map(|bus| (bus.id, bus.base_kv))
-        .collect()
-}
-
-fn terminal_voltages(net: &BalancedNetwork) -> Voltages {
-    let amps = |extras: &Extras| current_base(net, extras) == Some(CurrentBase::Amperes);
-    if net
-        .branches()
-        .iter()
-        .any(|br| br.current_ratings.is_some() && amps(&br.extras))
-        || net
-            .switches()
-            .iter()
-            .any(|sw| sw.current_rating.is_some() && amps(&sw.extras))
-    {
-        return voltages(net);
-    }
-    Voltages::default()
-}
-
-fn mva_per_amp(kv: &Voltages, from: BusId, to: BusId) -> Option<f64> {
-    let &nominal = kv.get(&from)?;
-    (nominal.is_finite() && nominal > 0.0 && Some(&nominal) == kv.get(&to))
-        .then(|| super::powsybl_psse::current_limit_mva(1.0, nominal))
-}
 
 fn current_factor(
     net: &BalancedNetwork,
@@ -93,88 +60,6 @@ fn current_factor(
         warnings.push(&F.field_dropped, format!("{row} current rating omitted on row {idx}. PowerModels needs a known current base for per-unit output."));
     }
     scale
-}
-
-fn scaled(ratings: BranchCurrentRatings, scale: f64) -> BranchCurrentRatings {
-    BranchCurrentRatings::new(
-        ratings.c_rating_a * scale,
-        ratings.c_rating_b * scale,
-        ratings.c_rating_c * scale,
-    )
-}
-
-/// Convert or diagnose source currents before a writer assigns them units.
-/// Use an emission-only view so neither the source nor the IR can be
-/// scaled a second time. Never substitute a voltage from another bus.
-pub(super) fn ampere_view(
-    net: &BalancedNetwork,
-    format: super::TargetFormat,
-    warnings: &mut Diagnostics,
-) -> Option<BalancedNetwork> {
-    use super::TargetFormat as T;
-    if format != T::SurgeJson && ampere_source(net.source_format()) {
-        return None;
-    }
-    let branches = matches!(
-        format,
-        T::Xiidm | T::Jiidm | T::Psse { .. } | T::PsseRawx | T::Ucte | T::SurgeJson
-    ) && net.branches().iter().any(|br| br.current_ratings.is_some());
-    let switches = matches!(format, T::Cgmes | T::Ucte)
-        && net.switches().iter().any(|sw| sw.current_rating.is_some());
-    if !branches && !switches {
-        return None;
-    }
-    let kv = if format == T::SurgeJson {
-        Voltages::default()
-    } else {
-        voltages(net)
-    };
-    let mut projected = net.clone();
-    let mut amperes = |kind: &str, from: BusId, to: BusId, extras: &Extras| {
-        if format == T::SurgeJson {
-            // Retain an existing Surge extension or an unqualified value
-            // supplied in memory. Never discard a known unit silently.
-            if net.source_format() == SourceFormat::SurgeJson
-                || (net.source_format() == SourceFormat::InMemory
-                    && !extras.contains_key(CURRENT_BASE))
-            {
-                warnings.push(&format.emit_family().value_defaulted, format!(
-                    "{kind} current rating from {from} to {to} copied as supplied. No current unit was specified for Surge. Its native reader may ignore this extension."
-                ));
-                return Some(1.0);
-            }
-            warnings.push(&format.emit_family().field_dropped, format!(
-                "{kind} current rating from {from} to {to} omitted. The source and Surge current units cannot be matched."
-            ));
-            return None;
-        }
-        let scale = match current_base(net, extras) {
-            Some(CurrentBase::Amperes) => Some(1.0),
-            Some(CurrentBase::NominalMva(mva)) => mva_per_amp(&kv, from, to).map(|amp| mva / amp),
-            None => None,
-        };
-        if scale.is_none() {
-            warnings.push(&format.emit_family().field_dropped,format!(
-                "{kind} current rating from {from} to {to} omitted. A single ampere rating requires a known current base and equal positive nominal voltages."
-            ));
-        }
-        scale
-    };
-    if branches {
-        for br in projected.branches_mut() {
-            br.current_ratings = br
-                .current_ratings
-                .and_then(|r| Some(scaled(r, amperes("branch", br.from, br.to, &br.extras)?)));
-        }
-    }
-    if switches {
-        for sw in projected.switches_mut() {
-            sw.current_rating = sw
-                .current_rating
-                .and_then(|i| Some(i * amperes("switch", sw.from, sw.to, &sw.extras)?));
-        }
-    }
-    Some(projected)
 }
 
 #[must_use]
@@ -526,12 +411,7 @@ fn carry_row(
                 if key == CURRENT_BASE
                     && (native_optional.contains(&"c_rating_a")
                         || native_optional.contains(&"current_rating"))
-                    && matches!(
-                        net.source_format(),
-                        SourceFormat::PowerModelsJson
-                            | SourceFormat::Normalized
-                            | SourceFormat::InMemory
-                    )
+                    && uses_current_tags(net.source_format())
                     && current_base(net, extras).is_some()
                 {
                     value.get("source").map(|source| (key, source))

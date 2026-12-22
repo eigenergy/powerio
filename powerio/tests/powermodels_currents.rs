@@ -427,3 +427,81 @@ fn iidm_amperes_do_not_become_unqualified_surge_extensions() {
         }
     }
 }
+
+#[test]
+fn the_current_basis_is_internal_and_source_extras_are_still_public() {
+    const KEY: &str = "org.eigenergy.powerio.powermodels.current";
+    let source = restored(&parse(&with_generator(line())));
+    for value in [&source, &normalized(&source)] {
+        for format in [
+            "egret-json",
+            "sienna-json",
+            "powersystems-json",
+            "psse",
+            "ucte",
+            "matpower",
+            "ravens-json",
+        ] {
+            let out = emit(value, format);
+            assert!(
+                !out.diagnostics().iter().any(|d| d.message().contains(KEY)),
+                "{format}"
+            );
+            assert!(
+                !String::from_utf8(bytes(out)).unwrap().contains(KEY),
+                "{format}"
+            );
+        }
+        let fresh: Value = serde_json::from_slice(&bytes(emit(value, PM))).unwrap();
+        assert_eq!(fresh["branch"]["1"]["c_rating_a"], 0.5);
+    }
+    // The same name on a genuine source extension must still be reported
+    // or carried, including when a writer has no native current slot.
+    let mut doc = with_generator(line());
+    let foreign = json!({"mva":9999.0,"source":"raw"});
+    doc["branch"]["1"][KEY] = foreign.clone();
+    let value = restored(&parse(&doc));
+    let out: Value = serde_json::from_slice(&bytes(emit(&value, "egret-json"))).unwrap();
+    assert_eq!(
+        out["elements"]["branch"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()[KEY],
+        foreign
+    );
+    assert!(
+        emit(&value, "matpower")
+            .diagnostics()
+            .iter()
+            .any(|d| d.message().contains(KEY))
+    );
+}
+
+#[test]
+fn switch_current_converts_to_amperes_on_the_cgmes_directory_path() {
+    let mut input = with_generator(line());
+    input["switch"]["1"] =
+        json!({"index":1,"f_bus":1,"t_bus":2,"current_rating":2.0,"state":0,"status":1});
+    let source = restored(&parse(&input));
+    for value in [&source, &normalized(&source)] {
+        let out = emit(value, "cgmes");
+        let EmittedOutput::Memory { artifacts } = out.output() else {
+            panic!("CGMES documents")
+        };
+        let currents: Vec<f64> = artifacts
+            .iter()
+            .flat_map(|a| std::str::from_utf8(a.bytes()).unwrap().lines())
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("<cim:Switch.ratedCurrent>")?
+                    .strip_suffix("</cim:Switch.ratedCurrent>")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert_eq!(currents.len(), 1);
+        assert!((currents[0] - 2000.0 / (3.0_f64.sqrt() * 100.0)).abs() < 1e-10);
+    }
+}
