@@ -12,6 +12,10 @@
 - CGMES reads and writes angle references per AC island. Missing and
   competing references produce diagnostics (#1036).
 
+- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
+  `REF`. Source replay preserves the spelling. Fresh output writes `REF`
+  for an available reference bus (#713).
+
 - A BMOPF regulator's series impedance is the sum of its two stated sides and no
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
