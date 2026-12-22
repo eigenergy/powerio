@@ -158,6 +158,16 @@ the bus location and the line route), raise
 neutral branch for `WYE`, the terminal pair for `SINGLE_PHASE`, or a line to
 line branch for `DELTA`.
 
+A three-terminal BMOPF `DELTA` closes the triangle. OpenDSS `phases=2
+conn=delta` spans only terminal pairs 1–2 and 2–3 in map order. PowerIO
+keeps the load and its two branch powers in IR. For BMOPF it writes two
+`SINGLE_PHASE` loads with the original voltage law per coil, subject to
+BMOPF's nominal-law limits. The first keeps the original name. The second
+uses a unique `__coil2` suffix. `EMIT.BMOPF.OPEN_DELTA_LOAD` names both.
+An implicit third conductor remains grounded. Use the emitted single-phase
+records for OPF preparation. Canonical three-terminal `DELTA` still
+requires three phase terminals and all three coil powers.
+
 | BMOPF | PowerIO | Note |
 | --- | --- | --- |
 | `bus`, `terminal_map`, `configuration` | the same names | `configuration` reads case-insensitively; an unrecognized value reads as `WYE` with `READ.BMOPF.VALUE_UNSUPPORTED`. |
@@ -399,6 +409,17 @@ IR document. BMOPFTools' 0.11 adapter uses an equivalent bus-shunt matrix and
 retains the original coil object in provenance. Successful parsing alone does
 not establish support for a transformer calculation.
 
+
+### Regulator impedance in power flow and OPF
+
+Starting in 0.12.8, single-phase autotransformers and open-delta regulator
+legs sum their two series impedances on the common nominal voltage base.
+For both ANSI types the regulated voltage ratio still changes the winding
+equations. It leaves the series ohms unchanged, even for a variable tap.
+Earlier releases scaled the second impedance by the inverse tap squared,
+so power flows, losses and OPF results can change away from unity tap.
+This follows the [BMOPFTools regulator model](https://github.com/frederikgeth/BMOPFTools.jl/blob/521b686c/docs/src/spec/transformers/single_phase_autotransformer.md).
+OpenDSS nameplate percentages keep their own base conversion.
 
 ### Per-coil capacitor arrays and regulator edits
 

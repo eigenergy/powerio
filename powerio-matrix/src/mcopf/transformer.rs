@@ -7,7 +7,7 @@ use num_complex::Complex64;
 use powerio_dist::DistWindingConn;
 use powerio_dist::transformer::{
     TransformerLeakageBase, TransformerMagnetizing, WindingNeutralGrounding,
-    calc_coil_shunt_primitive, calc_coil_voltage, calc_reduced_leakage, calc_regulator_series_ohms,
+    calc_coil_shunt_primitive, calc_coil_voltage, calc_reduced_leakage,
     calc_transformer_leakage_impedances, calc_transformer_magnetizing, calc_winding_connection,
     calc_winding_impedance_base, calc_winding_neutral_grounding, calc_winding_phase_count,
     is_transformer_regulator, transformer_extra_number,
@@ -267,7 +267,6 @@ pub(super) fn prepare(
             }
         }
         core_shunts(&profile, &tx, shunts);
-        prepare_tap(&profile, &noms, &mut tx)?;
         out.push(tx);
     }
     Ok(out)
@@ -302,6 +301,7 @@ fn core_shunts(
 fn prepare_tap(
     profile: &TransformerProfile<'_>,
     noms: &[f64],
+    leakage: &[Vec<Complex64>],
     tx: &mut McOpfTransformer,
 ) -> Result<()> {
     let TransformerProfile {
@@ -365,7 +365,7 @@ fn prepare_tap(
         tx.tap_inverse = regulator;
         let [a, b] = [tx.calc_tap_multiplier(lo), tx.calc_tap_multiplier(hi)];
         tx.tap_bounds = Some([a.min(b), a.max(b)]);
-        tap_equations(profile, noms, tx)?;
+        tap_equations(regulator.then(|| leakage[0][1]), noms, tx);
     }
     Ok(())
 }
@@ -683,6 +683,8 @@ fn leakage_descriptor(
             tx.equations.push(row);
         }
     }
+    // Keep the same physical leakage in the fixed and variable tap rows.
+    prepare_tap(profile, noms, &per_unit, &mut tx)?;
     Ok(tx)
 }
 
@@ -920,30 +922,21 @@ fn terminal_current_ratings(
     Ok((imax, neutral_cap))
 }
 
-fn tap_equations(
-    profile: &TransformerProfile<'_>,
-    noms: &[f64],
-    tx: &mut McOpfTransformer,
-) -> Result<()> {
-    let TransformerProfile {
-        t, regulator, zb, ..
-    } = *profile;
-    if regulator {
-        let [r_from, x_from, r_to, x_to] =
-            calc_regulator_series_ohms(t).map_err(|error| invalid(&t.name, error))?;
+fn tap_equations(regulator_leakage: Option<Complex64>, noms: &[f64], tx: &mut McOpfTransformer) {
+    if let Some(z) = regulator_leakage {
         let ratio = noms[0] / noms[1];
         let mut balance = McOpfComplexRow::default();
         balance.current.push((1, [1.0, 0.0]));
         let mut dynamic_balance = McOpfComplexRow::default();
         dynamic_balance.current.push((0, [ratio, 0.0]));
+        // The series impedance is the sum of the two stated sides on the
+        // source winding current, so it does not move with the tap; only
+        // the regulated voltage carries the ratio.
         let mut drop = McOpfComplexRow::default();
         add_voltage(&mut drop, &tx.coils[0], 1.0);
-        drop.current.push((0, [-r_from / zb, -x_from / zb]));
+        drop.current.push((0, [-z.re, -z.im]));
         let mut dynamic_drop = McOpfComplexRow::default();
         add_voltage(&mut dynamic_drop, &tx.coils[1], -ratio);
-        dynamic_drop
-            .current
-            .push((1, [ratio * r_to / zb, ratio * x_to / zb]));
         tx.equations = vec![balance, drop];
         tx.tap_equations = vec![dynamic_balance, dynamic_drop];
     } else {
@@ -959,7 +952,6 @@ fn tap_equations(
             tx.tap_equations.push(dynamic);
         }
     }
-    Ok(())
 }
 
 /// Transformer extras the preparation interprets.

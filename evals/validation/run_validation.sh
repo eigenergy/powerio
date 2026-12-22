@@ -143,6 +143,7 @@ echo "=== PowerModels + ExaPowerIO comparisons ==="
 # 4b. pandapower JSON converter output loaded by pandapower itself.
 echo "=== pandapower (parse + Y_bus) ==="
 "$PY" evals/validation/validate_pandapower.py "${MCASES[@]}" || true
+run "pandapower directional dcline" "$PY" evals/validation/validate_pandapower_dcline.py
 echo "=== pandapower JSON converter ==="
 "$PY" evals/validation/validate_pandapower_converter.py "${MCASES[@]}" || true
 run "pandapower bus roles" "$PY" evals/validation/validate_bus_controls.py
