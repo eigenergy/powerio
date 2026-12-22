@@ -1110,6 +1110,60 @@ mod tests {
     }
 
     #[test]
+    fn an_angle_datum_can_be_separate_from_the_source_on_a_supplied_island() {
+        let source = lone_generator_less_reference();
+        let reference = source.calc_islands().islands[0].references.clone();
+        assert_eq!(reference.len(), 1);
+        for policy in [
+            IslandReferencePolicy::Stated,
+            IslandReferencePolicy::DesignateMissing,
+        ] {
+            let mut net = source.clone();
+            let report = net.assign_island_references(policy);
+            assert_eq!(report.partition.islands[0].references, reference);
+            assert_eq!(report.demoted.len(), 0);
+            let view = crate::IndexedNetwork::new(&net);
+            view.check_reference_coverage().unwrap();
+            assert!(
+                net.generators()
+                    .iter()
+                    .all(|g| !g.in_service || g.bus != reference[0])
+            );
+        }
+        for policy in [
+            IslandReferencePolicy::PerIsland,
+            IslandReferencePolicy::DesignateMissingSupplied,
+        ] {
+            let mut net = source.clone();
+            let report = net.assign_island_references(policy);
+            assert_eq!(report.demoted, reference);
+            assert_eq!(report.designated.len(), 1);
+            assert!(
+                net.generators()
+                    .iter()
+                    .any(|g| g.in_service && g.bus == report.designated[0])
+            );
+            assert_eq!(report.partition.islands[0].references, report.designated);
+        }
+    }
+
+    #[test]
+    fn normalization_demotes_an_angle_only_reference_under_every_policy() {
+        let source = lone_generator_less_reference();
+        for policy in [
+            IslandReferencePolicy::Stated,
+            IslandReferencePolicy::DesignateMissing,
+            IslandReferencePolicy::DesignateMissingSupplied,
+            IslandReferencePolicy::PerIsland,
+        ] {
+            let settings = NormalizeSettings::default().with_island_references(policy);
+            let (normalized, _) = source.to_normalized_with(&settings).unwrap();
+            assert_eq!(kind(&normalized.network, 1), BusType::Pq);
+            assert_eq!(kind(&normalized.network, 4), BusType::Ref);
+        }
+    }
+
+    #[test]
     fn a_lone_generator_less_reference_yields_to_the_largest_generator() {
         let mut net = lone_generator_less_reference();
         let island = &net.calc_islands().islands[0];

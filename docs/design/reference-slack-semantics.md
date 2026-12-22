@@ -36,9 +36,10 @@ do not all encode the two roles the same way.
 - All three non-default assignment policies de-energize islands with no
   in-service generator. A reference-only island is therefore retained under
   `Stated`, but de-energized under the other policies.
-- Normalization keeps stated references under `Stated`,
-  `DesignateMissing`, and `DesignateMissingSupplied`; `PerIsland`
-  applies its generator-backed one-reference-per-island rule.
+- Normalization first demotes references without an online generator.
+  Under `Stated`, `DesignateMissing` and `DesignateMissingSupplied` it
+  then designates a reference only if none survives network-wide.
+  `PerIsland` applies its generator-backed rule to each supplied island.
 - `Island::is_supplied()` reports whether the island has an in-service
   generator; it is not a test for whether a reference bus is designated.
 
@@ -66,10 +67,8 @@ the current public model already carries all of these properties.
   It must not be an implicit consequence of parsing or merely discovering
   that an island lacks a balancing participant.
 
-The existing `Stated`, `DesignateMissing`, `DesignateMissingSupplied`,
-and `PerIsland` assignment policies retain their documented, distinct
-normalization semantics. They are reference-assignment policies, not a
-replacement for the proposed equipment-level balancing-participation model.
+The four reference-assignment policies remain available. Equipment
+participation requires its own data even after selecting a policy.
 
 ## Projection rule
 
