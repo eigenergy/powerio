@@ -29,7 +29,7 @@
 use std::ffi::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use powerio::{
     BalancedNetwork, Destination, Diagnostic, EmitResult, EmittedOutput, PioScenarioSet,
@@ -4301,9 +4301,37 @@ enum BalancedNetworkProjection {
     AcScucSolution,
 }
 
+// The C ABI lends slices for as long as the network handle lives. On a
+// normalized input, keep only requested costs in that same owner. Later
+// lookups (including through retained handles) reuse the original slice.
+#[derive(Default)]
+struct CostViews(OnceLock<Box<[OnceLock<Vec<f64>>]>>);
+
+impl CostViews {
+    fn coefficients(
+        &self,
+        network: &BalancedNetwork,
+        count: usize,
+        index: usize,
+        cost: &powerio_tx::GenCost,
+    ) -> PioF64View {
+        if !network.is_normalized() {
+            return PioF64View::new(&cost.coeffs);
+        }
+        let slots = self
+            .0
+            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+        let coefficients =
+            slots[index].get_or_init(|| network.physical_cost_coefficients(cost).into_owned());
+        PioF64View::new(coefficients)
+    }
+}
+
 struct BalancedNetworkInner {
     value: ValueInner,
     projection: BalancedNetworkProjection,
+    generator_costs: CostViews,
+    hvdc_costs: CostViews,
 }
 
 impl BalancedNetworkInner {
@@ -6062,13 +6090,10 @@ pub unsafe extern "C" fn pio_value_balanced_network(
                     "the value is not powerio.BalancedNetwork",
                 ));
             }
-            Ok(PioBalancedNetwork::new_raw(BalancedNetworkInner {
-                value: ValueInner {
-                    owner: Arc::clone(&value.owner),
-                    steps: value.steps.clone(),
-                },
-                projection: BalancedNetworkProjection::Direct,
-            }))
+            Ok(make_balanced_network_view(
+                value,
+                BalancedNetworkProjection::Direct,
+            ))
         })
     }
 }
@@ -6751,6 +6776,8 @@ fn make_balanced_network_view(
             steps: value.steps.clone(),
         },
         projection,
+        generator_costs: CostViews::default(),
+        hvdc_costs: CostViews::default(),
     })
 }
 
@@ -8850,6 +8877,7 @@ fn transformer_control_mode_name(mode: powerio_tx::TransformerControlMode) -> &'
 }
 
 fn transformer_control_view(
+    network: &BalancedNetwork,
     value: Option<&powerio_tx::TransformerControl>,
 ) -> (PioTransformerControlView, bool) {
     let empty_terminal = terminal_reference_view(None).0;
@@ -8875,6 +8903,25 @@ fn transformer_control_view(
             false,
         ),
         |control| {
+            use powerio_tx::TransformerControlMode::{
+                ActiveFlow, AsymmetricActiveFlow, ReactiveFlow,
+            };
+            let phase_control = matches!(control.mode, ActiveFlow | AsymmetricActiveFlow);
+            let power_band = phase_control || matches!(control.mode, ReactiveFlow);
+            let tap = |v| {
+                if phase_control {
+                    network.angle_degrees(v)
+                } else {
+                    v
+                }
+            };
+            let band = |v| {
+                if power_band {
+                    network.physical_power(v)
+                } else {
+                    v
+                }
+            };
             let (regulating_terminal, has_regulating_terminal) =
                 terminal_reference_view(control.regulating_terminal.as_ref());
             (
@@ -8886,13 +8933,14 @@ fn transformer_control_view(
                     controlled_bus_on_winding_side: control.controlled_bus_on_winding_side,
                     regulating_terminal,
                     has_regulating_terminal,
-                    tap_min: control.tap_min,
-                    tap_max: control.tap_max,
-                    band_min: control.band_min,
-                    band_max: control.band_max,
+                    tap_min: tap(control.tap_min),
+                    tap_max: tap(control.tap_max),
+                    band_min: band(control.band_min),
+                    band_max: band(control.band_max),
                     tap_position_count: control.ntp,
                     mva_base: control.mva_base,
-                    winding_connection_angle: control.winding_connection_angle.unwrap_or(0.0),
+                    winding_connection_angle: network
+                        .angle_degrees(control.winding_connection_angle.unwrap_or(0.0)),
                     has_winding_connection_angle: control.winding_connection_angle.is_some(),
                 },
                 true,
@@ -13613,14 +13661,25 @@ pub unsafe extern "C" fn pio_balanced_network_expand_transformers_3w(
 unsafe fn require_balanced_network<'a>(
     network: *const PioBalancedNetwork,
 ) -> Result<&'a BalancedNetwork, *mut PioError> {
-    unsafe { PioBalancedNetwork::get(network) }
-        .and_then(BalancedNetworkInner::network)
+    unsafe { require_balanced_view(network) }.map(|(_, net)| net)
+}
+
+unsafe fn require_balanced_view<'a>(
+    network: *const PioBalancedNetwork,
+) -> Result<(&'a BalancedNetworkInner, &'a BalancedNetwork), *mut PioError> {
+    let (owner, net) = unsafe { PioBalancedNetwork::get(network) }
+        .and_then(|owner| Some((owner, owner.network()?)))
         .ok_or_else(|| {
             boundary_error(
                 &codes::BIND_CAPI_NULL_HANDLE,
                 "PioBalancedNetwork must not be NULL",
             )
-        })
+        })?;
+    if net.is_normalized() {
+        net.check_base_mva()
+            .map_err(|failure| error_from_tx(&failure))?;
+    }
+    Ok((owner, net))
 }
 
 unsafe fn require_output<'a, T>(
@@ -13746,11 +13805,14 @@ fn balanced_geo_view(geo: Option<&powerio_tx::GeoMeta>) -> PioBalancedGeoView {
     }
 }
 
-fn load_voltage_model_view(load: &powerio_tx::Load) -> PioBalancedLoadVoltageModelView {
+fn load_voltage_model_view(
+    network: &BalancedNetwork,
+    load: &powerio_tx::Load,
+) -> PioBalancedLoadVoltageModelView {
     let mut view = PioBalancedLoadVoltageModelView {
         kind: PioStringView::new("constant_power"),
-        p_constant_power_mw: load.p,
-        q_constant_power_mvar: load.q,
+        p_constant_power_mw: network.physical_power(load.p),
+        q_constant_power_mvar: network.physical_power(load.q),
         p_constant_current_mw: 0.0,
         q_constant_current_mvar: 0.0,
         p_constant_impedance_mw: 0.0,
@@ -13780,12 +13842,12 @@ fn load_voltage_model_view(load: &powerio_tx::Load) -> PioBalancedLoadVoltageMod
             scaling,
         }) => {
             view.kind = PioStringView::new("zip");
-            view.p_constant_power_mw = *p_constant_power;
-            view.q_constant_power_mvar = *q_constant_power;
-            view.p_constant_current_mw = *p_constant_current;
-            view.q_constant_current_mvar = *q_constant_current;
-            view.p_constant_impedance_mw = *p_constant_impedance;
-            view.q_constant_impedance_mvar = *q_constant_impedance;
+            view.p_constant_power_mw = network.physical_power(*p_constant_power);
+            view.q_constant_power_mvar = network.physical_power(*q_constant_power);
+            view.p_constant_current_mw = network.physical_power(*p_constant_current);
+            view.q_constant_current_mvar = network.physical_power(*q_constant_current);
+            view.p_constant_impedance_mw = network.physical_power(*p_constant_impedance);
+            view.q_constant_impedance_mvar = network.physical_power(*q_constant_impedance);
             if let Some(value) = v_nom {
                 view.nominal_voltage_pu = *value;
                 view.has_nominal_voltage = true;
@@ -13809,8 +13871,8 @@ fn load_voltage_model_view(load: &powerio_tx::Load) -> PioBalancedLoadVoltageMod
             view.kind = PioStringView::new("exponential");
             view.p_constant_power_mw = 0.0;
             view.q_constant_power_mvar = 0.0;
-            view.exponential_p_mw = *p;
-            view.exponential_q_mvar = *q;
+            view.exponential_p_mw = network.physical_power(*p);
+            view.exponential_q_mvar = network.physical_power(*q);
             view.gamma_p = *gamma_p;
             view.gamma_q = *gamma_q;
             if let Some(value) = v_nom {
@@ -13949,7 +14011,7 @@ pub unsafe extern "C" fn pio_balanced_network_bus_at(
                 id: bus.id.0,
                 bus_type: PioStringView::new(bus.kind.as_str()),
                 vm_pu: bus.vm,
-                va_degrees: bus.va,
+                va_degrees: network.angle_degrees(bus.va),
                 base_kv: bus.base_kv,
                 vmax_pu: bus.vmax,
                 vmin_pu: bus.vmin,
@@ -13994,10 +14056,10 @@ pub unsafe extern "C" fn pio_balanced_network_load_at(
                 component_id,
                 has_component_id,
                 bus_id: load.bus.0,
-                p_mw: load.p,
-                q_mvar: load.q,
+                p_mw: network.physical_power(load.p),
+                q_mvar: network.physical_power(load.q),
                 in_service: load.in_service,
-                voltage_model: load_voltage_model_view(load),
+                voltage_model: load_voltage_model_view(network, load),
             };
             Ok(true)
         })
@@ -14031,8 +14093,8 @@ pub unsafe extern "C" fn pio_balanced_network_shunt_at(
                 component_id,
                 has_component_id,
                 bus_id: shunt.bus.0,
-                conductance_mw: shunt.g,
-                susceptance_mvar: shunt.b,
+                conductance_mw: network.physical_power(shunt.g),
+                susceptance_mvar: network.physical_power(shunt.b),
                 in_service: shunt.in_service,
                 section_count: shunt.section_count.unwrap_or(0),
                 has_section_count: shunt.section_count.is_some(),
@@ -14089,8 +14151,8 @@ pub unsafe extern "C" fn pio_balanced_network_shunt_block_at(
                 })?;
             *require_output(output, "output")? = PioShuntBlockView {
                 steps: block.steps,
-                conductance_mw: block.g,
-                susceptance_mvar: block.b,
+                conductance_mw: network.physical_power(block.g),
+                susceptance_mvar: network.physical_power(block.b),
             };
             Ok(true)
         })
@@ -14137,8 +14199,8 @@ pub unsafe extern "C" fn pio_balanced_network_static_var_compensator_at(
                 regulating: svc.regulating,
                 regulating_terminal,
                 has_regulating_terminal,
-                active_power_mw: svc.p,
-                reactive_power_mvar: svc.q,
+                active_power_mw: network.physical_power(svc.p),
+                reactive_power_mvar: network.physical_power(svc.q),
                 in_service: svc.in_service,
             };
             Ok(true)
@@ -14171,7 +14233,7 @@ pub unsafe extern "C" fn pio_balanced_network_branch_at(
             let (name, has_name) = optional_string_view(branch.name.as_deref());
             let charging = branch.calc_terminal_charging();
             let current = branch.current_ratings;
-            let (control, has_control) = transformer_control_view(branch.control.as_ref());
+            let (control, has_control) = transformer_control_view(network, branch.control.as_ref());
             *output = PioBalancedBranchView {
                 component_id,
                 has_component_id,
@@ -14187,9 +14249,9 @@ pub unsafe extern "C" fn pio_balanced_network_branch_at(
                 from_susceptance_pu: charging.b_fr,
                 to_conductance_pu: charging.g_to,
                 to_susceptance_pu: charging.b_to,
-                rate_a_mva: branch.rate_a,
-                rate_b_mva: branch.rate_b,
-                rate_c_mva: branch.rate_c,
+                rate_a_mva: network.physical_power(branch.rate_a),
+                rate_b_mva: network.physical_power(branch.rate_b),
+                rate_c_mva: network.physical_power(branch.rate_c),
                 additional_rating_count: branch.rating_sets.len(),
                 has_current_ratings: current.is_some(),
                 current_rating_a: current.map_or(0.0, |rating| rating.c_rating_a),
@@ -14197,10 +14259,10 @@ pub unsafe extern "C" fn pio_balanced_network_branch_at(
                 current_rating_c: current.map_or(0.0, |rating| rating.c_rating_c),
                 tap_ratio: branch.tap,
                 effective_tap_ratio: branch.calc_effective_tap(),
-                phase_shift_degrees: branch.shift,
+                phase_shift_degrees: network.angle_degrees(branch.shift),
                 in_service: branch.in_service,
-                angle_min_degrees: branch.angmin,
-                angle_max_degrees: branch.angmax,
+                angle_min_degrees: network.angle_degrees(branch.angmin),
+                angle_max_degrees: network.angle_degrees(branch.angmax),
                 control,
                 has_control,
                 route_point_count: branch.route.as_ref().map_or(0, Vec::len),
@@ -14281,7 +14343,7 @@ pub unsafe extern "C" fn pio_balanced_network_branch_rating_at(
             })?;
             *require_output(output, "output")? = PioBranchRatingView {
                 name: PioStringView::new(&rating.name),
-                rate_mva: rating.rate_mva,
+                rate_mva: network.physical_power(rating.rate_mva),
             };
             Ok(true)
         })
@@ -14348,7 +14410,7 @@ pub unsafe extern "C" fn pio_balanced_network_generator_at(
 ) -> bool {
     unsafe {
         entry(error, false, || {
-            let network = require_balanced_network(network)?;
+            let (owner, network) = require_balanced_view(network)?;
             let generator = network.generators().get(index).ok_or_else(|| {
                 boundary_error(
                     &codes::BIND_CAPI_INDEX_OUT_OF_RANGE,
@@ -14369,12 +14431,12 @@ pub unsafe extern "C" fn pio_balanced_network_generator_at(
                 energy_source: PioStringView::new(generator_energy_source_name(
                     generator.energy_source,
                 )),
-                active_power_mw: generator.pg,
-                reactive_power_mvar: generator.qg,
-                active_power_max_mw: generator.pmax,
-                active_power_min_mw: generator.pmin,
-                reactive_power_max_mvar: generator.qmax,
-                reactive_power_min_mvar: generator.qmin,
+                active_power_mw: network.physical_power(generator.pg),
+                reactive_power_mvar: network.physical_power(generator.qg),
+                active_power_max_mw: network.physical_power(generator.pmax),
+                active_power_min_mw: network.physical_power(generator.pmin),
+                reactive_power_max_mvar: network.physical_power(generator.qmax),
+                reactive_power_min_mvar: network.physical_power(generator.qmin),
                 voltage_setpoint_pu: generator.vg,
                 machine_base_mva: generator.mbase,
                 in_service: generator.in_service,
@@ -14392,7 +14454,12 @@ pub unsafe extern "C" fn pio_balanced_network_generator_at(
                         startup: cost.startup,
                         shutdown: cost.shutdown,
                         ncost: cost.ncost,
-                        coefficients: PioF64View::new(&cost.coeffs),
+                        coefficients: owner.generator_costs.coefficients(
+                            network,
+                            network.generators().len(),
+                            index,
+                            cost,
+                        ),
                     },
                 ),
                 regulated_bus_id: generator.regulated_bus.map_or(0, |bus| bus.0),
@@ -14438,12 +14505,7 @@ pub unsafe extern "C" fn pio_balanced_network_generator_capability_at(
                         format!("generator capability index {capability_index} is out of range"),
                     )
                 })?;
-            let value = *generator.caps.get(capability_index).ok_or_else(|| {
-                boundary_error(
-                    &codes::BIND_CAPI_INDEX_OUT_OF_RANGE,
-                    "generator capability index is out of range",
-                )
-            })?;
+            let value = network.physical_generator_capability(generator, capability_index);
             *require_output(output, "output")? = PioGeneratorCapabilityView {
                 name: PioStringView::new(name),
                 value: value.unwrap_or(0.0),
@@ -14484,21 +14546,21 @@ pub unsafe extern "C" fn pio_balanced_network_storage_at(
                 bus_id: storage.bus.0,
                 active_power_mw: storage.ps,
                 reactive_power_mvar: storage.qs,
-                energy_mwh: storage.energy,
-                energy_rating_mwh: storage.energy_rating,
-                charge_rating_mw: storage.charge_rating,
-                discharge_rating_mw: storage.discharge_rating,
+                energy_mwh: network.physical_power(storage.energy),
+                energy_rating_mwh: network.physical_power(storage.energy_rating),
+                charge_rating_mw: network.physical_power(storage.charge_rating),
+                discharge_rating_mw: network.physical_power(storage.discharge_rating),
                 charge_efficiency: storage.charge_efficiency,
                 discharge_efficiency: storage.discharge_efficiency,
-                thermal_rating_mva: storage.thermal_rating,
+                thermal_rating_mva: network.physical_power(storage.thermal_rating),
                 current_rating: storage.current_rating.unwrap_or(0.0),
                 has_current_rating: storage.current_rating.is_some(),
-                reactive_power_min_mvar: storage.qmin,
-                reactive_power_max_mvar: storage.qmax,
+                reactive_power_min_mvar: network.physical_power(storage.qmin),
+                reactive_power_max_mvar: network.physical_power(storage.qmax),
                 resistance_pu: storage.r,
                 reactance_pu: storage.x,
-                active_power_loss_mw: storage.p_loss,
-                reactive_power_loss_mvar: storage.q_loss,
+                active_power_loss_mw: network.physical_power(storage.p_loss),
+                reactive_power_loss_mvar: network.physical_power(storage.q_loss),
                 in_service: storage.in_service,
                 active_power_control,
                 has_active_power_control,
@@ -14535,17 +14597,17 @@ pub unsafe extern "C" fn pio_balanced_network_switch_at(
                 from_bus_id: switch.from.0,
                 to_bus_id: switch.to.0,
                 closed: switch.closed,
-                thermal_rating_mva: switch.thermal_rating.unwrap_or(0.0),
+                thermal_rating_mva: network.physical_power(switch.thermal_rating.unwrap_or(0.0)),
                 has_thermal_rating: switch.thermal_rating.is_some(),
                 current_rating_a: switch.current_rating.unwrap_or(0.0),
                 has_current_rating: switch.current_rating.is_some(),
-                from_active_power_mw: switch.pf.unwrap_or(0.0),
+                from_active_power_mw: network.physical_power(switch.pf.unwrap_or(0.0)),
                 has_from_active_power: switch.pf.is_some(),
-                from_reactive_power_mvar: switch.qf.unwrap_or(0.0),
+                from_reactive_power_mvar: network.physical_power(switch.qf.unwrap_or(0.0)),
                 has_from_reactive_power: switch.qf.is_some(),
-                to_active_power_mw: switch.pt.unwrap_or(0.0),
+                to_active_power_mw: network.physical_power(switch.pt.unwrap_or(0.0)),
                 has_to_active_power: switch.pt.is_some(),
-                to_reactive_power_mvar: switch.qt.unwrap_or(0.0),
+                to_reactive_power_mvar: network.physical_power(switch.qt.unwrap_or(0.0)),
                 has_to_reactive_power: switch.qt.is_some(),
             };
             Ok(true)
@@ -14566,7 +14628,7 @@ pub unsafe extern "C" fn pio_balanced_network_hvdc_at(
 ) -> bool {
     unsafe {
         entry(error, false, || {
-            let network = require_balanced_network(network)?;
+            let (owner, network) = require_balanced_view(network)?;
             let hvdc = network.hvdc().get(index).ok_or_else(|| {
                 boundary_error(
                     &codes::BIND_CAPI_INDEX_OUT_OF_RANGE,
@@ -14588,19 +14650,19 @@ pub unsafe extern "C" fn pio_balanced_network_hvdc_at(
                 from_bus_id: hvdc.from.0,
                 to_bus_id: hvdc.to.0,
                 in_service: hvdc.in_service,
-                from_active_power_mw: hvdc.pf,
-                to_active_power_mw: hvdc.pt,
-                from_reactive_power_mvar: hvdc.qf,
-                to_reactive_power_mvar: hvdc.qt,
+                from_active_power_mw: network.physical_power(hvdc.pf),
+                to_active_power_mw: network.physical_power(hvdc.pt),
+                from_reactive_power_mvar: network.physical_power(hvdc.qf),
+                to_reactive_power_mvar: network.physical_power(hvdc.qt),
                 from_voltage_pu: hvdc.vf,
                 to_voltage_pu: hvdc.vt,
                 minimum_active_power_mw: hvdc.pmin,
                 maximum_active_power_mw: hvdc.pmax,
-                minimum_from_reactive_power_mvar: hvdc.qminf,
-                maximum_from_reactive_power_mvar: hvdc.qmaxf,
-                minimum_to_reactive_power_mvar: hvdc.qmint,
-                maximum_to_reactive_power_mvar: hvdc.qmaxt,
-                constant_loss_mw: hvdc.loss0,
+                minimum_from_reactive_power_mvar: network.physical_power(hvdc.qminf),
+                maximum_from_reactive_power_mvar: network.physical_power(hvdc.qmaxf),
+                minimum_to_reactive_power_mvar: network.physical_power(hvdc.qmint),
+                maximum_to_reactive_power_mvar: network.physical_power(hvdc.qmaxt),
+                constant_loss_mw: network.physical_power(hvdc.loss0),
                 proportional_loss: hvdc.loss1,
                 resistance_ohm: hvdc.resistance_ohm.unwrap_or(0.0),
                 has_resistance: hvdc.resistance_ohm.is_some(),
@@ -14625,7 +14687,12 @@ pub unsafe extern "C" fn pio_balanced_network_hvdc_at(
                         startup: cost.startup,
                         shutdown: cost.shutdown,
                         ncost: cost.ncost,
-                        coefficients: PioF64View::new(&cost.coeffs),
+                        coefficients: owner.hvdc_costs.coefficients(
+                            network,
+                            network.hvdc().len(),
+                            index,
+                            cost,
+                        ),
                     },
                 ),
                 has_cost: cost.is_some(),
@@ -14665,7 +14732,7 @@ pub unsafe extern "C" fn pio_balanced_network_three_winding_transformer_at(
                 winding_count: transformer.windings.len(),
                 impedance_count: transformer.z.len(),
                 star_voltage_magnitude_pu: transformer.star_vm,
-                star_voltage_angle_degrees: transformer.star_va,
+                star_voltage_angle_degrees: network.angle_degrees(transformer.star_va),
                 magnetizing_conductance_pu: transformer.mag_g,
                 magnetizing_susceptance_pu: transformer.mag_b,
                 in_service: transformer.in_service,
@@ -14718,15 +14785,16 @@ pub unsafe extern "C" fn pio_balanced_network_three_winding_transformer_winding_
                     format!("winding index {winding_index} is out of range"),
                 )
             })?;
-            let (control, has_control) = transformer_control_view(winding.control.as_ref());
+            let (control, has_control) =
+                transformer_control_view(network, winding.control.as_ref());
             *require_output(output, "output")? = PioThreeWindingTransformerWindingView {
                 bus_id: winding.bus.0,
                 tap_ratio: winding.tap,
-                phase_shift_degrees: winding.shift,
+                phase_shift_degrees: network.angle_degrees(winding.shift),
                 nominal_voltage_kv: winding.nominal_kv,
-                rating_a_mva: winding.rate_a,
-                rating_b_mva: winding.rate_b,
-                rating_c_mva: winding.rate_c,
+                rating_a_mva: network.physical_power(winding.rate_a),
+                rating_b_mva: network.physical_power(winding.rate_b),
+                rating_c_mva: network.physical_power(winding.rate_c),
                 control,
                 has_control,
             };
@@ -23105,6 +23173,143 @@ mod tests {
             pio_error_release(error);
 
             pio_balanced_network_release(network);
+        }
+    }
+
+    #[test]
+    fn normalized_network_views_keep_physical_units_and_borrowed_costs() {
+        use powerio_tx::{
+            BusId, GenCost, Hvdc, Storage, TransformerControl, TransformerControlMode,
+        };
+        unsafe {
+            let mut raw = case9_network();
+            raw.buses_mut()[0].va = 30.0;
+            let branch = &mut raw.branches_mut()[0];
+            branch.shift = 17.0;
+            branch
+                .rating_sets
+                .push(powerio_tx::BranchRatingSet::new("summer", 179.0));
+            let mut reg = TransformerControl::new(TransformerControlMode::ActiveFlow);
+            reg.tap_min = -10.0;
+            reg.band_max = 72.0;
+            reg.winding_connection_angle = Some(30.0);
+            branch.control = Some(reg);
+            raw.generators_mut()[0].caps[6] = Some(21.0);
+            raw.generators_mut()[0].caps[10] = Some(0.4);
+            let mut storage = Storage::new(BusId(2));
+            storage.ps = 7.0;
+            storage.energy = 33.0;
+            storage.energy_rating = 100.0;
+            raw.storage_mut().push(storage);
+            let mut link = Hvdc::new(BusId(1), BusId(2));
+            link.pf = 19.0;
+            link.pmax = 50.0;
+            link.loss0 = 2.0;
+            link.cost = Some(GenCost::new(1, 0.0, 0.0, vec![0.0, 7.0, 50.0, 11.0]));
+            raw.hvdc_mut().push(link);
+            let mut shunt = powerio_tx::Shunt::new(BusId(2), 1.2, 2.5);
+            shunt.control = Some(powerio_tx::SwitchedShuntControl::new(
+                powerio_tx::SwitchedShuntMode::Discrete,
+                1.05,
+                0.95,
+                vec![powerio_tx::ShuntBlock::with_admittance(4, 0.25, 0.5)],
+            ));
+            raw.shunts_mut().push(shunt);
+            let mut svc = powerio_tx::StaticVarCompensator::new(BusId(3), -0.02, 0.04);
+            svc.q = -4.0;
+            svc.reactive_power_setpoint_mvar = 2.0;
+            raw.static_var_compensators_mut().push(svc);
+            let mut switch = powerio_tx::Switch::new(BusId(1), BusId(2), false);
+            switch.thermal_rating = Some(300.0);
+            switch.current_rating = Some(400.0);
+            raw.switches_mut().push(switch);
+            let mut transformer = powerio_tx::Transformer3W::new(
+                [1, 2, 3].map(|id| powerio_tx::Winding::new(BusId(id))),
+                [powerio_tx::Impedance::new(0.01, 0.09, 100.0); 3],
+            );
+            transformer.star_va = -9.0;
+            transformer.windings[1].shift = 15.0;
+            transformer.windings[1].rate_a = 120.0;
+            raw.transformers_3w_mut().push(transformer);
+            let normalized = raw.to_normalized().unwrap();
+
+            for net in [raw, normalized] {
+                let module = module_handle(powerio::PioModule::new(PioValue::from(net)));
+                let handle = balanced_network_of(module);
+                pio_module_release(module);
+                let mut err = std::ptr::null_mut();
+                macro_rules! read {
+                    ($fn:ident, $($i:expr),+) => {{
+                        let mut out = std::mem::MaybeUninit::uninit();
+                        assert!($fn(handle, $($i,)+ out.as_mut_ptr(), &mut err), "{}", error_text(err));
+                        out.assume_init()
+                    }};
+                }
+                let check = |v: f64, expected: f64| {
+                    assert!((v - expected).abs() < 1e-12, "{v} vs {expected}");
+                };
+                check(read!(pio_balanced_network_bus_at, 0).va_degrees, 30.0);
+                let load = read!(pio_balanced_network_load_at, 0);
+                check(load.p_mw, 90.0);
+                check(load.voltage_model.q_constant_power_mvar, 30.0);
+                let shunt = read!(pio_balanced_network_shunt_at, 0);
+                check(shunt.conductance_mw, 1.2);
+                check(shunt.susceptance_mvar, 2.5);
+                check(
+                    read!(pio_balanced_network_shunt_block_at, 0, 0).susceptance_mvar,
+                    0.5,
+                );
+                let svc = read!(pio_balanced_network_static_var_compensator_at, 0);
+                check(svc.reactive_power_mvar, -4.0);
+                check(svc.reactive_power_setpoint_mvar, 2.0);
+                let switch = read!(pio_balanced_network_switch_at, 0);
+                check(switch.thermal_rating_mva, 300.0);
+                check(switch.current_rating_a, 400.0);
+                let transformer = read!(pio_balanced_network_three_winding_transformer_at, 0);
+                check(transformer.star_voltage_angle_degrees, -9.0);
+                let winding = read!(
+                    pio_balanced_network_three_winding_transformer_winding_at,
+                    0,
+                    1
+                );
+                check(winding.phase_shift_degrees, 15.0);
+                check(winding.rating_a_mva, 120.0);
+                let b = read!(pio_balanced_network_branch_at, 0);
+                check(b.phase_shift_degrees, 17.0);
+                check(b.reactance_pu, 0.0576);
+                check(b.rate_a_mva, 250.0);
+                check(b.control.tap_min, -10.0);
+                check(b.control.band_max, 72.0);
+                check(b.control.winding_connection_angle, 30.0);
+                check(
+                    read!(pio_balanced_network_branch_rating_at, 0, 0).rate_mva,
+                    179.0,
+                );
+                let storage = read!(pio_balanced_network_storage_at, 0);
+                check(storage.active_power_mw, 7.0);
+                check(storage.energy_mwh, 33.0);
+                let g = read!(pio_balanced_network_generator_at, 0);
+                check(g.active_power_mw, 72.3);
+                check(
+                    read!(pio_balanced_network_generator_capability_at, 0, 6).value,
+                    21.0,
+                );
+                check(
+                    read!(pio_balanced_network_generator_capability_at, 0, 10).value,
+                    0.4,
+                );
+                let h = read!(pio_balanced_network_hvdc_at, 0);
+                check(h.from_active_power_mw, 19.0);
+                check(h.maximum_active_power_mw, 50.0);
+                check(h.constant_loss_mw, 2.0);
+                let g_again = read!(pio_balanced_network_generator_at, 0);
+                assert_eq!(g.cost.coefficients.data, g_again.cost.coefficients.data);
+                let kept = pio_balanced_network_retain(handle);
+                pio_balanced_network_release(handle);
+                assert_eq!(doubles(g.cost.coefficients), [0.11, 5.0, 150.0]);
+                assert_eq!(doubles(h.cost.coefficients), [0.0, 7.0, 50.0, 11.0]);
+                pio_balanced_network_release(kept);
+            }
         }
     }
 

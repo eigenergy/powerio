@@ -29,6 +29,13 @@ ordinary floating-point numbers: zero is a zero bound and positive infinity
 means no bound. Neither changes branch status. Readers and writers translate
 formats such as MATPOWER, whose file value zero means no bound.
 
+Fresh exchange writers convert normalized powers and angles back to the
+units the target expects. On a 100 MVA base, editing a normalized load from
+0.90 to 1.07 pu writes 107 MW. Repeating normalization leaves the units
+unchanged. PowerIO IR keeps the normalized representation. Equipment removed
+during normalization stays absent. A unity tap can no longer distinguish a
+line from a transformer, so affected writers report ambiguous labels.
+
 Sources that describe more than the balanced calculation view, such as XIIDM,
 CGMES, and PSS/E RAW 35, also fill in the detailed connectivity: substations,
 voltage levels, connectivity nodes, terminals, switches, operational limit
