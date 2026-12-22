@@ -32,6 +32,9 @@
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 
+- XIIDM and JIIDM element maps identify the emitted bus, line, transformer
+  and generator rows and report missing or ambiguous matches (#954).
+
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
