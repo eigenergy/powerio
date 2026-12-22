@@ -709,3 +709,35 @@ fn an_energy_source_edit_between_renewables_replaces_the_retained_prime_mover() 
         );
     }
 }
+
+#[test]
+fn a_distinct_slack_role_survives_replay_and_its_projection_is_reported() {
+    for version in 0..=4 {
+        let mut doc = document(&network(), version);
+        let index = rows(&doc, version, "ACBus")
+            .iter()
+            .position(|row| row["bustype"] == "REF")
+            .unwrap();
+        let id = rows(&doc, version, "ACBus")[index]["number"]
+            .as_u64()
+            .unwrap();
+        row_mut(&mut doc, version, "ACBus", index)["bustype"] = json!("SLACK");
+        let module = parse(&doc, version);
+        assert_eq!(
+            emit_module(&module, format(version)).unwrap().text,
+            serde_json::to_string(&doc).unwrap()
+        );
+        let fresh = document(module.value(), version);
+        let bus = rows(&fresh, version, "ACBus")
+            .into_iter()
+            .find(|row| row["number"] == id)
+            .unwrap();
+        assert_eq!(bus["bustype"], "REF");
+        assert!(
+            module.diagnostics().iter().any(|d| {
+                d.code().ends_with("RETAINED_SOURCE_ONLY") && d.message().contains("SLACK")
+            }),
+            "missing SLACK projection diagnostic for {version}"
+        );
+    }
+}

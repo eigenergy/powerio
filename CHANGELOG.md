@@ -12,6 +12,10 @@
 - CGMES reads and writes angle references per AC island. Missing and
   competing references produce diagnostics (#1036).
 
+- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
+  `REF`. Source replay preserves the spelling. Fresh output writes `REF`
+  for an available reference bus (#713).
+
 - A BMOPF regulator's series impedance is the sum of its two stated sides and no
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
@@ -22,9 +26,6 @@
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
-- C and Julia network views report physical units on normalized inputs.
-  Julia now assembles the same admittance matrix from either unit basis (#1057).
-
 - OpenDSS parsing preserves a normally open switch when either terminal is
   fully open and the switch uses the default electrical parameters (#991,
   Burhan Abdullah in #1017).
@@ -33,11 +34,21 @@
   neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
   separate from emergency limits (#835).
 
+- OpenDSS export writes a balanced, grounded CIM source with its sequence
+  impedance and folds a generated RAVENS impedance branch exactly once (#797).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
+- `build_mc_ac_opf_preparation_with_unbalance` returns selected voltage
+  unbalance limits alongside the IVR preparation. The existing builder still
+  refuses active caps (#1019, Frederik Geth in #1023).
+
 - A cached balanced index now rebuilds its bus order, load, shunt and HVDC
   totals after the network changes (#1038).
+
+- C and Julia network views report physical units on normalized inputs.
+  Julia now assembles the same admittance matrix from either unit basis (#1057).
 
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
@@ -50,6 +61,9 @@
 
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
+
+- OpenDSS export writes exponential load exponents from BMOPF as model 4
+  and reports the voltage band limits (#1062).
 
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).

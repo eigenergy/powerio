@@ -2044,11 +2044,10 @@ impl DssWriter {
             }
             DistLoadVoltageModel::Exponential {
                 gamma_p, gamma_q, ..
-            } if matches!(
-                l.voltage_model,
-                DistLoadVoltageModel::BoundedExponential { .. }
-            ) =>
-            {
+            } => {
+                // Nominal and bounded exponentials share OpenDSS model 4. The
+                // per-phase exponents were split onto their own loads above, so
+                // the first entry is this element's exponent.
                 extras.remove("cvrwatts");
                 extras.remove("cvrvars");
                 let _ = write!(
@@ -2057,12 +2056,15 @@ impl DssWriter {
                     num(gamma_p[0]),
                     num(gamma_q[0])
                 );
-            }
-            DistLoadVoltageModel::Exponential { .. } => {
-                self.warn(&C::EMIT_DSS_VALUE_SUBSTITUTED, format!(
-                    "load {}: exponential voltage model has no OpenDSS load model code; emitted constant power",
-                    l.name
-                ));
+                if !matches!(
+                    l.voltage_model,
+                    DistLoadVoltageModel::BoundedExponential { .. }
+                ) {
+                    self.warn(&C::EMIT_DSS_VALUE_SUBSTITUTED, format!(
+                        "load {}: nominal exponential voltage model emitted as OpenDSS model=4; OpenDSS applies its native voltage-band fallback outside the nominal voltage interval",
+                        l.name
+                    ));
+                }
             }
         }
     }

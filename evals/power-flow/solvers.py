@@ -2,16 +2,17 @@
 
 import cmath
 import csv
-from functools import cache
 import importlib.metadata
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from functools import cache
+from itertools import pairwise
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
@@ -28,7 +29,7 @@ def package(name):
 
 
 def command(args, *, timeout=180, **kwargs):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kwargs)
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False, **kwargs)
     if result.returncode:
         raise RuntimeError((result.stderr.strip() or result.stdout.strip()
                             or f"{Path(args[0]).name} exited with status {result.returncode}")[-3000:])
@@ -380,11 +381,12 @@ def egret(path):
     return answer
 
 
-def surge(path):
+def surge(path, *, distributed_slack=True):
     import surge as engine
 
     network = engine.load(str(path))
     options = engine.AcPfOptions()
+    options.distributed_slack = distributed_slack
     options.enforce_q_limits = False
     options.tolerance = 1e-9
     result = engine.solve_ac_pf(network, options)
@@ -395,7 +397,7 @@ def surge(path):
         for row in result.branches if row.in_service
     ]
     labels = [str(key) for key in network.bus_numbers]
-    answer = {"solver": package("surge-py"), "units": "pu",
+    answer = {"solver": package("surge-py"), "units": "pu", "distributed_slack": distributed_slack,
               "voltage": points(zip(labels, result.vm, result.va_deg, strict=True)),
               "branch_power": powers}
     ybus = network.ybus()
@@ -553,7 +555,7 @@ def nominal_profiles(network):
         else:
             raise ValueError(f"Unexpected control or object {item['class']}")
         if (not all(numbers(v) for v in (times, p, q)) or len(times) != len(p) or len(p) != len(q)
-                or times[0] <= 0 or any(b <= a for a, b in zip(times, times[1:]))):
+                or times[0] <= 0 or any(b <= a for a, b in pairwise(times))):
             raise ValueError(f"Invalid samples for {name}")
         profiles[name] = (item["class"], times, p, q)
 
@@ -662,8 +664,11 @@ def julia_solutions(requests, scheme, project):
     }[scheme]
     if not environment:
         raise Unavailable(f"Set {scheme.upper()}_PROJECT to the Julia environment for this solver")
+    # The PowerSystems batch includes PowerFlows compilation on cold runners.
+    # A timeout still marks every requested case unavailable in solve_many.
     command([executable("julia"), "--startup-file=no", f"--project={environment}",
-             str(HERE / "julia_pf.jl"), scheme, str(request), str(response)])
+             str(HERE / "julia_pf.jl"), scheme, str(request), str(response)],
+            timeout=600 if scheme == "powersystems" else 180)
     return json.loads(response.read_text())
 
 
@@ -711,9 +716,11 @@ def solve_many(requests, work):
             try:
                 if solver in ("tellegen", "tellegen-bmopf"):
                     solution = tellegen(request, bmopf=solver == "tellegen-bmopf")
+                elif solver == "surge":
+                    solution = surge(request[1], distributed_slack=request[3] != "single slack")
                 else:
                     fn = {"powsybl": powsybl, "opendss": opendss,
-                          "egret": egret, "pypsa": pypsa, "pandapower": pandapower, "surge": surge,
+                          "egret": egret, "pypsa": pypsa, "pandapower": pandapower,
                           "gridlabd": gridlabd,
                           "lightsim": lambda p: pandapower(p, lightsim=True),
                           "pandapower-3ph": lambda p: pandapower(p, three_phase=True)}[solver]
