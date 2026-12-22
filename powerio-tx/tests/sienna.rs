@@ -276,9 +276,7 @@ fn powersystems_slack_spelling_is_retained_for_replay_and_diagnosed_on_projectio
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|row| {
-            row["__metadata__"]["type"] == "ACBus" && row["bustype"] == "REF"
-        })
+        .find(|row| row["__metadata__"]["type"] == "ACBus" && row["bustype"] == "REF")
         .unwrap();
     slack["bustype"] = serde_json::json!("SLACK");
     let original = serde_json::to_string_pretty(&native).unwrap();
@@ -294,18 +292,22 @@ fn powersystems_slack_spelling_is_retained_for_replay_and_diagnosed_on_projectio
             .iter()
             .any(|bus| bus.kind == powerio_tx::network::BusType::Ref)
     );
-    let diagnostics =
-        powerio_tx::diagnostics::render_diagnostics(parsed.diagnostics()).join("\n");
+    let diagnostics = powerio_tx::diagnostics::render_diagnostics(parsed.diagnostics()).join("\n");
     assert!(
         diagnostics.contains("READ.SIENNA.RETAINED_SOURCE_ONLY"),
         "{diagnostics}"
     );
     assert!(diagnostics.contains("SLACK"), "{diagnostics}");
-    assert!(diagnostics.contains("unchanged source replay"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("unchanged source replay"),
+        "{diagnostics}"
+    );
 
     // An unchanged module replays the original native spelling byte-for-byte.
     assert_eq!(
-        emit_module(&parsed, TargetFormat::PowerSystemsJson).unwrap().text,
+        emit_module(&parsed, TargetFormat::PowerSystemsJson)
+            .unwrap()
+            .text,
         original
     );
 
