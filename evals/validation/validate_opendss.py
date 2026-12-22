@@ -195,6 +195,10 @@ def validate_device_state() -> None:
         "transformer": "phases=3 buses=[src out] conns=[wye wye] kvs=[.4 .4] kvas=[30 30] xhl=5",
         "storage": "phases=3 bus1=lb kv=.4 kwrated=15 state=idling",
     }
+    # Idling storage is a load. The three-phase transformer splits
+    # into three coils, each named after the enabled device.
+    targets = {"pvsystem": "ibr", "capacitor": "shunt", "reactor": "shunt", "storage": "load"}
+    device_tables = ("load", "generator", "ibr", "shunt", "capacitor")
     for kind, props in devices.items():
         for tail in [
             "enabled=yes\ndisable {kind}.x",
@@ -224,16 +228,20 @@ def validate_device_state() -> None:
             rows = net.loads + net.generators + net.ibrs + net.shunts + net.capacitors + net.transformers
             if len(rows) != int(enabled):
                 raise AssertionError((deck, enabled, rows))
-            if copying and rows[0]["name"] != "y":
+            if enabled and rows[0]["name"] != name:
                 raise AssertionError((deck, rows))
+
             fresh = powerio.emit(restored, "bmopf-json")
-            if not enabled:
-                tables = json.loads(fresh.text)
-                if any(tables.get(t) for t in ("load", "generator", "ibr", "shunt", "capacitor", "transformer")):
-                    raise AssertionError((deck, "inactive element present in BMOPF"))
-                if not any(f"{kind}.x is disabled" in d.message for d in fresh.diagnostics):
-                    raise AssertionError((deck, "missing inactive-element diagnostic"))
-    print("OpenDSS device states agree after replay, IR and fresh BMOPF emission")
+            tables = json.loads(fresh.text)
+            actual = {t: sorted(tables[t]) for t in device_tables if tables.get(t)}
+            if tables.get("transformer"):
+                actual["transformer"] = sorted(tables["transformer"]["single_phase"])
+            names = [f"{name}_{i}" for i in (1, 2, 3)] if kind == "transformer" else [name]
+            expected = {targets.get(kind, kind): names} if enabled else {}
+            if actual != expected:
+                raise AssertionError((deck, expected, actual))
+            if (copying or not enabled) and not any(f"{kind}.x is disabled" in d.message for d in fresh.diagnostics):
+                raise AssertionError((deck, "missing inactive-element diagnostic"))
 
 
 def main() -> int:
@@ -248,8 +256,9 @@ def main() -> int:
     validate_cvr_conversion()
     print("The BMOPF CVR load preserves OpenDSS terminal voltage and power")
     validate_open_delta()
-    validate_device_state()
     print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
+    validate_device_state()
+    print("OpenDSS device states agree after replay, IR and fresh BMOPF emission")
     failures: list[str] = []
     for case in FIXTURES:
         try:
