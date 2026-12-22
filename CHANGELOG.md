@@ -15,6 +15,9 @@
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
+- OpenDSS export writes a balanced, grounded CIM source with its sequence
+  impedance and folds a generated RAVENS impedance branch exactly once (#797).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 
