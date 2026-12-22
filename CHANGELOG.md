@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Offline pandapower generators and external grids no longer set a bus to PV
+  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
+  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
