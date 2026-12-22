@@ -20,6 +20,10 @@
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
 
+- Fresh exchange reports unsupported storage currents and Sienna branch
+  currents. Clearing a storage current removes the original Surge value
+  on a fresh write (#1086).
+
 - Fresh UCTE output avoids the ambiguous country prefix `4` for unnamed
   areas when a spare code exists. Stated codes stay intact (#1059).
 

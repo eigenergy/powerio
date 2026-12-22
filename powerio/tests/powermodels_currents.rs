@@ -505,3 +505,78 @@ fn switch_current_converts_to_amperes_on_the_cgmes_directory_path() {
         assert!((currents[0] - 2000.0 / (3.0_f64.sqrt() * 100.0)).abs() < 1e-10);
     }
 }
+
+#[test]
+fn current_omissions_are_distinct_from_thermal_or_whole_record_losses() {
+    for rating in [None, Some(0.), Some(2.)] {
+        let mut input = with_generator(line());
+        input["storage"]["1"] = json!({"index":1,"storage_bus":2,"thermal_rating":10.0,"charge_rating":3.0,"discharge_rating":7.0,
+          "energy_rating":5.0,"energy":2.0,"charge_efficiency":0.8,"discharge_efficiency":0.9,"qmin":-3.0,"qmax":3.0});
+        if let Some(number) = rating {
+            input["storage"]["1"]["current_rating"] = json!(number);
+        } else {
+            for field in ["c_rating_a", "c_rating_b", "c_rating_c"] {
+                input["branch"]["1"].as_object_mut().unwrap().remove(field);
+            }
+        }
+        let source = restored(&parse(&input));
+        for value in [&source, &normalized(&source)] {
+            for fmt in [
+                "surge-json",
+                "matpower",
+                "xiidm",
+                "jiidm",
+                "powersystems-json",
+                "sienna-json",
+                "pypsa-csv",
+            ] {
+                let out = emit(value, fmt);
+                let losses = |kind: &str| {
+                    out.diagnostics()
+                        .iter()
+                        .filter(|d| {
+                            d.code().ends_with(".FIELD_DROPPED") && d.message().contains(kind)
+                        })
+                        .count()
+                };
+                assert_eq!(
+                    losses("storage current rating"),
+                    usize::from(rating.is_some()),
+                    "{fmt}"
+                );
+                if matches!(fmt, "sienna-json" | "powersystems-json") {
+                    assert_eq!(
+                        losses("branch current rating"),
+                        usize::from(rating.is_some()),
+                        "{fmt}"
+                    );
+                }
+                if fmt == "surge-json" {
+                    assert!(
+                        !String::from_utf8(bytes(out))
+                            .unwrap()
+                            .contains("\"current_rating\"")
+                    );
+                }
+            }
+            let out = emit(value, "pandapower-json");
+            assert!(
+                out.diagnostics()
+                    .iter()
+                    .any(|d| d.message().contains("storage unit(s) dropped"))
+            );
+            assert!(
+                !out.diagnostics()
+                    .iter()
+                    .any(|d| d.message().contains("storage current rating"))
+            );
+            let pm: Value = serde_json::from_slice(&bytes(emit(value, PM))).unwrap();
+            let row = &pm["storage"]["1"];
+            assert_eq!(row["thermal_rating"], 0.1);
+            assert_eq!(
+                row.get("current_rating").and_then(Value::as_f64),
+                rating.map(|r| r / 100.)
+            );
+        }
+    }
+}

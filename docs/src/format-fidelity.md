@@ -70,11 +70,19 @@ nominal voltage. Unequal voltage levels need separate terminal limits.
 PowerIO keeps an independent apparent-power bound if present and
 diagnoses an unrepresentable current limit.
 
-PowerIO can retain unqualified branch current numbers in Surge JSON.
-Surge 0.1.9 drops both `current_rating_a` and `c_rating_a` on native
-readback. A fresh write warns about that extension. When converting
+PowerIO can retain unqualified branch and storage currents in Surge
+JSON. Surge 0.1.9 drops the branch fields `current_rating_a` and
+`c_rating_a` and the storage field `current_rating` on native readback.
+A fresh write warns about these extensions. When converting
 between Surge and an ampere or PowerModels limit, PowerIO omits the
-unverified current with a diagnostic and keeps the separate MVA rating.
+unverified current with a diagnostic and keeps the separate branch MVA
+rating. Clearing a storage current also removes its retained Surge
+extension from fresh output.
+
+The MATPOWER, PyPSA, XIIDM, JIIDM and Sienna writers report omitted
+storage current limits. Both Sienna JSON and PowerSystems JSON also
+report omitted branch current limits. An apparent power rating only
+bounds current at a specified voltage.
 
 The PowerIO PowerModels JSON profile accepts an optional top-level
 `base_frequency` in Hz as a PowerIO metadata extension, not a standard
