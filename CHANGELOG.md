@@ -29,8 +29,14 @@
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
+- A cached balanced index now rebuilds its bus order, load, shunt and HVDC
+  totals after the network changes (#1038).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
+
+- XIIDM and JIIDM element maps identify the emitted bus, line, transformer
+  and generator rows and report missing or ambiguous matches (#954).
 
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
@@ -44,6 +50,9 @@
 - Pandapower reverse and zero DC transfers preserve the power flow losses,
   bus order and directional limits. Lossy links report the distinct native
   OPF constraint (#843).
+
+- IR writing keeps initial-point values with their bus, device or terminal IDs
+  when orders differ. It rejects incompatible identities before writing (#1045).
 
 ## 0.12.7
 
