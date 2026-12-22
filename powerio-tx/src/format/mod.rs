@@ -155,6 +155,32 @@ pub enum TargetFormat {
 }
 
 impl TargetFormat {
+    /// Whether the balanced writer loses a numeric zero MVA bound to the
+    /// target's unbounded convention. Make the decision for every new target.
+    const fn zero_means_unlimited(self) -> bool {
+        match self {
+            Self::Matpower
+            | Self::MatpowerAcDc
+            | Self::PowerModelsJson
+            | Self::Psse { .. }
+            | Self::PsseRawx
+            | Self::PowerWorld
+            | Self::Pslf
+            | Self::PandapowerJson
+            | Self::SurgeJson
+            | Self::RavensJson
+            | Self::Ucte => true,
+            Self::EgretJson
+            | Self::SiennaJson { .. }
+            | Self::PowerSystemsJson
+            | Self::Xiidm
+            | Self::Jiidm
+            | Self::Cgmes
+            | Self::Goc3Json
+            | Self::DeepMindOpfDataJson => false,
+        }
+    }
+
     /// Conventional file extension for this format (no leading dot).
     #[must_use]
     pub fn extension(self) -> &'static str {
@@ -1348,19 +1374,8 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
 
 /// Shared post-writer checks for scalar and time-series canonical emission.
 fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
-    let legacy_family = match format {
-        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
-        TargetFormat::PowerModelsJson => Some(&codes::EMIT_POWERMODELS),
-        TargetFormat::Psse { .. } | TargetFormat::PsseRawx => Some(&codes::EMIT_PSSE),
-        TargetFormat::PowerWorld => Some(&codes::EMIT_POWERWORLD),
-        TargetFormat::Pslf => Some(&codes::EMIT_PSLF),
-        TargetFormat::PandapowerJson => Some(&codes::EMIT_PANDAPOWER),
-        TargetFormat::SurgeJson => Some(&codes::EMIT_SURGE),
-        TargetFormat::RavensJson => Some(&codes::EMIT_RAVENS),
-        TargetFormat::Ucte => Some(&codes::EMIT_UCTE),
-        _ => None,
-    };
-    if let Some(family) = legacy_family {
+    if format.zero_means_unlimited() {
+        let family = format.emit_family();
         // Name the element only for a zero limit, so an emission without one
         // allocates nothing per branch.
         let mut warn = |identity: &dyn Fn() -> String, field: &str, limit: f64| {

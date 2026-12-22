@@ -156,9 +156,18 @@ fn egret_preserves_zero_but_legacy_writers_diagnose_it() {
     let back = helpers::parse_egret_json(&emitted.text).unwrap();
     assert_eq!(back.branches()[0].rate_a, (0.0));
     assert!(back.branches()[0].in_service);
+    assert!(
+        !emitted
+            .diagnostics
+            .iter()
+            .any(|d| d.message().contains("finite-zero"))
+    );
     for target in [
         TargetFormat::Matpower,
+        TargetFormat::MatpowerAcDc,
         TargetFormat::PowerModelsJson,
+        TargetFormat::Psse { rev: 33 },
+        TargetFormat::Psse { rev: 34 },
         TargetFormat::Psse { rev: 35 },
         TargetFormat::PsseRawx,
         TargetFormat::Pslf,
@@ -168,15 +177,21 @@ fn egret_preserves_zero_but_legacy_writers_diagnose_it() {
         TargetFormat::RavensJson,
         TargetFormat::Ucte,
     ] {
-        let output = helpers::emit_value(&net, target).unwrap();
-        assert!(
-            output
+        for (bound, expected) in [(0.0, 1), (f64::INFINITY, 0), (75.0, 0)] {
+            net.branches_mut()[0].rate_a = bound;
+            let output = helpers::emit_value(&net, target).unwrap();
+            let warnings = output
                 .diagnostics
                 .iter()
-                .any(|d| d.message().contains("finite-zero rate_a")),
-            "{target}: {:?}",
-            output.diagnostics
-        );
+                .filter(|d| d.message().contains("finite-zero rate_a"))
+                .collect::<Vec<_>>();
+            assert_eq!(warnings.len(), expected, "{target} {bound}: {warnings:?}");
+            for warning in warnings {
+                assert_eq!(warning.code(), target.emit_family().field_dropped.code);
+                assert!(warning.message().contains("branch 1 (1 to 2)"));
+            }
+            assert!(net.branches()[0].in_service);
+        }
     }
 }
 
