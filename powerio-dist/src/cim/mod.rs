@@ -221,6 +221,69 @@ pub(crate) fn tank_phase_clock(
     }
 }
 
+/// Two series-connected secondary coils sharing one explicit neutral.
+/// A phase-to-phase primary still has only one coil.
+pub(crate) fn split_phase_service(xf: &crate::DistTransformer) -> bool {
+    let [primary, first, second] = xf.windings.as_slice() else {
+        return false;
+    };
+    xf.phases == 1
+        && primary.terminal_map.len() == 2
+        && first.bus == second.bus
+        && first.conn == crate::DistWindingConn::Wye
+        && second.conn == crate::DistWindingConn::Wye
+        && matches!((first.terminal_map.as_slice(), second.terminal_map.as_slice()),
+            ([a, n], [m, b]) if n == m && is_wire_neutral(n) && a != b && !is_wire_neutral(a) && !is_wire_neutral(b))
+}
+
+/// Trace only the neutral wire of a split-phase service. An open switch
+/// still names a wire on each side. No bond is implied at either end.
+fn trace_service_returns(
+    returns: &mut std::collections::HashSet<String>,
+    lines: &[crate::DistLine],
+    switches: &[crate::DistSwitch],
+) {
+    use std::collections::HashMap;
+    if returns.is_empty() {
+        return;
+    }
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut edge = |from: &str, to: &str, a: &[String], b: &[String]| {
+        if a.iter()
+            .zip(b)
+            .any(|(x, y)| is_wire_neutral(x) && is_wire_neutral(y))
+        {
+            let (left, right) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
+            edges.entry(left.clone()).or_default().push(right.clone());
+            edges.entry(right).or_default().push(left);
+        }
+    };
+    for l in lines {
+        edge(
+            &l.bus_from,
+            &l.bus_to,
+            &l.terminal_map_from,
+            &l.terminal_map_to,
+        );
+    }
+    for l in switches {
+        edge(
+            &l.bus_from,
+            &l.bus_to,
+            &l.terminal_map_from,
+            &l.terminal_map_to,
+        );
+    }
+    let mut stack: Vec<_> = returns.iter().cloned().collect();
+    while let Some(bus) = stack.pop() {
+        for next in edges.remove(&bus).unwrap_or_default() {
+            if returns.insert(next.clone()) {
+                stack.push(next);
+            }
+        }
+    }
+}
+
 /// Refuse a network holding a transformer whose phase clocks are unknown
 /// (an unknown `leadlag` convention on a delta–wye unit): the CIM and
 /// MG-RAVENS writers state every winding's clock, and dropping the unit

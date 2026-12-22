@@ -32,30 +32,6 @@ fn ravens_expected(net: &MulticonductorNetwork, out: &Conv) -> MulticonductorNet
     expected
 }
 
-/// A `PhaseCode` is a set: a winding whose terminals are not in A, B, C, N
-/// order (a center tap's second half, `[4, 2]`) is written in that order,
-/// with a finding.
-fn cim_expected(net: &MulticonductorNetwork, out: &Conv) -> MulticonductorNetwork {
-    let mut expected = net.clone();
-    for transformer in expected.transformers_mut() {
-        let name = transformer.name.clone();
-        for (index, winding) in transformer.windings.iter_mut().enumerate() {
-            let mut ordered = winding.terminal_map.clone();
-            ordered.sort();
-            if ordered != winding.terminal_map {
-                let prefix = format!("transformer {name} winding {}: terminal order", index + 1);
-                assert!(
-                    has(out, "EMIT.CIM_DIST.VALUE_COLLAPSED", &prefix),
-                    "{prefix}: no finding; {:?}",
-                    out.warnings
-                );
-                winding.terminal_map = ordered;
-            }
-        }
-    }
-    expected
-}
-
 fn assert_same_circuit(label: &str, before: &MulticonductorNetwork, after: &MulticonductorNetwork) {
     let before = source_equivalents::contract_source_pairs(before);
     let after = source_equivalents::contract_source_pairs(after);
@@ -86,14 +62,10 @@ fn cim_feeders_keep_their_circuit_through_ravens() {
         let net = helpers::parse_file(case(rel), Some("cim-dist")).unwrap();
         let (out, back) = to_ravens(&net);
         assert_same_circuit(rel, &ravens_expected(&net, &out), &back);
-        // And on into CIM again: the second hop loses nothing further
-        // than the PhaseCode orders the CIM writer names.
-        let (out, again) = to_cim(&back);
-        assert_same_circuit(
-            &format!("{rel} -> ravens -> cim"),
-            &cim_expected(&back, &out),
-            &again,
-        );
+        // The second hop must preserve the original coil incidence,
+        // including the neutral-first second half of the center tap.
+        let (_, again) = to_cim(&back);
+        assert_same_circuit(&format!("{rel} -> ravens -> cim"), &back, &again);
     }
 }
 
