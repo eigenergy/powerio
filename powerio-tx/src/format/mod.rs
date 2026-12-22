@@ -1173,36 +1173,10 @@ fn emit_text(
     if let Some(text) = echo_text(module, format) {
         return Ok(TextEmission::faithful(text));
     }
-    let mut conv = match emit_sienna_text(module.value(), module, format) {
-        Some(emission) => emission?,
-        None => emit_value_text(module.value(), format).map_err(core_error)?,
-    };
+    let mut conv =
+        emit_model_text(module.value(), format, module.extensions()).map_err(core_error)?;
     warn_psse_downgrade(module, format, &mut conv);
     Ok(conv)
-}
-
-/// Emit `net` to a Sienna-family target with the source document `module`
-/// retained for that target, or `None` when `format` is another target.
-fn emit_sienna_text(
-    net: &BalancedNetwork,
-    module: &PioModule<BalancedNetwork>,
-    format: TargetFormat,
-) -> Option<std::result::Result<TextEmission, powerio_core::Error>> {
-    // Both writers validate the thermal limits in `write_document`.
-    let written = match format {
-        TargetFormat::PowerSystemsJson => sienna::powersystems::write(
-            net,
-            module.extensions().get(sienna::powersystems::EXTENSION),
-        ),
-        TargetFormat::SiennaJson { version } => {
-            sienna::write(net, version, module.extensions().get(sienna::EXTENSION))
-        }
-        _ => return None,
-    };
-    Some(written.map_err(core_error).map(|mut emission| {
-        append_emit_warnings(net, format, &mut emission);
-        emission
-    }))
 }
 
 /// Project a crate failure onto the common operation failure type.
@@ -1291,8 +1265,27 @@ fn check_acdc_target(net: &BalancedNetwork, format: TargetFormat) -> Result<()> 
 }
 
 /// Serialize a typed network to `format` with no source echo.
+#[cfg(test)]
 pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Result<TextEmission> {
-    net.check_thermal_limits()?;
+    emit_model_text(net, format, &std::collections::BTreeMap::new())
+}
+
+/// One modeled write path for both the stated network and a cost-policy copy.
+/// Retained documents belong to the source module and can supply metadata for
+/// the chosen writer, even after an edit has disabled source replay.
+fn emit_model_text(
+    net: &BalancedNetwork,
+    format: TargetFormat,
+    extensions: &std::collections::BTreeMap<String, Value>,
+) -> Result<TextEmission> {
+    // The Sienna writers check references, including every thermal limit,
+    // inside write_document. Avoid rescanning large rating tables there.
+    if !matches!(
+        format,
+        TargetFormat::SiennaJson { .. } | TargetFormat::PowerSystemsJson
+    ) {
+        net.check_thermal_limits()?;
+    }
     check_acdc_target(net, format)?;
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
@@ -1322,8 +1315,12 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
         TargetFormat::MatpowerAcDc => matpower::acdc::write(net)?,
         TargetFormat::Pslf => write_pslf(net),
         TargetFormat::SurgeJson => write_surge_json(net),
-        TargetFormat::SiennaJson { version } => sienna::write(net, version, None)?,
-        TargetFormat::PowerSystemsJson => sienna::powersystems::write(net, None)?,
+        TargetFormat::SiennaJson { version } => {
+            sienna::write(net, version, extensions.get(sienna::EXTENSION))?
+        }
+        TargetFormat::PowerSystemsJson => {
+            sienna::powersystems::write(net, extensions.get(sienna::powersystems::EXTENSION))?
+        }
         TargetFormat::RavensJson => write_ravens_json(net),
         TargetFormat::Goc3Json => {
             return Err(Error::WriteUnsupported {
@@ -1631,10 +1628,7 @@ fn emit_text_with_options(
     }
     let (working, policy_warnings) =
         apply_emit_cost_policy(module.value(), options).map_err(core_error)?;
-    let mut conv = match emit_sienna_text(&working, module, format) {
-        Some(emission) => emission?,
-        None => emit_value_text(&working, format).map_err(core_error)?,
-    };
+    let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
     conv.prepend(policy_warnings);
     Ok(conv)
 }
