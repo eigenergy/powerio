@@ -7,6 +7,7 @@
 #   julia --project=evals/validation validate_oracles.jl export  <tmp> <case.m>...
 #   julia --project=evals/validation validate_oracles.jl compare <tmp> --m <m>... --raw <r>... --egret <e>...
 #   julia --project=evals/validation validate_oracles.jl rich    <tmp> <rich.pm.json>...
+#   rich-currents also checks the paired cases from emit_powermodels_currents.py.
 #
 # `export` writes <tmp>/<base>.pmref.json (PowerModels' own per_unit JSON) for the
 # PMread leg — it must run before powerio re-emits it. `compare` runs PMjson /
@@ -93,12 +94,40 @@ function do_compare(tmp, groups)
     return fails
 end
 
-function do_rich(tmp, json_cases)
+function compare_currents(source, fresh)
+    # Compare the two native interpretations after unit conversion. The
+    # original rich fixture only tests the already per-unit representation.
+    raw = PowerModels.parse_file(source; validate = false)
+    candidate = PowerModels.parse_file(fresh; validate = false)
+    candidate["per_unit"] || return ["fresh document must declare per_unit"]
+    PowerModels.make_per_unit!(raw)
+    problems = String[]
+    for (table, fields) in (("branch", ("c_rating_a", "c_rating_b", "c_rating_c")),
+                            ("switch", ("current_rating",)), ("storage", ("current_rating",)))
+        for field in fields
+            expected = raw[table]["1"][field]
+            actual = candidate[table]["1"][field]
+            isapprox(expected, actual; rtol = 1e-12) ||
+                push!(problems, "$table.$field expected $expected, got $actual")
+        end
+    end
+    return problems
+end
+
+function do_rich(tmp, json_cases; currents = false)
     fails = 0
     open(joinpath(tmp, "results.tsv"), "a") do io
         for path in json_cases
             b = stem(path)
             leg!(io, b, "PMrich", [path], () -> compare_powermodels_rich(path)) || (fails += 1)
+            if currents
+                for base in (1, 100), pu in (0, 1)
+                    root = splitext(path)[1] * ".currents-$base-$pu"
+                    source, fresh = root * ".json", root * ".fresh.json"
+                    leg!(io, "$b-$base-$pu", "PMcurrent", [source, fresh],
+                         () -> compare_currents(source, fresh)) || (fails += 1)
+                end
+            end
         end
     end
     return fails
@@ -127,10 +156,10 @@ function main(args)
         return 0
     elseif mode == "compare"
         return do_compare(tmp, parse_groups(rest)) == 0 ? 0 : 1
-    elseif mode == "rich"
-        return do_rich(tmp, rest) == 0 ? 0 : 1
+    elseif mode in ("rich", "rich-currents")
+        return do_rich(tmp, rest; currents = mode == "rich-currents") == 0 ? 0 : 1
     else
-        error("unknown mode $mode (expected export, compare, or rich)")
+        error("unknown mode $mode (expected export, compare, rich or rich-currents)")
     end
 end
 

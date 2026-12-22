@@ -1713,7 +1713,10 @@ typedef struct {
 } PioTransformerControlView;
 
 /**
- * One balanced branch or two winding transformer.
+ * One balanced branch or two-winding transformer.
+ * The three current ratings keep their source units. IIDM uses amperes.
+ * PowerModels uses per unit when per_unit is true and equivalent MVA
+ * at nominal voltage otherwise. The rate fields are separate MVA limits.
  */
 typedef struct {
     PioStringView component_id;
@@ -1823,7 +1826,8 @@ typedef struct {
 } PioGeneratorCapabilityView;
 
 /**
- * One balanced storage element.
+ * One balanced storage element. The current_rating field keeps source units.
+ * For PowerModels, use the input per_unit flag as for PioBalancedBranchView.
  */
 typedef struct {
     PioStringView component_id;
@@ -1852,7 +1856,9 @@ typedef struct {
 } PioBalancedStorageView;
 
 /**
- * One balanced transmission switch.
+ * One balanced transmission switch. The current_rating_a field keeps source
+ * units. Check the input basis as for PioBalancedBranchView before treating
+ * the number as amperes.
  */
 typedef struct {
     PioStringView component_id;

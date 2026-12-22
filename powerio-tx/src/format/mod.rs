@@ -50,6 +50,7 @@ use crate::{Error, Result};
 use routing::{Detection, JsonClass, SourceFormat as DetectedFormat, TransmissionFormat};
 
 mod cgmes;
+mod current;
 mod decode;
 mod egret;
 pub(crate) mod element_map;
@@ -1288,6 +1289,9 @@ fn emit_model_text(
         net.check_thermal_limits()?;
     }
     check_acdc_target(net, format)?;
+    let mut units = Diagnostics::new();
+    let projected = current::project(net, format, &mut units);
+    let net = projected.as_ref().unwrap_or(net);
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
         TargetFormat::EgretJson => write_egret_json(net),
@@ -1340,6 +1344,7 @@ fn emit_model_text(
         }
         TargetFormat::Ucte => ucte::write_ucte(net)?,
     };
+    conv.diagnostics.extend(units.into_records());
     append_emit_warnings(net, format, &mut conv);
     Ok(conv)
 }

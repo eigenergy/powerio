@@ -211,10 +211,13 @@ fn rich_writer_warnings_cover_simple_formats() {
         &pm.render_diagnostics(),
         "voltage dependent load model"
     ));
-    assert!(!has_warning(
+    // A hand-built rating carries no source current base.
+    assert!(has_warning(
         &pm.render_diagnostics(),
         "branch current rating"
     ));
+    let json: Value = serde_json::from_str(&pm.text).unwrap();
+    assert!(json["branch"]["1"].get("c_rating_a").is_none());
     // PowerModels carries the named rating sets as the PowerIO `rating_sets`
     // extension key.
     assert!(!has_warning(&pm.render_diagnostics(), "rating set"));
@@ -928,8 +931,11 @@ fn rich_powermodels_typed_fields_survive_round_trip() {
     let back = parse_powermodels_json(&out.text).unwrap();
     assert_eq!(back.loads().len(), 2);
     assert_eq!(back.branches()[0].calc_terminal_charging(), charging);
-    assert_eq!(back.switches()[0].current_rating, Some(9.0));
-    assert_eq!(back.storage()[0].current_rating, Some(4.2));
+    // A fresh PowerModels document is per-unit. The mixed source numbers
+    // checked above must be divided by the 100 MVA system base exactly once.
+    close(back.branches()[0].current_ratings.unwrap().c_rating_c, 7.0);
+    close(back.switches()[0].current_rating.unwrap(), 0.09);
+    close(back.storage()[0].current_rating.unwrap(), 0.042);
     assert_eq!(
         back.hvdc()[0].cost.as_ref().unwrap().coeffs,
         vec![0.02, 3.0, 10.0]
@@ -2900,6 +2906,10 @@ fn surge_storage_generator_states_output_positive_power() {
 fn surge_writer_round_trips_supported_core_fields() {
     let net = rich_audit_network();
     let conv = emit_value(&net, TargetFormat::SurgeJson).unwrap();
+    assert!(has_warning(
+        &conv.render_diagnostics(),
+        "No current unit was specified"
+    ));
     let back = parse_str(&conv.text, "surge-json").unwrap().network;
 
     assert_eq!(back.source_format(), SourceFormat::SurgeJson);

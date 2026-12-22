@@ -29,6 +29,91 @@ mod transformer_3w_serde;
 /// and cross format conversion. Keys are field names; values are JSON scalars.
 pub type Extras = BTreeMap<String, Value>;
 
+// In 0.12 the public current fields keep the numbers as supplied. A mixed
+// PowerModels current is MVA at 1 pu voltage. Its per-unit equivalent is
+// that value divided by baseMVA. Remember the source multiplier beside
+// the rated row so IR, filtering and row reordering keep the same meaning.
+pub(crate) const CURRENT_BASE: &str = "org.eigenergy.powerio.powermodels.current";
+
+/// One source current unit is either one ampere or a stated number of MVA
+/// at nominal voltage. Preserve this distinction when source_format changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CurrentBase {
+    Amperes,
+    NominalMva(f64),
+}
+
+pub(crate) fn ampere_source(source: SourceFormat) -> bool {
+    matches!(
+        source,
+        SourceFormat::Xiidm | SourceFormat::Jiidm | SourceFormat::Cgmes | SourceFormat::Ucte
+    )
+}
+
+pub(crate) fn remember_current_base(extras: &mut Extras, unit: CurrentBase) {
+    let mut basis = serde_json::Map::new();
+    match unit {
+        CurrentBase::NominalMva(mva) => basis.insert("mva".to_owned(), Value::from(mva)),
+        CurrentBase::Amperes => basis.insert("amperes".to_owned(), Value::Bool(true)),
+    };
+    // A source extension can share our key. Retain it verbatim without
+    // ever using its contents to determine an electrical conversion.
+    if let Some(value) = extras.remove(CURRENT_BASE) {
+        basis.insert("source".to_owned(), value);
+    }
+    extras.insert(CURRENT_BASE.to_owned(), Value::Object(basis));
+}
+
+pub(crate) fn uses_current_tags(source: SourceFormat) -> bool {
+    matches!(
+        source,
+        SourceFormat::PowerModelsJson | SourceFormat::Normalized | SourceFormat::InMemory
+    )
+}
+
+pub(crate) fn current_base(net: &BalancedNetwork, extras: &Extras) -> Option<CurrentBase> {
+    let source = net.source_format();
+    if ampere_source(source) {
+        return Some(CurrentBase::Amperes);
+    }
+    if !uses_current_tags(source) {
+        return None;
+    }
+    let basis = extras.get(CURRENT_BASE)?;
+    if source != SourceFormat::PowerModelsJson
+        && basis.get("amperes") == Some(&Value::Bool(true))
+        && basis.get("mva").is_none()
+    {
+        return Some(CurrentBase::Amperes);
+    }
+    basis
+        .get("mva")?
+        .as_f64()
+        .filter(|x| x.is_finite() && *x > 0.)
+        .map(CurrentBase::NominalMva)
+}
+
+impl BalancedNetwork {
+    /// Retain the unit of a native ampere limit when a derived network no
+    /// longer has its original format. PowerModels already tags its rows.
+    pub(crate) fn preserve_current_units(&mut self, source: SourceFormat) {
+        if !ampere_source(source) {
+            return;
+        }
+        let tables = self.tables_mut();
+        for branch in std::sync::Arc::make_mut(&mut tables.branches) {
+            if branch.current_ratings.is_some() {
+                remember_current_base(&mut branch.extras, CurrentBase::Amperes);
+            }
+        }
+        for switch in std::sync::Arc::make_mut(&mut tables.switches) {
+            if switch.current_rating.is_some() {
+                remember_current_base(&mut switch.extras, CurrentBase::Amperes);
+            }
+        }
+    }
+}
+
 /// An alternate name for a component, with the optional source supplied alias type.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -2762,6 +2847,10 @@ pub struct BranchCurrentRatings {
     pub c_rating_c: f64,
 }
 
+/// IIDM supplies amperes. PowerModels supplies per-unit values or the
+/// equivalent MVA at nominal voltage, according to its `per_unit` flag.
+/// Keep the row extras with these source values when editing a branch.
+/// The PowerModels zero sentinel is separate from a zero MVA bound.
 impl BranchCurrentRatings {
     #[must_use]
     pub const fn new(c_rating_a: f64, c_rating_b: f64, c_rating_c: f64) -> Self {

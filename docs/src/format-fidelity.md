@@ -35,6 +35,46 @@ egret's own MATPOWER parser uses the same reductions (bus type as
 map, piecewise to `[[mw, cost], ...]`, impedances left per unit), which is why a
 MATPOWER case taken through powerio to egret JSON matches egret's direct import.
 
+PowerModels branch currents `c_rating_a`, `c_rating_b` and `c_rating_c`
+and switch and storage `current_rating` use the document's unit system.
+With `per_unit=false` a value of 50 denotes 50 MVA at nominal voltage.
+The same current is 0.5 per unit on a 100 MVA base. Fresh PowerModels
+output uses per-unit values. A zero branch current in this format
+means no current limit. The neutral model's numeric `rate_a`, `rate_b`
+and `rate_c` are separate MVA limits. A numeric zero binds in the model.
+PowerModels validation removes zero ratings, so PowerIO reports a loss
+when projecting a binding zero.
+
+The 0.12 typed current fields keep the source numbers in Rust, C, Python
+and Julia. The suffix in a field such as `current_rating_a` does not
+guarantee amperes. Keep the source unit system with these values.
+
+For a newly read PowerModels row, its `extras` carry the current base under
+`org.eigenergy.powerio.powermodels.current` through IR. A writer uses
+this base without changing the source numbers. A subset or normalized
+network also records native ampere units when the new network loses the
+source format. These markers survive IR and stay out of PowerModels
+output. An older IR row can lack that information. PowerIO reports the
+loss and omits a rating that cannot be converted safely. Reparse the
+original PowerModels file when the older IR lacks the base.
+
+Folding line sections through a passthrough bus keeps the current base
+of the rated section. If both PowerModels sections state currents,
+reduction requires a common known base before comparing their limits.
+
+For interchange with ampere limits, one compact rating can be converted
+when both nominal line-to-line voltages are known, positive and equal.
+At voltage `V` kV, `I` A corresponds to `√3 × V × I / 1000` MVA at
+nominal voltage. Unequal voltage levels need separate terminal limits.
+PowerIO keeps an independent apparent-power bound if present and
+diagnoses an unrepresentable current limit.
+
+PowerIO can retain unqualified branch current numbers in Surge JSON.
+Surge 0.1.9 drops both `current_rating_a` and `c_rating_a` on native
+readback. A fresh write warns about that extension. When converting
+between Surge and an ampere or PowerModels limit, PowerIO omits the
+unverified current with a diagnostic and keeps the separate MVA rating.
+
 The PowerIO PowerModels JSON profile accepts an optional top-level
 `base_frequency` in Hz as a PowerIO metadata extension, not a standard
 PowerModels field. Its value must be a positive finite JSON number; omission
