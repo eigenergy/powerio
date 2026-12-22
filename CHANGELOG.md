@@ -71,6 +71,9 @@
 - OpenDSS export writes exponential load exponents from BMOPF as model 4
   and reports the voltage band limits (#1062).
 
+- OpenDSS output preserves edits to both active and reactive demand when a
+  retained power factor disagrees with the new load (#1063).
+
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).
 
