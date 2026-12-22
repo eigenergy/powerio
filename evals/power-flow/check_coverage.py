@@ -3,10 +3,17 @@
 import argparse
 import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 
-from benchmark import MEASURED, PAIRWISE, REFERENCE_CASES, TOLERANCE, coverage, report_changes
+from benchmark import (
+    MEASURED,
+    PAIRWISE,
+    REFERENCE_CASES,
+    TOLERANCE,
+    coverage,
+    report_changes,
+)
 from native_fidelity import CASES
 
 # Full v0.12.7 corpus plus the IIDM comparisons enabled by #1052.

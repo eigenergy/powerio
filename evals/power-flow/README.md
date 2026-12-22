@@ -132,6 +132,10 @@ fixed. Review input hashes in `changes.json`, including generated metadata,
 and requalify any change to solver versions, settings or tolerances before
 replacing a baseline.
 
+PowerSystems runs all requests in one Julia process. Its ten-minute
+budget includes PowerFlows compilation on a cold runner. If the batch
+times out, every request is unavailable and the coverage gate fails.
+
 The full electrical job runs on main, manual dispatch and changes to its
 inputs. The ordinary conversion matrix gate also runs for lockfile changes.
 

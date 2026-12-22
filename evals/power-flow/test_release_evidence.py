@@ -1,12 +1,29 @@
 """Release evidence must distinguish absent checks from electrical agreement."""
 
 import copy
+import os
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from benchmark import TOLERANCE, coverage, fixed_tap_controls, scorecard, seed_checks, vendor_line_order
-from check_coverage import YBUS, fixed_tap_failures, iidm_failures, lost_stages, regressions
+import solvers
+from benchmark import (
+    TOLERANCE,
+    coverage,
+    fixed_tap_controls,
+    scorecard,
+    seed_checks,
+    vendor_line_order,
+)
+from check_coverage import (
+    YBUS,
+    fixed_tap_failures,
+    iidm_failures,
+    lost_stages,
+    regressions,
+)
 from native_fidelity import fixture, verify_fixtures
 
 
@@ -26,6 +43,23 @@ def comparison(voltage, admittance):
                for key in ("branch_active_MW", "branch_reactive_Mvar")},
         },
     }
+
+
+class SolverCoverage(unittest.TestCase):
+    def test_timed_out_batch_cannot_credit_any_requested_case(self):
+        requests = {key: ("powersystems-json", Path(key)) for key in ("source", "converted")}
+        with (
+            TemporaryDirectory() as folder,
+            patch.dict(os.environ, POWERSYSTEMS_PROJECT=folder),
+            patch.object(solvers, "executable", return_value="julia"),
+            patch.object(solvers, "command", side_effect=subprocess.TimeoutExpired("julia", 600)) as run,
+        ):
+            results = solvers.solve_many(requests, Path(folder))
+        self.assertEqual(run.call_args.kwargs["timeout"], 600)
+        self.assertEqual(results.keys(), requests.keys())
+        for result in results.values():
+            self.assertEqual(result["status"], "unavailable")
+            self.assertIn("timed out", result["detail"])
 
 
 class WrittenTaps(unittest.TestCase):
