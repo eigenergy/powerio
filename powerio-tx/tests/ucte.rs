@@ -491,6 +491,85 @@ fn an_out_of_service_generator_keeps_its_plant_type() {
 }
 
 #[test]
+fn numeric_areas_avoid_the_ambiguous_country_prefix_without_reassigning_stated_nodes() {
+    let mut net = powerio_tx::parse(
+        Source::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/case9.m")).unwrap(),
+    )
+    .unwrap()
+    .into_value();
+    for (b, area) in net
+        .buses_mut()
+        .iter_mut()
+        .zip([31, 67, 1, 30, 32, 31, 67, 2, 3])
+    {
+        b.area = area;
+    }
+    let fresh = emit_value(&net, TargetFormat::Ucte).unwrap();
+    assert!(!fresh.text.contains("##ZRU"));
+    // Non-conflicting numeric choices keep their existing node identities.
+    for code in ["A0000381", "J0000481", "80000581", "O0000881", "W0000981"] {
+        assert!(fresh.text.lines().any(|s| s.starts_with(code)), "{code}");
+    }
+    let reread = parse_ucte_text("case9.uct", &fresh.text);
+    assert_eq!(reread.value().areas().len(), 7);
+    assert_eq!(reread.value().buses().len(), 9);
+    assert!(
+        fresh
+            .render_diagnostics()
+            .iter()
+            .any(|m| m.starts_with("EMIT.UCTE.VALUE_SUBSTITUTED") && m.contains("bus 1 ->"))
+    );
+    // Changing the order of the source buses must not change their codes.
+    let names = |n: &BalancedNetwork| {
+        n.buses()
+            .iter()
+            .map(|b| b.name.clone().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    net.buses_mut().reverse();
+    let reversed = emit_value(&net, TargetFormat::Ucte).unwrap();
+    let again = parse_ucte_text("reversed.uct", &reversed.text);
+    assert_eq!(names(reread.value()), names(again.value()));
+    net.buses_mut().reverse();
+    let mut named = powerio_tx::network::Area::new(31);
+    named.name = Some("RU".into());
+    net.areas_mut().push(named);
+    net.buses_mut()[1].name = Some("4NAMED81".into());
+    let explicit = emit_value(&net, TargetFormat::Ucte).unwrap();
+    assert!(explicit.text.contains("##ZRU"));
+    for code in ["40000181", "40000681", "4NAMED81"] {
+        assert!(explicit.text.lines().any(|s| s.starts_with(code)), "{code}");
+    }
+    let reread = parse_ucte_text("case9.uct", &explicit.text);
+    assert_eq!(
+        emit_value(reread.value(), TargetFormat::Ucte)
+            .unwrap()
+            .text
+            .matches("4NAMED81")
+            .count(),
+        explicit.text.matches("4NAMED81").count()
+    );
+}
+
+#[test]
+fn a_full_country_table_retains_all_distinct_numeric_areas() {
+    let mut net = powerio_tx::parse(
+        Source::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/case57.m")).unwrap(),
+    )
+    .unwrap()
+    .into_value();
+    for (i, bus) in net.buses_mut().iter_mut().enumerate() {
+        bus.area = 1 + i % 36;
+        bus.name = None;
+    }
+    let fresh = emit_value(&net, TargetFormat::Ucte).unwrap();
+    assert!(fresh.text.contains("##ZRU"));
+    let reread = parse_ucte_text("all.uct", &fresh.text);
+    assert_eq!(reread.value().areas().len(), 36);
+    assert_eq!(reread.value().buses().len(), 57);
+}
+
+#[test]
 fn a_matpower_case_writes_valid_node_codes_and_reads_back() {
     fn line(network: &BalancedNetwork) -> &powerio_tx::network::Branch {
         network
