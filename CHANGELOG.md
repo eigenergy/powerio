@@ -53,6 +53,10 @@
 - C and Julia network views report physical units on normalized inputs.
   Julia now assembles the same admittance matrix from either unit basis (#1057).
 
+- DC power flow and C bus specifications report MW and degrees for normalized
+  inputs. Typed edits convert powers and phase shifts to the destination
+  units. Rust AC instances expose `physical_specification` (#1048).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 
