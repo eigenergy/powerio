@@ -997,10 +997,11 @@ impl BalancedNetwork {
     ///   [`NormalizeSettings::island_references`] applies that rule per island
     ///   instead.
     ///
-    /// This is a derived product, not a source for write-back: `source` is dropped
-    /// and `source_format` is [`SourceFormat::Normalized`], so writing it serializes
-    /// the per-unit/radian model instead of echoing the raw bytes, and a consumer
-    /// can tell it apart from a raw in-memory network.
+    /// The derived network uses [`SourceFormat::Normalized`] and drops the
+    /// original bytes. PowerIO IR keeps its per-unit values and radians.
+    /// Fresh exchange writers convert the surviving rows to the target's
+    /// units. Normalization can remove equipment, so keep the original
+    /// module for exact source replay.
     ///
     /// Scope is the universal canonicalization only. It does not synthesize a
     /// missing `rate_a` or restrict the gen-cost model — those are solver
