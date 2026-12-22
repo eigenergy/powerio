@@ -132,6 +132,26 @@ fixed. Review input hashes in `changes.json`, including generated metadata,
 and requalify any change to solver versions, settings or tolerances before
 replacing a baseline.
 
+For the IEEE 13-bus OpenDSS write, PowerModelsDistribution (PMD) also
+solves the [0.12.7 deck](../../tests/data/dist/opendss/ieee13-v0.12.7/)
+and a copy with the second winding of Reg1 changed from 1.00 to 1.05.
+All three solves use the same PMD process and source solution. The tap
+change must be detected in magnitude and angle on the 41-node comparison.
+The report keeps the hashes, CPU, Julia and BLAS settings and both raw
+comparisons. `solutions.json` retains the individual voltage vectors.
+
+The original source solve alone varied by 5.56e-8 V between two Linux
+runs of the same revision ([#1073](https://github.com/eigenergy/powerio/issues/1073)).
+For the two already differing PMD voltage metrics, compare against the
+same-run release residual when both writers produced the release bytes
+and PMD returned exactly the same voltage vectors. The release solve
+must stay within the measured Linux and macOS maxima. A report without
+output hashes can qualify only with the measured residual pair from
+0.12.7 or main at `64b90054`. Keep any increase in `changes.json` and
+the CI log. Changed outputs use the usual historical comparison. Both
+raw statuses and the separate OpenDSS comparison with controls enabled
+remain visible.
+
 PowerSystems runs all requests in one Julia process. Its ten-minute
 budget includes PowerFlows compilation on a cold runner. If the batch
 times out, every request is unavailable and the coverage gate fails.

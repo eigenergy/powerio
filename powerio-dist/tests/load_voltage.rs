@@ -9,6 +9,78 @@ fn parse(text: &str) -> powerio_core::PioModule<powerio_dist::MulticonductorNetw
 }
 
 #[test]
+fn retained_load_power_factor_must_still_reproduce_typed_powers() {
+    for phases in [1, 3] {
+        for pf in [0.8, -0.8, 0.95, -0.95, 1.0] {
+            let original = parse(&format!(
+                "New Circuit.c phases={phases} basekv=.24\nNew Load.l bus1=b phases={phases} kv=.24 kw=12 pf={pf}\n",
+            ));
+            for (p_scale, q_scale, q_add, factor_valid) in [
+                (1., 1., 0., true),
+                (0.5, 0.5, 0., true),
+                (1., 0.5, 0., pf == 1.),
+                (0.5, 1., 0., pf == 1.),
+                (0., 0., 500., false),
+                (1., 0., 0., pf == 1.),
+                (-1., -1., 0., true),
+                (1., 1., 1e-10, false),
+            ] {
+                let mut edited = original.value().clone();
+                let load = &mut edited.loads_mut()[0];
+                for p in &mut load.p_nom {
+                    *p *= p_scale;
+                }
+                for q in &mut load.q_nom {
+                    *q = *q * q_scale + q_add;
+                }
+                let output = emit_value(&edited, DistTargetFormat::Dss);
+                let row = output
+                    .text
+                    .lines()
+                    .find(|line| line.starts_with("New Load.l "))
+                    .unwrap();
+                assert_eq!(
+                    row.contains(" pf="),
+                    factor_valid,
+                    "{phases} {pf} {p_scale} {q_scale} {row}"
+                );
+                assert_eq!(row.contains(" kvar="), !factor_valid, "{row}");
+                let back = parse(&output.text);
+                let restored = &back.value().loads()[0];
+                let expected = &edited.loads()[0];
+                for (a, b) in restored
+                    .p_nom
+                    .iter()
+                    .chain(&restored.q_nom)
+                    .zip(expected.p_nom.iter().chain(&expected.q_nom))
+                {
+                    assert!(
+                        (a - b).abs() <= 8. * f64::EPSILON * a.abs().max(b.abs()),
+                        "{a} != {b}, {row}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_invalid_retained_factor_cannot_override_finite_reactive_power() {
+    let mut module = parse(
+        "New Circuit.c phases=1 basekv=.24\nNew Load.l bus1=b phases=1 kv=.24 kw=1 kvar=-0.1\n",
+    );
+    for pf in [0., 1.1, 1e-200] {
+        module.value_mut().loads_mut()[0]
+            .extras
+            .insert("pf".into(), pf.into());
+        let output = emit_value(module.value(), DistTargetFormat::Dss);
+        assert!(output.text.contains(" kvar=-0.1"));
+        let back = parse(&output.text);
+        assert_eq!(back.value().loads()[0].q_nom, [-100.]);
+    }
+}
+
+#[test]
 fn native_limits_are_typed_and_edits_override_source_extras() {
     let mut module = parse(
         "New Circuit.c phases=1 basekv=0.24\nNew Load.l phases=1 bus1=b.1.0 kv=0.24 kw=1 kvar=0.5 model=1\n",

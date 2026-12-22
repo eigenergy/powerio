@@ -54,6 +54,40 @@ def solve_voltage_magnitudes(path: Path) -> dict[str, float]:
     }
 
 
+def validate_edited_load_powers() -> None:
+    """Stale PF hints cannot change a typed P or Q edit on a fresh write."""
+    import powerio
+
+    for phases in (1, 3):
+        for pf in (0.8, -0.8):
+            deck = (
+                f"New Circuit.c phases={phases} basekv=0.24 bus1=b\n"
+                f"New Load.ld bus1=b phases={phases} kv=0.24 kw=12 pf={pf}\n"
+            )
+            module = powerio.parse(io.StringIO(deck), format="dss")
+            if powerio.emit(module, "dss").text != deck:
+                raise AssertionError("unchanged DSS replay lost bytes")
+            for key in ("p_nom", "q_nom"):
+                doc = json.loads(powerio.serialize(module).text)
+                load, = doc["value"]["data"]["loads"]
+                load[key] = [amount / 2 for amount in load[key]]
+                edited = powerio.deserialize(io.StringIO(json.dumps(doc)))
+                dss.Basic.ClearAll()
+                for command in powerio.emit(edited, "dss").text.splitlines():
+                    if command.strip():
+                        dss(command)
+                dss("Set Tolerance=1e-10 MaxIterations=1000")
+                dss("Solve")
+                if not dss.Solution.Converged() or dss.Circuit.SetActiveElement("Load.ld") < 0:
+                    raise AssertionError(f"missing or unsolved edited load for {key}")
+                powers = dss.CktElement.Powers()
+                actual = complex(sum(powers[0::2]), sum(powers[1::2]))
+                expected = complex(6 if key == "p_nom" else 12,
+                                   math.copysign(4.5 if key == "q_nom" else 9, pf))
+                if not abs(actual - expected) < 1e-7:
+                    raise AssertionError(f"{phases} phases, PF {pf}, {key} edit gave {actual}, expected {expected} kVA")
+
+
 def append_result(case: Path, mark: str) -> None:
     out = os.environ.get("PIO_RESULTS_TSV")
     if out:
@@ -222,6 +256,72 @@ def validate_open_delta() -> None:
             raise AssertionError("a third coil passed the open-delta oracle")
 
 
+def validate_device_state() -> None:
+    """Compare the final device state with DSS and exercise both output paths."""
+    import powerio
+
+    feeder = (
+        "clear\nnew circuit.c basekv=.4 phases=3 bus1=src\n"
+        "new line.main bus1=src bus2=lb phases=3 r1=.1 x1=.1 r0=.1 x0=.1 c1=0 c0=0\n"
+    )
+    devices = {
+        "load": "phases=1 bus1=lb.1 kv=.23 kw=6 pf=.9",
+        "generator": "phases=1 bus1=lb.1 kv=.23 kw=3 kvar=1",
+        "pvsystem": "phases=1 bus1=lb.1 kv=.23 kva=5 pmpp=3",
+        "capacitor": "phases=1 bus1=lb.1 kv=.23 kvar=5",
+        "reactor": "phases=1 bus1=lb.1 kv=.23 kvar=5",
+        "transformer": "phases=3 buses=[src out] conns=[wye wye] kvs=[.4 .4] kvas=[30 30] xhl=5",
+        "storage": "phases=3 bus1=lb kv=.4 kwrated=15 state=idling",
+    }
+    # Idling storage is a load. The three-phase transformer splits
+    # into three coils, each named after the enabled device.
+    targets = {"pvsystem": "ibr", "capacitor": "shunt", "reactor": "shunt", "storage": "load"}
+    device_tables = ("load", "generator", "ibr", "shunt", "capacitor")
+    for kind, props in devices.items():
+        for tail in [
+            "enabled=yes\ndisable {kind}.x",
+            "\ndisable {kind}.x\nedit {kind}.x enabled=yes",
+            "enabled=no\nenable {kind}.x",
+            "\nenable {kind}.x\nedit {kind}.x enabled=no",
+            "enabled=1",
+            "\ndisable {kind}.*",
+            "enabled=no\nenable {kind}.*",
+            "enabled=no\nnew {kind}.y like=x",
+        ]:
+            copying = "like=" in tail
+            if copying and kind == "storage":
+                continue  # Hidden inverter state is outside the storage profile.
+            deck = feeder + f"new {kind}.x {props} " + tail.format(kind=kind) + "\n"
+            dss.Basic.ClearAll()
+            dss(deck)
+            name = "y" if copying else "x"
+            if dss.Circuit.SetActiveElement(f"{kind}.{name}") < 0:
+                raise AssertionError(deck)
+            enabled = dss.CktElement.Enabled()
+            module = powerio.parse(io.StringIO(deck), format="dss")
+            if powerio.emit(module, "dss").text != deck:
+                raise AssertionError(f"changed replay {deck}")
+            restored = powerio.deserialize(io.StringIO(powerio.serialize(module).text))
+            net = restored.value
+            rows = net.loads + net.generators + net.ibrs + net.shunts + net.capacitors + net.transformers
+            if len(rows) != int(enabled):
+                raise AssertionError((deck, enabled, rows))
+            if enabled and rows[0]["name"] != name:
+                raise AssertionError((deck, rows))
+
+            fresh = powerio.emit(restored, "bmopf-json")
+            tables = json.loads(fresh.text)
+            actual = {t: sorted(tables[t]) for t in device_tables if tables.get(t)}
+            if tables.get("transformer"):
+                actual["transformer"] = sorted(tables["transformer"]["single_phase"])
+            names = [f"{name}_{i}" for i in (1, 2, 3)] if kind == "transformer" else [name]
+            expected = {targets.get(kind, kind): names} if enabled else {}
+            if actual != expected:
+                raise AssertionError((deck, expected, actual))
+            if (copying or not enabled) and not any(f"{kind}.x is disabled" in d.message for d in fresh.diagnostics):
+                raise AssertionError((deck, "missing inactive-element diagnostic"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", action="store_true", help="print the number of validated cases")
@@ -237,6 +337,10 @@ def main() -> int:
     print("The BMOPF CVR load preserves OpenDSS terminal voltage and power")
     validate_open_delta()
     print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
+    validate_edited_load_powers()
+    print("Edited active and reactive powers agree with eight OpenDSS solves")
+    validate_device_state()
+    print("OpenDSS device states agree after replay, IR and fresh BMOPF emission")
     failures: list[str] = []
     for case in FIXTURES:
         try:

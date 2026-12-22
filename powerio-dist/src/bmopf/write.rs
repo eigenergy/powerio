@@ -996,6 +996,13 @@ impl Writer {
             if Self::is_emitted_untyped(u) {
                 continue;
             }
+            if u.is_disabled_dss_element() {
+                self.warn(
+                    &C::EMIT_BMOPF_RECORD_DROPPED,
+                    format!("{}.{} is disabled and omitted from BMOPF", u.class, u.name),
+                );
+                continue;
+            }
             let message = format!(
                 "{} {}: class is not represented in BMOPF; dropped from the output",
                 u.class, u.name
@@ -1017,7 +1024,9 @@ impl Writer {
     }
 
     fn is_emitted_untyped(u: &crate::model::UntypedObject) -> bool {
-        RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str()) || u.class.starts_with("transformer.")
+        !u.is_disabled_dss_element()
+            && (RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str())
+                || u.class.starts_with("transformer."))
     }
 
     /// Map PMD load-shape references onto BMOPF's numeric load fields.
@@ -1275,7 +1284,9 @@ impl Writer {
         let classes: BTreeSet<&str> = net
             .untyped_objects()
             .iter()
-            .filter(|u| RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str()))
+            .filter(|u| {
+                !u.is_disabled_dss_element() && RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str())
+            })
             .filter(|u| !self.raw_object_at_top_level(u))
             .map(|u| u.class.as_str())
             .collect();

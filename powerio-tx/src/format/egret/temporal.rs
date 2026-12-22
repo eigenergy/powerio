@@ -200,10 +200,16 @@ fn write(series: &TimeSeries<BalancedNetwork>) -> Result<super::super::TextEmiss
         }
         network.validate()?;
         let mut findings = Diagnostics::new();
-        let scalar = Value::Object(write_document(network, &mut findings, None));
+        let physical = network.physical_for_emission()?;
+        let scalar = Value::Object(write_document(&physical, &mut findings, None));
         super::super::warn_nonfinite_json(&F, &scalar, &mut findings);
         let mut checks = super::super::TextEmission::new(String::new(), findings);
         super::super::append_emit_warnings(
+            &physical,
+            super::super::TargetFormat::EgretJson,
+            &mut checks,
+        );
+        super::super::warn_normalized_tap(
             network,
             super::super::TargetFormat::EgretJson,
             &mut checks,

@@ -492,6 +492,31 @@ def compare(source, target, original_ir=None, element_map=None, pairing=None):
                   metrics=metrics, matched_labels=pairing, **solvers)
 
 
+# Fresh v0.12.7 output after an IR round trip. Freeze both files so a
+# change to the reference cannot move the baseline with the candidate.
+PMD_RELEASE = ROOT / "tests/data/dist/opendss/ieee13-v0.12.7"
+PMD_DIGESTS = {
+    "case.dss": "62c0d8e5e3bce6fece2b7584688df2e5b3948b91075745a7715c5841966b5914",
+    "buscoords.csv": "1f2144dcd2bde9be56c322b95258450652c20cee210ff6dfd8a73fd9c7f1fe4f",
+}
+
+
+def pmd_controls(forward, directory):
+    """Send the release, candidate and deliberate error to the same PMD process."""
+    if inventory(PMD_RELEASE) != PMD_DIGESTS:
+        raise ValueError("Changed IEEE 13-bus v0.12.7 reference")
+    shutil.copytree(PMD_RELEASE, directory)
+    wrong = directory / "case.dss"
+    lines = wrong.read_text().splitlines(keepends=True)
+    [index] = [i for i, line in enumerate(lines) if line.startswith("New Transformer.Reg1 ")]
+    lines[index] = lines[index].replace("taps=(1, 1)", "taps=(1, 1.05)")
+    wrong.write_text("".join(lines))
+    # Use the release name for the entry file. The CLI writes network.dss.
+    files = inventory(forward.parent)
+    files["case.dss"] = files.pop(forward.name)
+    return wrong, files
+
+
 def fixed_tap_controls(source, directory):
     """Use the vendor inputs, keeping their written taps before the very first solve."""
     directory.mkdir()
@@ -602,6 +627,9 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
             binary, output_solver_format, forward, target_ir, operating_point, case["family"], pair["check_target_data"])
         if case["id"] == "opendss-ieee13" and target == "dss":
             requests[key + "/pmd-direct"] = ("dss-pmd", forward, target_ir, operating_point)
+            wrong_pmd, pair["pmd_output_sha256"] = pmd_controls(forward, root / "pmd-control")
+            requests[key + "/pmd-release"] = ("dss-pmd", PMD_RELEASE / "case.dss", None, operating_point)
+            requests[key + "/pmd-control"] = ("dss-pmd", wrong_pmd, None, "wrong tap")
             fixed, wrong = fixed_tap_controls(source, root / "fixed")
             requests[key + "/fixed"] = ("dss", fixed, None, "fixed taps")
             requests[key + "/wrong-tap"] = ("dss", wrong, None, "wrong tap")
@@ -1058,7 +1086,17 @@ def main():
                                     for key in ("voltage_V", "admittance_relative_2_norm")),
                 }
             if route + "/pmd-direct" in solved:
-                pair["same_solver_pmd"] = compare(solved[f"{name}/pmd-source"], solved[route + "/pmd-direct"])
+                original = solved[f"{name}/pmd-source"]
+                candidate = solved[route + "/pmd-direct"]
+                baseline = solved[route + "/pmd-release"]
+                pair["same_solver_pmd"] = compare(original, candidate)
+                pair["pmd_release"] = {
+                    "sha256": PMD_DIGESTS,
+                    "runtime": baseline.get("runtime"),
+                    "comparison": compare(original, baseline),
+                    "identical_voltages": "voltage" in baseline and baseline["voltage"] == candidate.get("voltage"),
+                    "wrong_tap": compare(baseline, solved[route + "/pmd-control"]),
+                }
             if f"{name}/pmd-source" in solved and target in ("pmd-json", "pmd-math-json") and route + "/direct" in solved:
                 pair["same_solver_pmd"] = compare(solved[f"{name}/pmd-source"], solved[route + "/direct"])
             if route + "/lightsim-direct" in solved:

@@ -1,8 +1,8 @@
 # Transmission networks
 
-A balanced network is the positive sequence transmission model. All of the
-balanced formats in the [format table](https://github.com/eigenergy/powerio#formats) parse to it, so
-one reader and one writer per format cover all the conversions between them.
+A balanced network is the positive sequence transmission model. The
+balanced readers in the [format catalog](format-catalog.md) share this model.
+Each writer consumes the same model, even for a case read from another format.
 
 ```julia
 using PowerIO
@@ -28,6 +28,13 @@ when a solver wants one. A branch `tap` of `0` means `1`. Thermal ratings use
 ordinary floating-point numbers: zero is a zero bound and positive infinity
 means no bound. Neither changes branch status. Readers and writers translate
 formats such as MATPOWER, whose file value zero means no bound.
+
+Fresh exchange writers convert normalized powers and angles back to the
+units the target expects. On a 100 MVA base, editing a normalized load from
+0.90 to 1.07 pu writes 107 MW. Repeating normalization leaves the units
+unchanged. PowerIO IR keeps the normalized representation. Equipment removed
+during normalization stays absent. A unity tap can no longer distinguish a
+line from a transformer, so affected writers report ambiguous labels.
 
 Sources that describe more than the balanced calculation view, such as XIIDM,
 CGMES, and PSS/E RAW 35, also fill in the detailed connectivity: substations,

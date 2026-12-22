@@ -110,10 +110,25 @@ fn fixed_motor_replays_slip_limits_library_creation_and_edits() {
 }
 
 #[test]
+fn disabled_user_models_only_affect_readiness_after_reactivation() {
+    for option in ["fixed", "variable"] {
+        let source = format!("{MOTOR}userdata=(option={option}) enabled=no");
+        let off = motor(&source);
+        assert!(off.shunts().is_empty() && off.generators().is_empty());
+        assert!(audit_electrical_readiness(&off).is_ready());
+
+        let on = motor(&format!("{source}\nEnable Generator.m"));
+        let fixed = option == "fixed";
+        assert_eq!(audit_electrical_readiness(&on).is_ready(), fixed);
+        assert_eq!(on.shunts().len(), usize::from(fixed));
+        assert_eq!(on.generators().len(), usize::from(!fixed));
+    }
+}
+
+#[test]
 fn unresolved_motor_states_never_become_a_fixed_shunt() {
     for tail in [
         "userdata=(option=variable)",
-        "userdata=(option=fixed) enabled=no",
         "userdata=(option=fixed) phases=1",
         "userdata=(option=fixed) conn=wye",
         "userdata=(option=fixed rs=NaN)",

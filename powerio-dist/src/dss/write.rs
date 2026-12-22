@@ -1966,11 +1966,11 @@ impl DssWriter {
         });
         let mut extras = l.extras.clone();
         strip_emitted_extras(&mut extras, &["kv", "phases", "conn"]);
-        // q that came from a power factor goes back as pf=, so the
-        // engine recomputes its own kvar bit for bit.
+        // Keep the native spelling only while it gives the typed dispatch.
+        // A source hint can survive an edit to either power, even through IR.
         let reactive = match extras.remove("pf").and_then(|v| v.as_f64()) {
-            Some(pf) => format!("pf={}", num(pf)),
-            None => format!("kvar={}", num(kvar)),
+            Some(pf) if loads::factor_matches(kw, kvar, pf) => format!("pf={}", num(pf)),
+            _ => format!("kvar={}", num(kvar)),
         };
         let mut s = format!(
             "New Load.{} bus1={} phases={phases} conn={conn} kv={} kw={} {reactive}",

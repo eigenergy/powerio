@@ -26,6 +26,9 @@
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
+- Fresh exchange writes of normalized networks restore physical powers and
+  angles. Repeated normalization keeps the units unchanged (#1046).
+
 - OpenDSS parsing preserves a normally open switch when either terminal is
   fully open and the switch uses the default electrical parameters (#991,
   Burhan Abdullah in #1017).
@@ -41,6 +44,10 @@
 - OpenDSS export writes a balanced, grounded CIM source with its sequence
   impedance and folds a generated RAVENS impedance branch exactly once (#797).
 
+- The OpenDSS snapshot honors the final enabled state of devices and
+  controls. Disabled equipment no longer contributes demand, injection,
+  shunt admittance or transformer windings to BMOPF (#1066).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
@@ -51,11 +58,21 @@
 - A cached balanced index now rebuilds its bus order, load, shunt and HVDC
   totals after the network changes (#1038).
 
+- C and Julia network views report physical units on normalized inputs.
+  Julia now assembles the same admittance matrix from either unit basis (#1057).
+
+- DC power flow and C bus specifications report MW and degrees for normalized
+  inputs. Typed edits convert powers and phase shifts to the destination
+  units. Rust AC instances expose `physical_specification` (#1048).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 
 - XIIDM and JIIDM element maps identify the emitted bus, line, transformer
   and generator rows and report missing or ambiguous matches (#954).
+
+- IIDM export preserves PSS/E two-terminal DC losses at the stated transfer,
+  uses LCC stations and reports control approximations or missing data (#1054).
 
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
@@ -66,8 +83,14 @@
 - OpenDSS export writes exponential load exponents from BMOPF as model 4
   and reports the voltage band limits (#1062).
 
+- OpenDSS output preserves edits to both active and reactive demand when a
+  retained power factor disagrees with the new load (#1063).
+
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).
+
+- Three-winding star expansion treats roundoff from a cancelling pairwise
+  sum as zero, so AC and DC operators diagnose a zero winding impedance (#1053).
 
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
