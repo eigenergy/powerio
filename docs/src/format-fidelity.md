@@ -75,6 +75,18 @@ readback. A fresh write warns about that extension. When converting
 between Surge and an ampere or PowerModels limit, PowerIO omits the
 unverified current with a diagnostic and keeps the separate MVA rating.
 
+PowerModels uses `status` for switch availability and `state` for
+contact position. PowerIO joins the buses only when both are 1. An
+unavailable switch stays electrically open even if its contacts are
+closed. PowerIO keeps the original pair in the switch extras for IR
+and fresh PowerModels output. Setting the typed switch to closed
+explicitly enables it. Writers that can keep only the electrical
+position report the loss of availability.
+
+If `status` is missing, PowerIO assumes the switch is available.
+If `state` is missing, PowerIO uses `status`, or closed if both are
+missing. A fresh PowerModels write supplies both fields.
+
 The PowerIO PowerModels JSON profile accepts an optional top-level
 `base_frequency` in Hz as a PowerIO metadata extension, not a standard
 PowerModels field. Its value must be a positive finite JSON number; omission
