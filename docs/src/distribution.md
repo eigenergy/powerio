@@ -103,6 +103,10 @@ classes remain unresolved. Active `Action`/`Normal` control execution is
 excluded and reported. Unsupported geometry blocks numerical use or canonical
 conversion. These restrictions do not establish complete static OpenDSS support.
 
+On fresh output the typed active and reactive load demands determine
+the dispatch. The writer reuses a source `pf` while it still gives the
+typed reactive demand. Otherwise it writes `kvar`, including after an IR edit.
+
 OpenDSS load models 1, 5 and 8 carry a typed `BoundedZip` law, including
 low-voltage current interpolation, upper-voltage impedance continuation and ZIP
 dropout. Model 2 remains constant impedance. Models 3 and 4 carry a typed

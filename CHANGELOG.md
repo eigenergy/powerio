@@ -23,6 +23,9 @@
   neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
   separate from emergency limits (#835).
 
+- OpenDSS output preserves edits to both active and reactive demand when a
+  retained power factor disagrees with the new load (#1063).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 

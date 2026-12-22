@@ -54,6 +54,40 @@ def solve_voltage_magnitudes(path: Path) -> dict[str, float]:
     }
 
 
+def validate_edited_load_powers() -> None:
+    """Stale PF hints cannot change a typed P or Q edit on a fresh write."""
+    import powerio
+
+    for phases in (1, 3):
+        for pf in (0.8, -0.8):
+            deck = (
+                f"New Circuit.c phases={phases} basekv=0.24 bus1=b\n"
+                f"New Load.ld bus1=b phases={phases} kv=0.24 kw=12 pf={pf}\n"
+            )
+            module = powerio.parse(io.StringIO(deck), format="dss")
+            if powerio.emit(module, "dss").text != deck:
+                raise AssertionError("unchanged DSS replay lost bytes")
+            for key in ("p_nom", "q_nom"):
+                doc = json.loads(powerio.serialize(module).text)
+                load, = doc["value"]["data"]["loads"]
+                load[key] = [amount / 2 for amount in load[key]]
+                edited = powerio.deserialize(io.StringIO(json.dumps(doc)))
+                dss.Basic.ClearAll()
+                for command in powerio.emit(edited, "dss").text.splitlines():
+                    if command.strip():
+                        dss(command)
+                dss("Set Tolerance=1e-10 MaxIterations=1000")
+                dss("Solve")
+                if not dss.Solution.Converged() or dss.Circuit.SetActiveElement("Load.ld") < 0:
+                    raise AssertionError(f"missing or unsolved edited load for {key}")
+                powers = dss.CktElement.Powers()
+                actual = complex(sum(powers[0::2]), sum(powers[1::2]))
+                expected = complex(6 if key == "p_nom" else 12,
+                                   math.copysign(4.5 if key == "q_nom" else 9, pf))
+                if not abs(actual - expected) < 1e-7:
+                    raise AssertionError(f"{phases} phases, PF {pf}, {key} edit gave {actual}, expected {expected} kVA")
+
+
 def append_result(case: Path, mark: str) -> None:
     out = os.environ.get("PIO_RESULTS_TSV")
     if out:
@@ -152,6 +186,8 @@ def main() -> int:
 
     validate_open_delta()
     print("Both two-phase delta BMOPF projections agree with OpenDSS YPrim")
+    validate_edited_load_powers()
+    print("Edited active and reactive powers agree with eight OpenDSS solves")
     failures: list[str] = []
     for case in FIXTURES:
         try:
