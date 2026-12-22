@@ -7444,15 +7444,8 @@ fn substitute_converter_model(network: &mut BalancedNetwork) -> Vec<String> {
         } else {
             HvdcConvertersMode::Side1RectifierSide2Inverter
         });
-        let mut station_identity = |side: u8| -> String {
-            let mut candidate = format!("{id}-converter{side}");
-            let mut bump = 2;
-            while !used.insert(candidate.clone()) {
-                candidate = format!("{id}-converter{side}-{bump}");
-                bump += 1;
-            }
-            candidate
-        };
+        let mut station_identity =
+            |side: u8| -> String { unused_id(&mut used, &format!("{id}-converter{side}")) };
         let station =
             |identity: &str, loss_factor_percent: f64, setpoint_kv: f64| -> Result<HvdcConverter> {
                 Ok(HvdcConverter {
@@ -7478,6 +7471,16 @@ fn substitute_converter_model(network: &mut BalancedNetwork) -> Vec<String> {
         }
     }
     messages
+}
+
+fn unused_id(used: &mut HashSet<String>, stem: &str) -> String {
+    let mut candidate = stem.to_owned();
+    let mut suffix = 2;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{stem}-{suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 fn has_missing_component_ids(network: &BalancedNetwork) -> bool {
@@ -7659,37 +7662,13 @@ fn derive_detailed_connectivity(
             // reader turns back into the bus number and name.
             let configured_bus =
                 component_id("bus", &format!("B{}", bus.id)).expect("derived bus identity");
-            if let Some(uid) = bus.uid.as_deref()
-                && uid != configured_bus.local_id()
-            {
-                diagnostics.push(
-                    &codes::EMIT_XIIDM.value_substituted,
-                    format!(
-                        "bus {} uid `{uid}` is replaced by configured bus id `{}`",
-                        bus.id,
-                        configured_bus.local_id()
-                    ),
-                );
-            }
-            let properties = psse_bus_properties(bus);
-            if bus.name.is_some() || !properties.is_empty() {
-                detailed.component_metadata.push(ComponentMetadata {
-                    component: configured_bus.clone(),
-                    name: bus.name.clone(),
-                    equipment_container: None,
-                    aliases: Vec::new(),
-                    external_identifiers: Vec::new(),
-                    properties,
-                    fictitious: false,
-                });
-            }
-            detailed.bus_breaker_buses.push(BusBreakerBus {
-                component: configured_bus.clone(),
-                voltage_level: voltage_level.clone(),
-                calculated_bus: Some(bus.id),
-                voltage_kv: Some(bus.vm * bus.base_kv),
-                angle_degrees: Some(bus.va),
-            });
+            add_configured_bus(
+                &mut detailed,
+                bus,
+                &voltage_level,
+                &configured_bus,
+                diagnostics,
+            );
             bus_connections.insert(bus.id, (voltage_level.clone(), configured_bus));
         }
     }
@@ -7899,6 +7878,129 @@ fn validate_derived_xiidm_bus_equipment_ids(network: &BalancedNetwork) -> Result
     Ok(())
 }
 
+fn add_configured_bus(
+    detailed: &mut DetailedConnectivity,
+    bus: &Bus,
+    voltage_level: &ComponentId,
+    configured_bus: &ComponentId,
+    diagnostics: &mut Diagnostics,
+) {
+    if let Some(uid) = bus.uid.as_deref()
+        && uid != configured_bus.local_id()
+    {
+        diagnostics.push(
+            &codes::EMIT_XIIDM.value_substituted,
+            format!(
+                "bus {} uid `{uid}` is replaced by configured bus id `{}`",
+                bus.id,
+                configured_bus.local_id()
+            ),
+        );
+    }
+    let properties = psse_bus_properties(bus);
+    if bus.name.is_some() || !properties.is_empty() {
+        detailed.component_metadata.push(ComponentMetadata {
+            component: configured_bus.clone(),
+            name: bus.name.clone(),
+            equipment_container: None,
+            aliases: Vec::new(),
+            external_identifiers: Vec::new(),
+            properties,
+            fictitious: false,
+        });
+    }
+    detailed.bus_breaker_buses.push(BusBreakerBus {
+        component: configured_bus.clone(),
+        voltage_level: voltage_level.clone(),
+        calculated_bus: Some(bus.id),
+        voltage_kv: Some(bus.vm * bus.base_kv),
+        angle_degrees: Some(bus.va),
+    });
+}
+
+/// Preserve all stated nodes and voltage levels. Each uncovered bus starts
+/// in a separate derived substation so two otherwise unrelated substations
+/// do not become connected through a common synthetic transformer container.
+fn complete_voltage_levels(
+    network: &BalancedNetwork,
+    detailed: &DetailedConnectivity,
+    equipment_ids: &HashMap<&str, &'static str>,
+    diagnostics: &mut Diagnostics,
+) -> Result<Option<DetailedConnectivity>> {
+    let covered: HashSet<_> = detailed
+        .voltage_levels
+        .iter()
+        .flat_map(|level| level.buses.iter().copied())
+        .collect();
+    let mut missing = network
+        .buses()
+        .iter()
+        .filter(|bus| !covered.contains(&bus.id))
+        .peekable();
+    if missing.peek().is_none() {
+        return Ok(None);
+    }
+    // All IIDM identifiers share one namespace, including aliases and the
+    // equipment whose terminals will be completed in the next pass.
+    let mut used: HashSet<_> = equipment_ids.keys().map(|id| (*id).to_owned()).collect();
+    used.insert(network.name().to_owned());
+    macro_rules! reserve {
+        ($($table:ident),+) => {
+            $(used.extend(detailed.$table.iter().map(|row| row.component.local_id().to_owned()));)+
+        };
+    }
+    reserve!(
+        subnetworks,
+        substations,
+        voltage_levels,
+        bus_breaker_buses,
+        busbar_sections,
+        switches,
+        component_metadata
+    );
+    for meta in &detailed.component_metadata {
+        used.extend(meta.aliases.iter().map(|alias| alias.value.clone()));
+    }
+    let mut completed = detailed.clone();
+    for bus in missing {
+        let substation = component_id(
+            "substation",
+            &unused_id(&mut used, &format!("powerio-substation-{}", bus.id)),
+        )?;
+        let level = component_id(
+            "voltage_level",
+            &unused_id(&mut used, &format!("powerio-vl-{}", bus.id)),
+        )?;
+        let configured = component_id("bus", &unused_id(&mut used, &format!("B{}", bus.id)))?;
+        completed.substations.push(Substation {
+            component: substation.clone(),
+            country: None,
+            operator: None,
+            geographical_tags: Vec::new(),
+        });
+        completed.voltage_levels.push(VoltageLevel {
+            component: level.clone(),
+            substation: Some(substation),
+            nominal_kv: bus.base_kv,
+            low_voltage_limit_kv: Some(bus.vmin * bus.base_kv),
+            high_voltage_limit_kv: Some(bus.vmax * bus.base_kv),
+            topology_kind: TopologyKind::BusBreaker,
+            buses: vec![bus.id],
+        });
+        add_configured_bus(&mut completed, bus, &level, &configured, diagnostics);
+        diagnostics.push(
+            &codes::EMIT_XIIDM.value_defaulted,
+            format!(
+                "derived voltage level `{}` and configured bus `{}` for uncovered bus {}",
+                level.local_id(),
+                configured.local_id(),
+                bus.id
+            ),
+        );
+    }
+    Ok(Some(completed))
+}
+
 /// Attach each equipment terminal the stated hierarchy leaves out to its bus
 /// in that hierarchy, so the equipment is written with a terminal.
 ///
@@ -7908,9 +8010,9 @@ fn validate_derived_xiidm_bus_equipment_ids(network: &BalancedNetwork) -> Result
 /// in its bus's voltage level and needs a terminal there. A bus breaker level
 /// takes the terminal on the bus's configured bus. A node breaker level takes
 /// it on a new node, joined to the bus's node by an internal connection,
-/// because an XIIDM node holds at most one equipment terminal. An injection at
-/// a bus that no voltage level contains is not written; the diagnostics name
-/// both outcomes. Returns `None` when nothing changes.
+/// because an XIIDM node holds at most one equipment terminal. The preceding
+/// pass supplies voltage levels for uncovered buses. Returns `None` when
+/// nothing changes.
 fn complete_stated_terminals(
     network: &BalancedNetwork,
     detailed: &DetailedConnectivity,
@@ -8756,7 +8858,7 @@ fn register_xiidm_document_id<'a>(
 fn validate_xiidm_equipment_uid_uniqueness(
     network: &BalancedNetwork,
     emit_detailed_connectivity: bool,
-) -> Result<()> {
+) -> Result<HashMap<&str, &'static str>> {
     let mut omitted_calculation_ids = HashSet::<(&str, &str)>::new();
     if emit_detailed_connectivity && let Some(detailed) = network.detailed_connectivity() {
         for boundary in &detailed.boundary_lines {
@@ -8869,7 +8971,7 @@ fn validate_xiidm_equipment_uid_uniqueness(
         }
     }
     register_ids!(network.transformers_3w(), "three-winding transformer");
-    Ok(())
+    Ok(equipment_ids)
 }
 
 pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
@@ -8905,7 +9007,8 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         .detailed_connectivity()
         .as_deref()
         .is_some_and(|detailed| network.buses().is_empty() || !detailed.voltage_levels.is_empty());
-    validate_xiidm_equipment_uid_uniqueness(network, emit_detailed_connectivity)?;
+    let equipment_ids =
+        validate_xiidm_equipment_uid_uniqueness(network, emit_detailed_connectivity)?;
     let mut diagnostics = Diagnostics::new();
     diagnose_unwritten_bus_areas(network, &mut diagnostics);
     if (network.base_mva() - DEFAULT_BASE_MVA).abs() > 1e-9 {
@@ -9046,10 +9149,12 @@ pub(crate) fn write_xiidm(network: &BalancedNetwork) -> Result<TextEmission> {
         .filter(|detailed| network.buses().is_empty() || !detailed.voltage_levels.is_empty())
     {
         diagnose_xiidm_projection(detailed, &mut diagnostics)?;
-        let projected = collapse_cross_substation_transformers(network, detailed, &mut diagnostics);
-        let detailed = projected.as_ref().unwrap_or(detailed);
+        let levels = complete_voltage_levels(network, detailed, &equipment_ids, &mut diagnostics)?;
+        let detailed = levels.as_ref().unwrap_or(detailed);
         let completed = complete_stated_terminals(network, detailed, &mut diagnostics);
         let detailed = completed.as_ref().unwrap_or(detailed);
+        let projected = collapse_cross_substation_transformers(network, detailed, &mut diagnostics);
+        let detailed = projected.as_ref().unwrap_or(detailed);
         validate_xiidm_tap_changers(detailed)?;
         validate_xiidm_reactive_limits(detailed)?;
         validate_xiidm_dc_emission(detailed)?;

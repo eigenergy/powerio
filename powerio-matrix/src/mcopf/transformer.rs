@@ -391,8 +391,11 @@ fn prepare_ports(
     } = *profile;
     // A rated port on the magnetized winding carries the per unit core
     // admittance of its coil.
+    // BMOPFTools places an explicit no_load_shunt outside the winding
+    // terminal currents. core_shunts still stamps it into the network.
+    let external_core = subtype == "center_tap" && t.extras.contains_key("no_load_shunt");
     let core_on = |winding: usize| -> [f64; 2] {
-        core.filter(|core| core.winding == winding)
+        core.filter(|core| core.winding == winding && !external_core)
             .map_or([0.0, 0.0], |core| {
                 [core.admittance.re * zb, core.admittance.im * zb]
             })
@@ -438,6 +441,10 @@ fn prepare_ports(
                 .transpose()?
         } else if j == usize::from(subtype == "delta_wye") {
             Some(w.s_rating)
+        } else if subtype == "center_tap" {
+            // Each half winding carries at most half the nameplate (IEEE
+            // C57.12.00 Table 7), as the reference engine caps it.
+            Some(t.windings[0].s_rating / 2.0)
         } else {
             None
         };
@@ -759,6 +766,9 @@ fn phase_ports(
         let apparent_current = current.clone();
         let magnetized = (matches!(subtype, "single_phase" | "center_tap") && j == 1)
             || (subtype == "single_phase_autotransformer" && j == 0);
+        // A center-tap half winding is rated on its terminal current, core
+        // branch included, as the reference engine caps it.
+        let through = magnetized && subtype != "center_tap";
         if magnetized {
             current.voltage.push((coil.positive, [g, b]));
             if let Some(n) = coil.negative {
@@ -771,9 +781,9 @@ fn phase_ports(
             negative: coil.negative,
             current,
             current_max: imax[k],
-            apparent_max: if magnetized { None } else { smax[k] },
+            apparent_max: if through { None } else { smax[k] },
         });
-        if magnetized && smax[k].is_some() {
+        if through && smax[k].is_some() {
             tx.ports.push(McOpfTransformerPort {
                 name: format!("w{j}:{k}:through"),
                 positive: coil.positive,

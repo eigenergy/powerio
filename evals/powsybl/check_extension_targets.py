@@ -57,7 +57,7 @@ def check(binary):
         subprocess.run([binary, "serialize", str(source), "-o", str(ir)],
                        check=True, capture_output=True, text=True)
         original = json.loads(ir.read_text())
-        for scenario in ("complete", "disconnected", "omitted-injections", "omitted-branch"):
+        for scenario in ("complete", "disconnected", "partial", "omitted-injections", "omitted-branch"):
             document = copy.deepcopy(original)
             network = document["value"]["data"]
             detailed = network["detailed_connectivity"]
@@ -68,12 +68,19 @@ def check(binary):
                     if terminal["equipment"]["local_id"] in ("G", "BAT"):
                         terminal.pop("bus")
                         terminal["connected"] = False
-            elif scenario.startswith("omitted"):
+            elif scenario == "partial":
                 detailed["voltage_levels"] = [v for v in detailed["voltage_levels"]
                                               if v["component"]["local_id"] == "VL2"]
                 for table in ("bus_breaker_buses", "terminals"):
                     detailed[table] = [v for v in detailed[table]
                                        if v["voltage_level"]["local_id"] == "VL2"]
+            elif scenario.startswith("omitted"):
+                # An unusable *stated* terminal still omits the equipment.
+                # Missing levels alone now produce a valid derived connection.
+                for terminal in detailed["terminals"]:
+                    if terminal["voltage_level"]["local_id"] == "VL1":
+                        terminal.pop("bus", None)
+                        terminal.pop("connectable_bus", None)
                 if scenario == "omitted-branch":
                     network["generators"] = []
                     network["storage"] = []
@@ -85,7 +92,7 @@ def check(binary):
                 result = subprocess.run([binary, "convert", str(ir), "--to", target, "-o", str(output)],
                                         check=True, capture_output=True, text=True)
                 native = pp.network.load(str(output))
-                if scenario in ("complete", "disconnected"):
+                if scenario in ("complete", "disconnected", "partial"):
                     assert set(native.get_generators().index) == {"G"}
                     assert set(native.get_batteries().index) == {"BAT"}
                     controls = native.get_extensions("activePowerControl")
@@ -101,13 +108,22 @@ def check(binary):
                     assert battery_control.attrib["participate"] == "false"
                     assert float(battery_control.attrib["droop"]) == 5
                     assert float(battery_control.attrib["participationFactor"]) == 3
-                    connected = scenario == "complete"
+                    connected = scenario != "disconnected"
+                    if scenario == "partial":
+                        assert set(native.get_voltage_levels().index) == {"powerio-vl-1", "VL2"}
+                        assert set(native.get_lines().index) == {"LINE"}
+                        line = native.get_lines().loc["LINE"]
+                        assert line["voltage_level1_id"] == "powerio-vl-1"
+                        assert line["voltage_level2_id"] == "VL2"
+                        assert line["bus1_id"] == native.get_generators().loc["G", "bus_id"]
+                        assert f"EMIT.{target.upper()}.VALUE_DEFAULTED" in result.stderr
                     assert bool(native.get_generators().loc["G", "connected"]) == connected
                     assert bool(native.get_batteries().loc["BAT", "connected"]) == connected
                     # An in-service line takes precedence over disconnected
                     # injections while stating the same reference bus.
                     expected_slack = "G" if connected else "LINE"
-                    assert native.get_extensions("slackTerminal").loc["VL1", "element_id"] == expected_slack
+                    reference = "powerio-vl-1" if scenario == "partial" else "VL1"
+                    assert native.get_extensions("slackTerminal").loc[reference, "element_id"] == expected_slack
                 else:
                     assert native.get_generators().empty
                     assert native.get_batteries().empty
@@ -145,7 +161,7 @@ def check(binary):
                             raise AssertionError(f"native importer accepted {extension_name} for missing {missing}")
                         negative_controls += 1
                 cases += 1
-    print(f"PASS: {cases} XIIDM/JIIDM cases, {negative_controls} rejected orphan references; "
+    print(f"Passed {cases} XIIDM/JIIDM cases and rejected {negative_controls} orphan references with "
           f"native PowSybl {pp.__version__}")
 
 

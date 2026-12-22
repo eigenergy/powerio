@@ -61,11 +61,61 @@ benchmark resolves each load's active and reactive multipliers by name and
 checks their times and samples across all three comparisons. Missing
 references, invalid samples and unknown controls fail this static check.
 
-CI requires all 12 node voltages and angles to agree for that BMOPF round
-trip. It also requires all 14 bus voltages, angles and relative admittance
-errors within tolerance for MATPOWER case14 through XIIDM, JIIDM, PSS/E
-RAW 33 and 35, and RAWX. RAW 34 requires the same agreement on return to
-MATPOWER. Other reference checks track measurement coverage.
+CI requires agreement on all 12 node voltages and angles for that BMOPF
+round trip. MATPOWER case14 must preserve voltage, angle and admittance
+on all 14 buses through XIIDM, JIIDM, PSS/E RAW 33 and 35, RAWX, Egret
+and PowerModels. RAW 34 and CGMES have the same requirement on return to
+MATPOWER. The two other CGMES directions must preserve admittance.
+
+### Release checks
+
+The report separates exact original file recovery, fields changed on
+fresh write and readback, and independent electrical results. The two
+[seed cases](../validation/native-fidelity.md) have pinned SHA-256 digests
+and a fixed number of applicable electrical checks. Missing comparisons
+reduce measured coverage. `report.json` records each residual and limit
+in `seed_checks`. The summary also gives the number of checks that passed.
+
+* PyPSA must recover all twelve original files byte for byte.
+* Fresh MATPOWER case14 must preserve both voltage quantities, active and
+  reactive flow on 20 branches and admittance. Doubling branch 1–2
+  reactance must fail the admittance test.
+* Fresh IEEE 13-bus OpenDSS export represents a fixed snapshot. The
+  benchmark disables controls on a copy of the original **before** its
+  first solve. It checks voltage magnitude and admittance over all 41
+  labelled nodes and active and reactive flow for 38 branch pairs.
+  The fifth metric, voltage angle, misses the 5.73e-8 degree tolerance in
+  the pilot. It counts as a failure in the score. An absent measurement
+  or a difference above 1.58e-7 degrees also blocks the run. Setting the
+  second tap of Reg1 to 1.05 in a second copy must fail the voltage and
+  admittance checks. The emitted deck is unchanged in both tests.
+  A separate control moves the twelve emitted line declarations after the
+  capacitors, as in the original. Every statement is unchanged. The
+  671–692 switch has a series resistance of 1e-7 ohm and the nodal matrix
+  has a condition number near 2e8. Assembly order affects roundoff. The
+  reordered solve must pass all five tolerances. It cannot raise the score.
+* Replaying automatic regulator actions is unsupported in a fresh file.
+  The original controlled-source comparison stays in `direct`. Its
+  v0.12.7 discrepancy of 137.63 V remains visible and bounded. A voltage
+  difference requires diagnostics for all three omitted controls.
+
+The [v0.12.7 run](https://github.com/eigenergy/powerio/actions/runs/49923381545)
+sets floors of 40 profiles, 37 available inputs, 25 solved sources,
+905 voltage comparisons, 619 pairs with independent readers and 860
+admittance comparisons. Auxiliary checks such as the fixed-tap test do
+not count toward those floors. Pass `--previous path/to/report.json` to
+**both** `benchmark.py` and `check_coverage.py` for a release comparison.
+CI requires a successful main report. It tries the base commit first,
+then earlier main pushes if that run is pending or its artifact has expired.
+Compare separately against the last published release at candidate freeze.
+
+The gate rejects lost coverage or agreement on any comparison and larger
+residuals above tolerance. For an already failing metric, relative changes
+up to one part per million allow for solver roundoff. Pass tolerances stay
+fixed. Review input hashes in `changes.json`, including generated metadata,
+and requalify any change to solver versions, settings or tolerances before
+replacing a baseline.
+
 The full electrical job runs on main, manual dispatch and changes to its
 inputs. The ordinary conversion matrix gate also runs for lockfile changes.
 
@@ -182,8 +232,7 @@ cost policy. The report records these options. A topology change can prevent
 node-by-node comparison when there is no one-to-one bus correspondence.
 
 GitHub also adds the electrical results to the existing Conversion Matrix PR
-comment. Download its evidence from the link in the comment. If a successful
-run for the base commit or the previous revision of the branch has electrical
-evidence, the workflow includes `changes.json`. Use the named differences and the conversion diagnostics to
+comment. Download its evidence from the link in the comment. The workflow includes
+`changes.json` with the previous main revision for comparison. Use the named differences and the conversion diagnostics to
 pick a reader, writer, or model change to test. A second run then shows any
 new differences or checks that stopped running.

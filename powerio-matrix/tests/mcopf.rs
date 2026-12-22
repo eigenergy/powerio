@@ -75,6 +75,38 @@ fn preparation_preserves_coupling_units_source_cost_and_neutral() {
     assert!((src.coils[0].cost - 0.2).abs() < 1e-15);
     assert_eq!(p.voltage_limits.len(), 2);
 }
+/// Use the parsed tie in an IVR network, since the OpenDSS source itself
+/// carries fields outside the IVR profile.
+#[test]
+fn opendss_open_switch_is_an_operable_rated_branch() {
+    let deck = b"New Circuit.tie basekv=0.4 phases=1 bus1=src\n\
+        New Line.tie bus1=source.1.2 bus2=load.1.2 phases=2 switch=y emergamps=120\n\
+        Open Line.tie term=2\n";
+    let module =
+        powerio_dist::parse(powerio_core::Source::from_memory("tie.dss", deck.to_vec()).unwrap())
+            .unwrap();
+    let mut tie = module.value().switches()[0].clone();
+    tie.terminal_map_from = names(&["a", "n"]);
+    tie.terminal_map_to = names(&["a", "n"]);
+    let mut net = network();
+    net.switches_mut().push(tie);
+    for open in [true, false] {
+        net.switches_mut()[0].open = open;
+        let prep = prepare(net.clone());
+        let branch = prep
+            .branches
+            .iter()
+            .find(|b| b.identity == "switch:tie")
+            .unwrap();
+        assert_eq!(branch.open, open);
+        assert_eq!(branch.from, [0, 1]);
+        assert_eq!(branch.to, [2, 3]);
+        for limit in &branch.current_max {
+            assert!((limit.unwrap() - 120. * 230. / 1000.).abs() < 1e-12);
+        }
+    }
+}
+
 #[test]
 fn disabled_limits_and_unknown_selection_have_explicit_semantics() {
     let i = McAcOpfInstance::from_network(network()).unwrap();
@@ -1672,4 +1704,70 @@ fn n_winding_units_with_different_phase_counts_are_refused() {
         error.to_string().contains("different phase counts"),
         "{error}"
     );
+}
+
+/// A center-tap unit carries its nameplate on the primary coil and at most
+/// half of it on each secondary half winding.
+#[test]
+fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
+    let net = parsed(
+        "center.json",
+        &two_bus(
+            &serde_json::json!({"center_tap": {"tx": {
+                "bus_from": "s", "bus_to": "b",
+                "terminal_map_from": ["a", "n"], "terminal_map_to": ["a", "n", "b"],
+                "v_nom_from": 230.0, "v_nom_to": 115.0, "s_rating": 1000.0,
+                "r_series_from": 0.2, "r_series_to": 0.05,
+                "x_series_from": 0.1, "x_series_to": 0.025,
+                "g_no_load": 1e-5, "b_no_load": -2e-5
+            }}}),
+            &["a", "n", "b"],
+        ),
+    );
+    let prep = prepare(net.clone());
+    let rated: Vec<(&str, f64)> = prep.transformers[0]
+        .ports
+        .iter()
+        .filter_map(|port| Some((port.name.as_str(), port.apparent_max?)))
+        .collect();
+    assert_eq!(
+        rated.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["w0:0", "w1:0", "w2:0"]
+    );
+    assert!((rated[1].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    assert!((rated[2].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    let ports = &prep.transformers[0].ports;
+    // The default base is 230²/1000 ohms. Legacy exciting admittance is
+    // across the first leg and contributes to the current being limited.
+    let [g, b] = ports[1].current.voltage[0].1;
+    assert!((g - 1e-5 * 52.9).abs() < 1e-12);
+    assert!((b + 2e-5 * 52.9).abs() < 1e-12);
+    assert_eq!(ports[2].current.voltage, [] as [(usize, [f64; 2]); 0]);
+
+    // BMOPFTools lowers an explicit no_load_shunt as a separate device
+    // connected across the selected winding, outside its terminal rating.
+    for winding in 1..=3 {
+        let mut external = net.clone();
+        let extras = &mut external.transformers_mut()[0].extras;
+        extras.remove("g_no_load");
+        extras.remove("b_no_load");
+        extras.insert(
+            "no_load_shunt".into(),
+            serde_json::json!({"winding":winding, "g":1e-5, "b":-2e-5}),
+        );
+        let prepared = prepare(external);
+        let tx = &prepared.transformers[0];
+        assert!(tx.ports.iter().all(|p| {
+            p.current
+                .voltage
+                .iter()
+                .all(|(_, pair)| *pair == [0.0, 0.0])
+        }));
+        assert!(
+            prepared
+                .shunts
+                .iter()
+                .any(|s| s.identity.ends_with(":core:0"))
+        );
+    }
 }

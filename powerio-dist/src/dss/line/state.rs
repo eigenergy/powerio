@@ -414,6 +414,25 @@ impl State {
         Ok(())
     }
 
+    /// Only the native switch primitive has negligible open-end coupling.
+    /// Compare the resolved matrices after property order, units, inherited
+    /// line codes and the last solve have all taken effect.
+    pub fn is_open_default_switch(&self, actual: &LineMatrices, frequency: f64) -> bool {
+        let [left, right] = &self.closed;
+        if !self.is_switch
+            || !((left.iter().all(|c| !c) && right.iter().all(|c| *c))
+                || (right.iter().all(|c| !c) && left.iter().all(|c| *c)))
+        {
+            return false;
+        }
+        let mut native = Self::new(frequency, "");
+        native.resize_terminals(self.n);
+        native.set_switch(true);
+        native.primitive(frequency).is_ok_and(|default| {
+            actual.r == default.r && actual.x == default.x && actual.b == default.b
+        })
+    }
+
     fn set_switch(&mut self, enabled: bool) {
         self.is_switch = enabled;
         if enabled {
