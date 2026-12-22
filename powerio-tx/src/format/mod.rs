@@ -1357,6 +1357,13 @@ fn static_var_compensator_loss(net: &BalancedNetwork) -> Option<String> {
     })
 }
 
+fn switch_loss(net: &BalancedNetwork) -> Option<String> {
+    let count = net.switches().len();
+    (count != 0).then(|| {
+        format!("{count} switch(es) dropped along with their states and limits. Check the resulting connectivity.")
+    })
+}
+
 /// Shared post-writer checks for scalar and time-series canonical emission.
 fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
     if matches!(
@@ -1366,9 +1373,16 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
             | TargetFormat::Pslf
             | TargetFormat::PowerWorld
             | TargetFormat::SurgeJson
-    ) && let Some(message) = static_var_compensator_loss(net)
-    {
-        conv.push(&format.emit_family().record_dropped, message);
+    ) {
+        let dropped = &format.emit_family().record_dropped;
+        if let Some(message) = static_var_compensator_loss(net) {
+            conv.push(dropped, message);
+        }
+        if format != TargetFormat::PowerModelsJson
+            && let Some(message) = switch_loss(net)
+        {
+            conv.push(dropped, message);
+        }
     }
     let legacy_family = match format {
         TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
