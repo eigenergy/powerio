@@ -61,6 +61,9 @@
   inputs. Typed edits convert powers and phase shifts to the destination
   units. Rust AC instances expose `physical_specification` (#1048).
 
+- Serializing a DC power flow refuses explicit specifications the stored
+  network cannot reproduce. Retain the AC instance for those cases (#1049).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 

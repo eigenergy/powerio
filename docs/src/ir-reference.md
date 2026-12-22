@@ -1473,6 +1473,12 @@ adds a fixed injection of `-pf` at its from bus and `+pt` at its to bus; under
 HVDC lines out, denotes the calculation it did when written, and an `ignore`
 instance is written without the field.
 
+The DC document stores no separate array of boundary conditions. When an
+AC to DC projection keeps an explicit specification that differs from the
+one derived from the network, serialization fails with
+`EMIT.MODULE.SERIALIZE_FAILED`. Store the AC instance and repeat the
+projection after reading it. The same check applies inside DC solutions.
+
 ### powerio.AcPfInstance
 
 Schema definition: `AcPfInstance`.
