@@ -37,6 +37,10 @@
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
+- `build_mc_ac_opf_preparation_with_unbalance` returns selected voltage
+  unbalance limits alongside the IVR preparation. The existing builder still
+  refuses active caps (#1019, Frederik Geth in #1023).
+
 - A cached balanced index now rebuilds its bus order, load, shunt and HVDC
   totals after the network changes (#1038).
 

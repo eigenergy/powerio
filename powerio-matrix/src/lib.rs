@@ -64,10 +64,11 @@ mod acopf;
 mod mcopf;
 pub use mcopf::{
     BoundedLoadLawPolicy, MC_OPF_DROOP_SMOOTHING, McAcOpfAssemblyOptions, McAcOpfPreparation,
-    McOpfAngleLimit, McOpfBranch, McOpfCoil, McOpfComplexRow, McOpfDevice, McOpfDeviceKind,
-    McOpfDroop, McOpfDroopHinge, McOpfDroopTerms, McOpfDroopValue, McOpfLoadLaw,
-    McOpfLoadLawProjection, McOpfShunt, McOpfTerminal, McOpfTransformer, McOpfTransformerCoil,
-    McOpfTransformerPort, McOpfVoltageLimit, build_mc_ac_opf_preparation,
+    McAcOpfPreparationWithUnbalance, McOpfAngleLimit, McOpfBranch, McOpfCoil, McOpfComplexRow,
+    McOpfDevice, McOpfDeviceKind, McOpfDroop, McOpfDroopHinge, McOpfDroopTerms, McOpfDroopValue,
+    McOpfLoadLaw, McOpfLoadLawProjection, McOpfShunt, McOpfTerminal, McOpfTransformer,
+    McOpfTransformerCoil, McOpfTransformerPort, McOpfUnbalanceLimit, McOpfVoltageLimit,
+    build_mc_ac_opf_preparation, build_mc_ac_opf_preparation_with_unbalance,
 };
 mod dc_operators;
 mod dcopf;
