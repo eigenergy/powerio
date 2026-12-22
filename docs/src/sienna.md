@@ -18,6 +18,13 @@ component bases and natural units into the neutral electrical model. Voltage
 angles and phase shifts change between Sienna radians and PowerIO degrees.
 Storage dispatch changes between injection and consumption sign conventions.
 
+PowerSystems.jl distinguishes `REF` and `SLACK`. PowerIO 0.12 maps both
+labels on available buses to `BusType::Ref`. Unavailable buses become
+isolated. A `SLACK` input produces
+`READ.SIENNA.RETAINED_SOURCE_ONLY`. Unchanged source replay keeps that
+spelling. A fresh document uses `REF` and cannot identify a balancing unit
+from the bus type alone. See [angle references and balancing sources](transmission.md#angle-references-and-balancing-sources).
+
 JSON cannot state infinity, and both SiennaSchemas and PowerSystems.jl require
 a numeric `Line.rating`; PowerSystems also requires each three-winding
 winding's rating. An unlimited rating is written as PowerSystems'

@@ -745,6 +745,20 @@ fn an_unnamed_bus_is_written_under_its_number_and_reads_back_unnamed() {
     assert_eq!(again.buses()[0].name.as_deref(), Some("One"));
 }
 
+#[test]
+fn an_offline_machine_retains_its_avr_setting_without_controlling_the_bus() {
+    let mut net = parse_powerworld(SIMULATOR_VOCABULARY_CASE).unwrap();
+    net.buses_mut()[1].kind = crate::network::BusType::Pq;
+    net.generators_mut()[1].in_service = false;
+    for enabled in [true, false] {
+        net.generators_mut()[1].voltage_regulation_on = enabled;
+        let fresh = parse_powerworld(&write_powerworld(&net).text).unwrap();
+        assert_eq!(fresh.buses()[1].kind, crate::network::BusType::Pq);
+        assert!(!fresh.generators()[1].in_service);
+        assert_eq!(fresh.generators()[1].voltage_regulation_on, enabled);
+    }
+}
+
 /// AVR is what makes a bus PV in Simulator. A machine on a PQ bus holds its
 /// Mvar output, as in a MATPOWER power flow, and so does one whose
 /// regulation is off.

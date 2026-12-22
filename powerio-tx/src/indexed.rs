@@ -24,12 +24,13 @@ use crate::hvdc::HvdcInjections;
 use crate::network::{BalancedNetwork, Branch, BusId, BusType, Generator, Switch};
 use crate::{Error, Result};
 
-/// The owned, network-independent derivation behind [`IndexedNetwork`]: the
+/// The owned derivation for one network snapshot behind [`IndexedNetwork`]: the
 /// dense bus-id map plus the per-bus demand/shunt aggregates. Build it once with
 /// [`IndexCore::build`] and reuse it across many [`IndexedNetwork::with_core`]
 /// views of the same [`BalancedNetwork`].
 #[derive(Debug, Clone)]
 pub struct IndexCore {
+    source: std::sync::Weak<crate::network::BalancedNetworkTables>,
     /// Stable bus id → dense index in `[0, n)`.
     bus_id_to_idx: HashMap<BusId, usize>,
     /// Active demand summed per bus (dense index order, MW).
@@ -104,6 +105,7 @@ impl IndexCore {
             }
         }
         Self {
+            source: net.table_identity(),
             bus_id_to_idx,
             pd,
             qd,
@@ -141,26 +143,21 @@ impl<'n> IndexedNetwork<'n> {
         }
     }
 
-    /// Pair `net` with an already-built [`IndexCore`] — no allocation when `net`
-    /// has no 3-winding transformer (the core must have been built from this same
-    /// `net`). When `net` does carry a 3-winding transformer, the view star-lowers
-    /// it and rebuilds the core over the expanded form, since the cached core was
-    /// derived from the unexpanded network.
+    /// Reuse the index without allocating for the original snapshot and
+    /// unchanged clones of it. After an edit, or for a different network,
+    /// derive fresh rows and aggregates. A network with an active three-winding
+    /// transformer always gets a fresh index over its star expansion.
     #[must_use]
     pub fn with_core(net: &'n BalancedNetwork, core: &'n IndexCore) -> Self {
-        match net.expand_transformers_3w() {
-            Cow::Borrowed(net) => Self {
-                net: Cow::Borrowed(net),
-                core: Cow::Borrowed(core),
-            },
-            Cow::Owned(net) => {
-                let core = IndexCore::build(&net);
-                Self {
-                    net: Cow::Owned(net),
-                    core: Cow::Owned(core),
-                }
-            }
+        if !core.source.ptr_eq(&net.table_identity()) {
+            return Self::new(net);
         }
+        let net = net.expand_transformers_3w();
+        let core = match &net {
+            Cow::Borrowed(_) => Cow::Borrowed(core),
+            Cow::Owned(expanded) => Cow::Owned(IndexCore::build(expanded)),
+        };
+        Self { net, core }
     }
 
     /// The underlying network (the star-lowered form when a 3-winding transformer
@@ -884,6 +881,59 @@ mod tests {
         // A view over a cached core sees the same aggregates as a fresh one.
         let net = agg_net();
         let core = IndexCore::build(&net);
+        assert_aggregates(&IndexedNetwork::with_core(&net, &core));
+    }
+
+    #[test]
+    fn cached_view_borrows_an_unchanged_clone_without_retaining_the_tables() {
+        let net = agg_net();
+        let core = IndexCore::build(&net);
+        let same = net.clone();
+        drop(net);
+        {
+            let view = IndexedNetwork::with_core(&same, &core);
+            assert!(matches!(view.core, std::borrow::Cow::Borrowed(_)));
+            assert_aggregates(&view);
+        }
+        drop(same);
+        assert_eq!(core.source.strong_count(), 0);
+        let replacement = agg_net();
+        let fresh = IndexedNetwork::with_core(&replacement, &core);
+        assert!(matches!(fresh.core, std::borrow::Cow::Owned(_)));
+    }
+
+    #[test]
+    fn cached_view_follows_a_load_edit_on_the_original_handle() {
+        let mut net = agg_net();
+        let core = IndexCore::build(&net);
+        net.loads_mut()[0].p += 17.0;
+        let view = IndexedNetwork::with_core(&net, &core);
+        assert_eq!(view.pd(), IndexedNetwork::new(&net).pd());
+    }
+
+    #[test]
+    fn cached_view_matches_fresh_axes_and_aggregates_after_substitution() {
+        let mut net = agg_net();
+        let mut link = Hvdc::new(BusId(1), BusId(2));
+        link.pf = 100.0;
+        link.pt = 97.0;
+        net.hvdc_mut().push(link);
+        let core = IndexCore::build(&net);
+        let mut other = net.clone();
+        other.buses_mut().swap(0, 1);
+        other.shunts_mut()[0].in_service = false;
+        other.loads_mut()[0].bus = BusId(2);
+        other.hvdc_mut()[0].in_service = false;
+        let view = IndexedNetwork::with_core(&other, &core);
+        let fresh = IndexedNetwork::new(&other);
+        assert_eq!(view.bus_index(BusId(1)), fresh.bus_index(BusId(1)));
+        assert_eq!(view.pd(), fresh.pd());
+        assert_eq!(view.qd(), fresh.qd());
+        assert_eq!(view.gs(), fresh.gs());
+        assert_eq!(view.bs(), fresh.bs());
+        assert_eq!(view.p_hvdc(), fresh.p_hvdc());
+        assert_eq!(view.q_hvdc(), fresh.q_hvdc());
+        assert_eq!(view.hvdc_injections().out_of_service, [0]);
         assert_aggregates(&IndexedNetwork::with_core(&net, &core));
     }
 

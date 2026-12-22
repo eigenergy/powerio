@@ -2259,6 +2259,27 @@ def test_emit_result_id_map_names_each_written_row():
     }
 
 
+@pytest.mark.parametrize("target", ["xiidm", "jiidm"])
+def test_iidm_id_map_uses_distinct_line_and_transformer_positions(target):
+    module = powerio.parse(DATA / "case4par.m")
+    rows = powerio.emit(module, target).id_map
+    assert rows["format"] == target
+    assert rows["bus"]["10"]["key"] == "B10"
+    assert rows["gen"]["bus-10-2"]["key"] == "bus-10-2"
+    assert rows["branch"]["30-20"] == {
+        "table": "twoWindingsTransformer",
+        "index": 0,
+        "key": "30-20",
+        "flip": False,
+    }
+    assert rows["branch"]["20-10"] == {
+        "table": "line",
+        "index": 4,
+        "key": "20-10",
+        "flip": False,
+    }
+
+
 def test_emit_matpower_to_each_format():
     for fmt in [
         "powermodels-json",

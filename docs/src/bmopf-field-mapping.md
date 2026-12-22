@@ -90,6 +90,7 @@ parameter field is zero. A field with no typed slot lands in the element's
 | `vpp_min`, `vpp_max` | `vpp_min`, `vpp_max` | Per ordered phase pair. |
 | `vpos_min`, `vpos_max` | `vpos_min`, `vpos_max` | Scalars. |
 | `vneg_max`, `vzero_max` | `vneg_max`, `vzero_max` | Magnitude caps; the lower bound is always zero. |
+| `vuf_max` (written by BMOPFTools, not in the schema) | `extras["vuf_max"]` | Dimensionless cap on the voltage unbalance factor, negative over positive sequence voltage magnitude. Read as an uninterpreted field of the bus. Only `build_mc_ac_opf_preparation_with_unbalance` accepts selected caps. It returns one limit per capped bus and requires exactly three phase terminals. |
 | `vng_max`; read also as `vn_max` (older drafts) | `vn_max` | Neutral to ground cap. Written as `vng_max`. A current document that uses `vn_max` raises the same single `READ.BMOPF.SCHEMA_LEGACY` as `v_*`, and both spellings disagreeing raises `READ.BMOPF.SEMANTIC_INVALID`. |
 | `geo` | `location` and `MulticonductorNetwork::geo` | A GeoJSON Point in the system `meta.crs` names. Written for every bus with a finite location. The reader also accepts the `extras.geojson` FeatureCollection that PowerIO 0.11 wrote, when no element carries a `geo` field; it is never written. |
 | `longitude`, `latitude` | `location` and `MulticonductorNetwork::geo` | The pre-schema BMOPFTools coordinate fields, outside every schema version. Read into the coordinate space as WGS84; never written back. |
@@ -328,7 +329,7 @@ that constraints are active for the elements present.
 
 | Family | The BMOPF fields it activates |
 | --- | --- |
-| `terminal_voltage_bounds` | `bus.vpg_min`, `vpg_max`, `vpn_min`, `vpn_max`, `vpp_min`, `vpp_max`, `vpos_min`, `vpos_max`, `vneg_max`, `vzero_max`, `vng_max` |
+| `terminal_voltage_bounds` | `bus.vpg_min`, `vpg_max`, `vpn_min`, `vpn_max`, `vpp_min`, `vpp_max`, `vpos_min`, `vpos_max`, `vneg_max`, `vzero_max`, `vng_max`, and the `vuf_max` extension |
 | `conductor_limits` | `line.i_max`, `line.s_max`, `linecode.i_max`, `linecode.s_max`, `switch.i_max`, `transformer.i_max_from`, `transformer.i_max_to` |
 | `generator_capability` | `generator.p_min`, `p_max`, `q_min`, `q_max`, `s_max`, `i_max`, and the same bounds on an IBR |
 
