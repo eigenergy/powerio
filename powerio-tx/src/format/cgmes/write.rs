@@ -7395,31 +7395,46 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
     eq.body.push_str(&limit_doc.body);
     eq.body.push_str(&limit_body.body);
 
-    // --- island (SV) --------------------------------------------------------
-    let refs: Vec<&crate::network::Bus> = net
-        .buses()
-        .iter()
-        .filter(|b| b.kind == BusType::Ref)
-        .collect();
-    if let Some(slack) = refs.first() {
-        let island = det_mrid("island", "1");
-        sv.named("TopologicalIsland", &island, "island");
+    // --- islands (SV) -------------------------------------------------------
+    for (i, component) in net.calc_islands().islands.iter().enumerate() {
+        let Some(&angle) = component.references.first() else {
+            w.warnings.push_as(
+                &codes::EMIT_CGMES.reference_missing,
+                format!(
+                    "AC island at bus {} has no angle reference; omitted its SV TopologicalIsland",
+                    component.buses[0]
+                ),
+            );
+            continue;
+        };
+        if component.references.len() > 1 {
+            w.warnings.push_as(
+                &codes::EMIT_CGMES.value_collapsed,
+                format!(
+                    "AC island has {} angle references; SV names the lowest bus id {angle}",
+                    component.references.len()
+                ),
+            );
+        }
+        let number = i + 1;
+        let island = det_mrid("island", &number.to_string());
+        let name = if i == 0 {
+            "island".to_owned()
+        } else {
+            format!("island {number}")
+        };
+        sv.named("TopologicalIsland", &island, &name);
         sv.reference(
             "TopologicalIsland.AngleRefTopologicalNode",
-            &bus_mrid(bus_mrids, slack.id),
+            &bus_mrid(bus_mrids, angle),
         );
-        for bus in net.buses() {
+        for &id in &component.buses {
             sv.reference(
                 "TopologicalIsland.TopologicalNodes",
-                &bus_mrid(bus_mrids, bus.id),
+                &bus_mrid(bus_mrids, id),
             );
         }
         sv.close("TopologicalIsland");
-    } else {
-        w.warnings.push_as(
-            &codes::EMIT_CGMES.reference_missing,
-            "no reference bus: the SV island has no angle reference",
-        );
     }
 
     // --- unrepresented families ------------------------------------------------

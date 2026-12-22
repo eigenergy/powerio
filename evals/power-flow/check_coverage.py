@@ -3,14 +3,22 @@
 import argparse
 import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 
-from benchmark import MEASURED, PAIRWISE, REFERENCE_CASES, TOLERANCE, coverage, report_changes
+from benchmark import (
+    MEASURED,
+    PAIRWISE,
+    PMD_DIGESTS,
+    REFERENCE_CASES,
+    TOLERANCE,
+    coverage,
+    report_changes,
+)
 from native_fidelity import CASES
 
-# Full v0.12.7 corpus, f3fad6ff. These also apply when no previous run can be downloaded.
-MINIMUM = {"profiles": 40, "fixtures": 37, "solved": 25, "voltages": 905, "independent": 619, "admittances": 860}
+# Full v0.12.7 corpus plus the IIDM comparisons enabled by #1052.
+MINIMUM = {"profiles": 40, "fixtures": 37, "solved": 25, "voltages": 919, "independent": 631, "admittances": 874}
 YBUS = "admittance_relative_2_norm"
 
 
@@ -18,7 +26,56 @@ def finite(error):
     return type(error) in (int, float) and math.isfinite(error) and error >= 0
 
 
-def regressions(changes):
+# Largest v0.12.7 residuals measured across Linux x86-64 and macOS arm64.
+# These bound the reference solve separately from the agreement tolerances.
+PMD_REFERENCE_MAX = {"voltage_V": 0.0073193393695873965, "angle_deg": 0.00013198197942249947}
+
+
+def pmd_reference_failures(cell):
+    pair = cell.get("pmd_release", {})
+    if pair.get("sha256") != PMD_DIGESTS or not pair.get("runtime") or not cell.get("pmd_output_sha256"):
+        yield "missing IEEE 13-bus PMD reference provenance"
+    for name in ("comparison", "wrong_tap"):
+        result = pair.get(name, {})
+        for key, maximum in PMD_REFERENCE_MAX.items():
+            metric = result.get("metrics", {}).get(key, {})
+            value = metric.get("maximum_difference")
+            if (result.get("nodes_compared") != 41 or not result.get("independent_readers")
+                    or not finite(value) or metric.get("status") not in MEASURED):
+                yield f"missing IEEE 13-bus PMD {name} {key}"
+            elif name == "wrong_tap" and (value <= TOLERANCE[key] or metric["status"] != "different"):
+                yield f"IEEE 13-bus PMD failed to detect the changed regulator tap in {key}"
+            elif name == "comparison" and value > maximum:
+                yield f"IEEE 13-bus PMD reference {key} exceeds v0.12.7 ({value} vs {maximum})"
+    if cell.get("pmd_output_sha256") == PMD_DIGESTS and pair.get("identical_voltages") is not True:
+        yield "IEEE 13-bus PMD returned different voltages for identical inputs"
+
+
+def paired_pmd(old, new):
+    """Only substitute a contemporaneous residual for a proven repeat of the release deck."""
+    prior = old.get("same_solver_pmd", {}).get("metrics", {})
+    if "pmd_output_sha256" not in old:
+        # Reports before #1073 lack digests. Recognize only the two verified
+        # residual pairs from main at 64b90054 and the v0.12.7 release.
+        if tuple(prior.get(k, {}).get("maximum_difference") for k in ("voltage_V", "angle_deg")) not in (
+            (0.007319283966353396, 0.00013197670308275067),
+            (0.0073193393695873965, 0.00013197707016258595),
+        ):
+            return {}
+    elif old["pmd_output_sha256"] != PMD_DIGESTS or list(pmd_reference_failures(old)):
+        return {}
+    if new.get("pmd_output_sha256") != PMD_DIGESTS or list(pmd_reference_failures(new)):
+        return {}
+    reference = new["pmd_release"]["comparison"]
+    candidate = new.get("same_solver_pmd", {})
+    if (candidate.get("nodes_compared") != 41 or not candidate.get("independent_readers")
+            or candidate.get("matched_labels") != reference.get("matched_labels")):
+        return {}
+    return {k: reference["metrics"][k]["maximum_difference"] for k in PMD_REFERENCE_MAX
+            if reference["metrics"][k] == candidate.get("metrics", {}).get(k)}
+
+
+def regressions(changes, paired=None):
     """Compare one check at a time. Gaining coverage elsewhere cannot cancel a loss."""
     for item in changes["changes"]:
         name = "/".join(item[key] for key in ("input", "output_format", "comparison", "metric"))
@@ -39,8 +96,11 @@ def regressions(changes):
                 if not finite(after[1]):
                     yield f"{name} lost its finite residual"
                 elif after[1] > limit and (before[0] == "agree" or after[1] > before[1] * (1 + 1e-6)):
-                    # Exception for solver roundoff on an already failing metric.
-                    # The pass tolerance itself never changes.
+                    if (paired and item["input"] == "opendss-ieee13" and item["output_format"] == "dss"
+                            and item["comparison"] == "same_solver_pmd" and before[0] == after[0] == "different"
+                            and before[2] == after[2] == 41 and after[1] == paired.get(item["metric"])):
+                        print(f"{name} increased from {before[1]} to {after[1]}, identical to paired v0.12.7")
+                        continue
                     yield f"{name} residual increased from {before[1]} to {after[1]}"
 
 
@@ -59,8 +119,48 @@ def lost_stages(name, previous, current):
                 yield f"{name}/{target} lost {stage}"
 
 
+IIDM_FLOWS = ("branch_active_MW", "branch_reactive_Mvar")
+# Surge case14 remains exploratory. Keep its current discrepancies
+# visible even if the previous main run predates the new element maps.
+SURGE_MAXIMUM = {"voltage_pu": 4.365e-7, "angle_deg": 4.293e-4,
+                 "branch_active_MW": 3.945e-3, "branch_reactive_Mvar": 1.591e-3}
+
+
+def iidm_failures(cases):
+    """Require the fourteen comparisons unlocked by the IIDM element maps."""
+    for source, buses, branches in (("powermodels-case30", 30, 41), ("egret-case14", 14, 20),
+                                    ("surge-case14", 14, 20), ("deepmind-opfdata", 14, 20)):
+        independent = source != "deepmind-opfdata"
+        directions = ("direct", "target_vs_return") if independent else ("direct",)
+        if source == "surge-case14":
+            directions += ("single_slack_direct", "single_slack_return")
+        for target in ("xiidm", "jiidm"):
+            pair = cases.get(source, {}).get("conversions", {}).get(target, {})
+            for direction in directions:
+                name = f"{source}/{target}/{direction}"
+                result = pair.get(direction, {})
+                metrics = result.get("metrics", {})
+                if independent and result.get("independent_readers") is not True:
+                    yield f"{name} needs independent readers"
+                for field in IIDM_FLOWS:
+                    if metrics.get(field, {}).get("branches_compared") != branches:
+                        yield f"{name} needs all {branches} branches for {field}"
+                if source != "surge-case14" or direction.startswith("single_slack_"):
+                    yield from reference_failures(result, name, buses, ("voltage_pu", "angle_deg", *IIDM_FLOWS, YBUS))
+                    continue
+                yield from reference_failures(result, name, buses, (YBUS,))
+                for field, bound in SURGE_MAXIMUM.items():
+                    metric = metrics.get(field, {})
+                    error = metric.get("maximum_difference")
+                    if not finite(error) or error > bound:
+                        yield f"{name} missing or worse {field} ({error}, maximum {bound})"
+                    elif metric.get("status") != ("agree" if error <= TOLERANCE[field] else "different"):
+                        yield f"{name} mislabeled {field} ({error})"
+
+
 def corpus_failures(report, previous=None):
     cases = report["cases"]
+    yield from iidm_failures(cases)
     counts = coverage(cases)
     for key, required in MINIMUM.items():
         if counts[key] < required:
@@ -81,7 +181,9 @@ def corpus_failures(report, previous=None):
                 yield f"{name} profile disappeared"
                 continue
             yield from lost_stages(name, old, cases[name])
-        yield from regressions(changes)
+        old = previous["cases"].get("opendss-ieee13", {}).get("conversions", {})
+        new = cases.get("opendss-ieee13", {}).get("conversions", {})
+        yield from regressions(changes, paired_pmd(old.get("dss", {}), new.get("dss", {})))
 
 
 def fixed_tap_failures(case):
@@ -188,6 +290,7 @@ def main(path, previous=None):
     raw35 = cases["psse-raw35-case14"]["conversions"]["psse35"]["direct"]
     require_metric(raw35, "PSS/E RAW 35 case14 with two islands", "admittance_relative_2_norm")
     failed.extend(fixed_tap_failures(cases["opendss-ieee13"]))
+    failed.extend(pmd_reference_failures(cases["opendss-ieee13"]["conversions"]["dss"]))
     ravens = cases["mg-ravens-case3"]
     require_metric(ravens["upstream_companion_comparison"], "MG-RAVENS upstream OpenDSS example", "voltage_V")
     for stage in PAIRWISE:

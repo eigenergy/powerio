@@ -256,6 +256,10 @@ pub mod codes {
         READ_PSLF_RETAINED_SOURCE_ONLY = "READ.PSLF.RETAINED_SOURCE_ONLY", Remark,
             "a PSLF section survives in the retained source or in extras only";
 
+        READ_PANDAPOWER_DCLINE_PF_ONLY = "READ.PANDAPOWER.DCLINE_PF_ONLY", Remark,
+            "the DC link uses pandapower power flow semantics, which differ from its native OPF constraint";
+        EMIT_PANDAPOWER_DCLINE_PF_ONLY = "EMIT.PANDAPOWER.DCLINE_PF_ONLY", Remark,
+            "the DC link targets pandapower power flow semantics, which differ from its native OPF constraint";
         READ_PANDAPOWER_FIELD_DROPPED = "READ.PANDAPOWER.FIELD_DROPPED", Warning,
             "a pandapower field with no canonical home was dropped";
         READ_CGMES_RECORD_UNMAPPED = "READ.CGMES.RECORD_UNMAPPED", Warning,

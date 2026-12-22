@@ -11588,9 +11588,7 @@ Q
         close_to(terminal.calc_active_loss(), 4.441_378_558_509, 1e-9);
     }
 
-    #[test]
-    fn reads_and_writes_a_two_terminal_dc_line() {
-        let raw = r"0, 100.00, 33, 0, 0, 60.00 / x
+    const TWO_TERMINAL_LINE: &str = r"0, 100.00, 33, 0, 0, 60.00 / x
 CASE
 COMMENT
 1,'B1          ', 230.0,3,1,1,1,1.0,0.0,1.1,0.9,1.1,0.9
@@ -11609,7 +11607,127 @@ COMMENT
 0 / END OF TWO-TERMINAL DC DATA, BEGIN VSC DC LINE DATA
 Q
 ";
-        let net = parse_psse(raw).unwrap();
+
+    fn iidm_projection(
+        net: &BalancedNetwork,
+        target: TargetFormat,
+    ) -> (BalancedNetwork, Vec<Diagnostic>) {
+        let out = crate::format::emit_value_text(net, target).unwrap();
+        let read = match target {
+            TargetFormat::Xiidm => crate::format::xiidm::parse_xiidm_source,
+            TargetFormat::Jiidm => crate::format::xiidm::parse_jiidm_source,
+            _ => unreachable!(),
+        };
+        (
+            read(&out.text, &mut Diagnostics::new()).unwrap(),
+            out.diagnostics,
+        )
+    }
+
+    #[test]
+    fn iidm_preserves_psse_lcc_losses_and_reports_the_control_projection() {
+        use crate::network::HvdcConverterKind;
+        for (mode, demand) in [(1, 350.0), (2, 700.0), (0, 350.0)] {
+            let raw =
+                TWO_TERMINAL_LINE.replace("1, 2.5, 350.0,", &format!("{mode}, 2.5, {demand},"));
+            let net = parse_psse(&raw).unwrap();
+            for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+                let (back, diagnostics) = iidm_projection(&net, target);
+                let line = &back.hvdc()[0];
+                for station in [&line.converter1, &line.converter2] {
+                    let station = station.as_ref().unwrap();
+                    assert_eq!(station.kind, HvdcConverterKind::Lcc);
+                    assert_eq!(station.voltage_regulator_on, None);
+                    close(station.power_factor.unwrap(), 1.0);
+                }
+                close(line.resistance_ohm.unwrap(), 2.5);
+                close(line.nominal_voltage_kv.unwrap(), 500.0);
+                close(line.pf, 350.0);
+                close(line.pt, 348.775);
+                assert_eq!(line.in_service, mode != 0);
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.code().ends_with(".FIELD_DROPPED")
+                            && d.message().contains("LCC")
+                            && d.message().contains("power factor"))
+                );
+                assert!(
+                    !diagnostics
+                        .iter()
+                        .any(|d| d.message().contains("its own loss model"))
+                );
+                let (twice, _) = iidm_projection(&back, target);
+                assert_eq!(line.converter1, twice.hvdc()[0].converter1);
+            }
+            assert_eq!(net.hvdc()[0].resistance_ohm, None);
+        }
+    }
+
+    #[test]
+    fn iidm_lcc_does_not_restore_stale_psse_parameters() {
+        use crate::network::HvdcConverterKind;
+        let mut net = parse_psse(TWO_TERMINAL_LINE).unwrap();
+        let edited = &mut net.hvdc_mut()[0];
+        edited.pt = 345.0;
+        edited.qf = -35.0;
+        edited.qt = -69.0;
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let (back, diagnostics) = iidm_projection(&net, target);
+            let line = &back.hvdc()[0];
+            close(line.pt, 345.0);
+            close(line.resistance_ohm.unwrap(), 5.0 / 0.49);
+            let rectifier = line.converter1.as_ref().unwrap();
+            assert_eq!(rectifier.kind, HvdcConverterKind::Lcc);
+            close(rectifier.power_factor.unwrap(), 1.0 / 1.01_f64.sqrt());
+            close(
+                line.converter2.as_ref().unwrap().power_factor.unwrap(),
+                1.0 / 1.04_f64.sqrt(),
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("RDC") && d.message().contains("setpoint"))
+            );
+        }
+    }
+
+    #[test]
+    fn iidm_diagnoses_a_psse_schedule_without_a_dc_voltage() {
+        let raw = TWO_TERMINAL_LINE.replace(", 500.0,", ", 0.0,");
+        let net = parse_psse(&raw).unwrap();
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let (_, diagnostics) = iidm_projection(&net, target);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.code().ends_with(".FIELD_DROPPED")
+                        && d.message().contains("PSS/E LCC")
+                        && d.message().contains("VSC"))
+            );
+        }
+    }
+
+    #[test]
+    fn iidm_keeps_the_inverter_schedule_at_the_stated_terminal_powers() {
+        let raw = TWO_TERMINAL_LINE.replace(", 350.0,", ", -350.0,");
+        let net = parse_psse(&raw).unwrap();
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let (back, diagnostics) = iidm_projection(&net, target);
+            let line = &back.hvdc()[0];
+            close(line.pf, 351.225);
+            close(line.pt, 350.0);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("RDC") && d.message().contains("setpoint"))
+            );
+        }
+    }
+
+    #[test]
+    fn reads_and_writes_a_two_terminal_dc_line() {
+        let net = parse_psse(TWO_TERMINAL_LINE).unwrap();
         assert_eq!(net.hvdc().len(), 1, "the two-terminal DC line was read");
         let dc = &net.hvdc()[0];
         assert_eq!(dc.from, BusId(4), "rectifier bus is the from end");

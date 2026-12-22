@@ -217,6 +217,74 @@ fn exponential_bands_preserve_native_defaults_and_typed_edits() {
 }
 
 #[test]
+fn bmopf_exponents_return_as_native_cvr_with_a_voltage_band() {
+    let module = parse(include_str!(
+        "../../tests/data/dist/micro/onephase_cvr_load.dss"
+    ));
+    let nominal = emit_value(module.value(), DistTargetFormat::BmopfJson);
+    assert!(
+        nominal
+            .warnings
+            .iter()
+            .any(|s| s.contains("voltage-band transitions"))
+    );
+    let net = helpers::parse_bmopf_str(&nominal.text).unwrap();
+    let expected = &net.loads()[0].voltage_model;
+    assert!(matches!(expected, DistLoadVoltageModel::Exponential { .. }));
+    let fresh = emit_value(&net, DistTargetFormat::Dss);
+    assert!(fresh.text.contains("model=4 cvrwatts=1.4 cvrvars=2"));
+    assert!(
+        fresh
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("EMIT.DSS.VALUE_SUBSTITUTED") && w.contains("outside"))
+    );
+    let restored = parse(&fresh.text);
+    let load = restored
+        .value()
+        .loads()
+        .iter()
+        .find(|l| l.name == "ld1")
+        .unwrap();
+    assert_eq!(&load.voltage_model.without_voltage_bounds(), expected);
+    for volts in [48., 180., 222., 240., 270.] {
+        assert_eq!(
+            load.voltage_model.power_scale(0, volts),
+            expected.power_scale(0, volts)
+        );
+    }
+}
+
+#[test]
+fn nominal_exponents_split_by_phase_and_override_stale_cvr_values() {
+    let mut module = parse(
+        "New Circuit.c phases=3 basekv=.416\nNew Load.l phases=3 bus1=b.1.2.3.0 kv=.416 kw=3 kvar=1.5 model=4\n",
+    );
+    let load = &mut module.value_mut().loads_mut()[0];
+    load.voltage_model = DistLoadVoltageModel::Exponential {
+        v_nom: vec![240.; 3],
+        gamma_p: vec![0., 0.8, 1.4],
+        gamma_q: vec![2., 1.4, 0.4],
+    };
+    for key in ["cvrwatts", "cvrvars"] {
+        load.extras.insert(key.into(), 9.0.into());
+    }
+    let expected = load.voltage_model.clone();
+    let output = emit_value(module.value(), DistTargetFormat::Dss);
+    assert_eq!(output.text.matches("model=4").count(), 3);
+    let back = parse(&output.text);
+    assert_eq!(back.value().loads().len(), 3);
+    for (phase, branch) in back.value().loads().iter().enumerate() {
+        for volts in [186., 240., 260.] {
+            assert_eq!(
+                branch.voltage_model.power_scale(0, volts),
+                expected.power_scale(phase, volts)
+            );
+        }
+    }
+}
+
+#[test]
 fn per_branch_exponents_survive_dss_decomposition() {
     let mut module = parse(
         "New Circuit.c phases=3 basekv=.416\nNew Load.l phases=3 bus1=b.1.2.3.0 kv=.416 kw=3 kvar=1.5 model=4\n",
@@ -484,4 +552,49 @@ fn an_inactive_component_is_not_evaluated() {
         zip.power_scale(0, 8.0).unwrap(),
         zip.power_scale_where(0, 8.0, [true, true]).unwrap()
     );
+}
+
+#[test]
+fn nominal_exponential_emits_native_model_4_cvr() {
+    let mut module = parse(
+        "New Circuit.c phases=1 basekv=0.24\nNew Load.ld1 phases=1 bus1=b.1.0 kv=0.24 kw=15 kvar=5 model=1\n",
+    );
+    module.value_mut().loads_mut()[0].voltage_model = DistLoadVoltageModel::Exponential {
+        v_nom: vec![240.],
+        gamma_p: vec![1.4],
+        gamma_q: vec![2.0],
+    };
+    let output = emit_value(module.value(), DistTargetFormat::Dss);
+    assert!(
+        output.text.contains("model=4 cvrwatts=1.4 cvrvars=2"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output
+            .warnings
+            .iter()
+            .any(|s| s.contains("native voltage-band fallback")),
+        "{:?}",
+        output.warnings
+    );
+    assert!(
+        !output
+            .warnings
+            .iter()
+            .any(|s| s.contains("no OpenDSS load model code")),
+        "{:?}",
+        output.warnings
+    );
+    let back = parse(&output.text);
+    let law = &back.value().loads()[0].voltage_model;
+    let expected = &module.value().loads()[0].voltage_model;
+    // Inside the nominal interval the native law is the stated exponential.
+    for voltage in [228., 240., 252.] {
+        assert_eq!(
+            law.power_scale(0, voltage).unwrap(),
+            expected.power_scale(0, voltage).unwrap(),
+            "at {voltage} V"
+        );
+    }
 }

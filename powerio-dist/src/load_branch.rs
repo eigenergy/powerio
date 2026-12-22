@@ -9,7 +9,115 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::connection::{calc_connection_channels, calc_mapped_neutral_position};
 use crate::diagnostics::codes as C;
-use crate::model::{Configuration, DistLoad, MulticonductorNetwork};
+use crate::model::{Configuration, DistLoad, DistLoadVoltageModel, MulticonductorNetwork};
+
+pub(crate) fn parameters(model: &DistLoadVoltageModel) -> Vec<&[f64]> {
+    match model {
+        DistLoadVoltageModel::ConstantPower { v_nom }
+        | DistLoadVoltageModel::ConstantCurrent { v_nom }
+        | DistLoadVoltageModel::ConstantImpedance { v_nom }
+        | DistLoadVoltageModel::BoundedConstantPower { v_nom, .. } => vec![v_nom],
+        DistLoadVoltageModel::Exponential {
+            v_nom,
+            gamma_p,
+            gamma_q,
+        }
+        | DistLoadVoltageModel::BoundedExponential {
+            v_nom,
+            gamma_p,
+            gamma_q,
+            ..
+        } => vec![v_nom, gamma_p, gamma_q],
+        DistLoadVoltageModel::Zip {
+            v_nom,
+            alpha_z,
+            alpha_i,
+            alpha_p,
+            beta_z,
+            beta_i,
+            beta_p,
+        }
+        | DistLoadVoltageModel::BoundedZip {
+            v_nom,
+            alpha_z,
+            alpha_i,
+            alpha_p,
+            beta_z,
+            beta_i,
+            beta_p,
+            ..
+        } => vec![v_nom, alpha_z, alpha_i, alpha_p, beta_z, beta_i, beta_p],
+    }
+}
+
+pub(crate) fn phase_model(model: &DistLoadVoltageModel, phase: usize) -> DistLoadVoltageModel {
+    let mut model = model.clone();
+    let arrays = match &mut model {
+        DistLoadVoltageModel::ConstantPower { v_nom }
+        | DistLoadVoltageModel::ConstantCurrent { v_nom }
+        | DistLoadVoltageModel::ConstantImpedance { v_nom }
+        | DistLoadVoltageModel::BoundedConstantPower { v_nom, .. } => vec![v_nom],
+        DistLoadVoltageModel::Exponential {
+            v_nom,
+            gamma_p,
+            gamma_q,
+        }
+        | DistLoadVoltageModel::BoundedExponential {
+            v_nom,
+            gamma_p,
+            gamma_q,
+            ..
+        } => vec![v_nom, gamma_p, gamma_q],
+        DistLoadVoltageModel::Zip {
+            v_nom,
+            alpha_z,
+            alpha_i,
+            alpha_p,
+            beta_z,
+            beta_i,
+            beta_p,
+        }
+        | DistLoadVoltageModel::BoundedZip {
+            v_nom,
+            alpha_z,
+            alpha_i,
+            alpha_p,
+            beta_z,
+            beta_i,
+            beta_p,
+            ..
+        } => vec![v_nom, alpha_z, alpha_i, alpha_p, beta_z, beta_i, beta_p],
+    };
+    for (i, values) in arrays.into_iter().enumerate() {
+        // Empty nominal voltages are a supported legacy convention. Public
+        // emission validates every supplied array before selecting a branch.
+        if i != 0 || values.len() != 1 {
+            *values = values.get(phase).copied().into_iter().collect();
+        }
+    }
+    model
+}
+
+pub(crate) fn validate_voltage_arrays(load: &DistLoad) -> Result<(), String> {
+    let n = load.p_nom.len();
+    for (i, array) in parameters(&load.voltage_model).iter().enumerate() {
+        let legacy_scalar_voltage = i == 0
+            && array.len() == 1
+            && !matches!(
+                load.voltage_model,
+                DistLoadVoltageModel::BoundedZip { .. }
+                    | DistLoadVoltageModel::BoundedExponential { .. }
+                    | DistLoadVoltageModel::BoundedConstantPower { .. }
+            );
+        if (i != 0 || !array.is_empty()) && array.len() != n && !legacy_scalar_voltage {
+            return Err(format!(
+                "load {}: voltage-law array must align with its {n} power branches",
+                load.name
+            ));
+        }
+    }
+    Ok(())
+}
 
 const MAX_LOAD_NAME_BYTES: usize = 65_536;
 
@@ -279,14 +387,7 @@ pub fn resolve_load_branches(
     }
 
     let declared_refs: Vec<&str> = bus.terminals.iter().map(String::as_str).collect();
-    let channels = if load.configuration == Configuration::Delta
-        && load.terminal_map.len() == 3
-        && branch_count == 2
-    {
-        // OpenDSS two-phase open-delta load (`phases=2 conn=delta` with 3 conductors):
-        // branch 0 connects terminal 0 -> 1 and branch 1 connects terminal 1 -> 2.
-        vec![(0_usize, Some(1_usize)), (1_usize, Some(2_usize))]
-    } else {
+    let channels = {
         let neutral = if load.configuration == Configuration::Wye {
             let found = calc_mapped_neutral_position(
                 &declared_refs,
@@ -326,7 +427,7 @@ pub fn resolve_load_branches(
         })?
         .into_iter()
         .map(|ch| (ch.from, ch.to))
-        .collect()
+        .collect::<Vec<_>>()
     };
 
     let mut out = Vec::with_capacity(channels.len());

@@ -596,10 +596,13 @@ fn every_leakage_base_states_one_physical_impedance() {
     let stated =
         calc_transformer_leakage_impedances(&regulator, &TransformerLeakageBase::StatedOhms)
             .unwrap();
-    let n = 1.0 / 1.05;
+    // The sum of the two sides, whatever the tap.
+    assert_eq!(stated[0][1], Complex64::new(0.5 + 0.25, 2.0 + 0.5));
+    regulator.windings[1].tap = 0.95;
     assert_eq!(
-        stated[0][1],
-        Complex64::new(0.5 + n * n * 0.25, 2.0 + n * n * 0.5)
+        calc_transformer_leakage_impedances(&regulator, &TransformerLeakageBase::StatedOhms)
+            .unwrap()[0][1],
+        stated[0][1]
     );
 }
 
