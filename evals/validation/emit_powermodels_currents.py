@@ -14,7 +14,8 @@ def generate(seed):
             row = json.loads(seed.read_text())
             row.update(baseMVA=base, per_unit=bool(pu), dcline={})
             row["branch"]["1"].update(c_rating_a=50, c_rating_b=60, c_rating_c=70)
-            row["switch"]["1"]["current_rating"] = 40
+            # Exercise all combinations of availability and position.
+            row["switch"]["1"].update(current_rating=40, status=int(base == 100), state=pu)
             row["storage"]["1"]["current_rating"] = 20
             path = seed.with_suffix(f".currents-{base}-{pu}.json")
             path.write_text(json.dumps(row))

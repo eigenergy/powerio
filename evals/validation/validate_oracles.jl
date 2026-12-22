@@ -94,6 +94,13 @@ function do_compare(tmp, groups)
     return fails
 end
 
+# In the solver reference unavailable switches disappear, while an
+# available open switch stays in the table with state 0.
+function switch_positions(data)
+    nw = only(values(PowerModels.build_ref(data)[:it][:pm][:nw]))
+    return Dict(id => sw["state"] for (id, sw) in nw[:switch])
+end
+
 function compare_currents(source, fresh)
     # Compare the two native interpretations after unit conversion. The
     # original rich fixture only tests the already per-unit representation.
@@ -102,6 +109,12 @@ function compare_currents(source, fresh)
     candidate["per_unit"] || return ["fresh document must declare per_unit"]
     PowerModels.make_per_unit!(raw)
     problems = String[]
+    switch_positions(raw) == switch_positions(candidate) ||
+        push!(problems, "PowerModels solver switch availability or position changed")
+    for key in ("status", "state")
+        raw["switch"]["1"][key] == candidate["switch"]["1"][key] ||
+            push!(problems, "switch.$key changed")
+    end
     for (table, fields) in (("branch", ("c_rating_a", "c_rating_b", "c_rating_c")),
                             ("switch", ("current_rating",)), ("storage", ("current_rating",)))
         for field in fields

@@ -1266,6 +1266,18 @@ fn check_acdc_target(net: &BalancedNetwork, format: TargetFormat) -> Result<()> 
     Ok(())
 }
 
+/// Project fields shared by the text and multi-document writers. Borrow
+/// the source tables unless a target needs different current units or
+/// stripped unit metadata.
+fn project_fields(
+    net: &BalancedNetwork,
+    format: TargetFormat,
+    warnings: &mut Diagnostics,
+) -> Option<BalancedNetwork> {
+    powermodels::warn_switch_projection(net, format, warnings);
+    current::project(net, format, warnings)
+}
+
 /// Serialize a typed network to `format` with no source echo.
 #[cfg(test)]
 pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Result<TextEmission> {
@@ -1289,8 +1301,8 @@ fn emit_model_text(
         net.check_thermal_limits()?;
     }
     check_acdc_target(net, format)?;
-    let mut units = Diagnostics::new();
-    let projected = current::project(net, format, &mut units);
+    let mut projection = Diagnostics::new();
+    let projected = project_fields(net, format, &mut projection);
     let net = projected.as_ref().unwrap_or(net);
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
@@ -1344,7 +1356,7 @@ fn emit_model_text(
         }
         TargetFormat::Ucte => ucte::write_ucte(net)?,
     };
-    conv.diagnostics.extend(units.into_records());
+    conv.diagnostics.extend(projection.into_records());
     append_emit_warnings(net, format, &mut conv);
     Ok(conv)
 }

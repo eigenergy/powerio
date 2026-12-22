@@ -697,12 +697,53 @@ fn storage_obj(st: &Storage, idx: usize, p: f64, current: Option<f64>) -> Value 
     Value::Object(m)
 }
 
+/// The physical position of an unavailable switch. Closing the typed
+/// switch explicitly enables it, overriding a retained offline position.
+fn unavailable_position(sw: &Switch) -> Option<bool> {
+    if sw.closed || sw.extras.get("status")?.as_i64()? != 0 {
+        return None;
+    }
+    match sw.extras.get("state")?.as_i64()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// These writers keep just the effective electrical position. Writers
+/// that drop the entire switch report the whole record separately.
+pub(super) fn warn_switch_projection(
+    net: &BalancedNetwork,
+    format: super::TargetFormat,
+    warnings: &mut Diagnostics,
+) {
+    use super::TargetFormat as T;
+    if !matches!(
+        format,
+        T::Xiidm | T::Jiidm | T::Ucte | T::Cgmes | T::Psse { rev: 34 | 35 } | T::PsseRawx
+    ) {
+        return;
+    }
+    let count = net
+        .switches()
+        .iter()
+        .filter(|sw| unavailable_position(sw).is_some())
+        .count();
+    if count > 0 {
+        warnings.push(&format.emit_family().field_dropped, format!(
+            "{count} unavailable PowerModels switch(es) projected as open. Separate availability and contact position are lost."
+        ));
+    }
+}
+
 fn switch_obj(sw: &Switch, idx: usize, p: f64, current: Option<f64>) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("f_bus".into(), Value::from(sw.from.0 as u64));
     m.insert("t_bus".into(), Value::from(sw.to.0 as u64));
-    m.insert("state".into(), status_int(sw.closed));
+    let offline = unavailable_position(sw);
+    m.insert("status".into(), status_int(offline.is_none()));
+    m.insert("state".into(), status_int(offline.unwrap_or(sw.closed)));
     if let Some(rating) = sw.thermal_rating {
         m.insert("thermal_rating".into(), jnum(rating * p));
     }
@@ -1368,7 +1409,16 @@ fn read_switch(mut row: SwitchRow, pscale: f64) -> Result<Switch> {
     if row.current_rating.is_some() || row.extras.contains_key(CURRENT_BASE) {
         remember_current_base(&mut row.extras, CurrentBase::NominalMva(pscale));
     }
-    let closed = row.state.or(row.status).unwrap_or(true);
+    // PowerModels removes unavailable switches before applying their
+    // contact position. The 0.12 model carries electrical connectivity.
+    // Keep the two native fields together only when one bit is insufficient.
+    let available = row.status.unwrap_or(true);
+    let position = row.state.unwrap_or(available);
+    if !available {
+        row.extras.insert("status".into(), status_int(false));
+        row.extras.insert("state".into(), status_int(position));
+    }
+    let closed = available && position;
     Ok(Switch {
         from: read_bus_id(row.f_bus, "f_bus")?,
         to: read_bus_id(row.t_bus, "t_bus")?,

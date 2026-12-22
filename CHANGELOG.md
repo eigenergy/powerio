@@ -33,6 +33,9 @@
   output base. Unsupported current projections now report a diagnostic
   instead of reusing a number in different units (#1040).
 
+- An unavailable PowerModels switch cannot join its buses. Fresh writes
+  include both availability and contact position (#1085).
+
 - OpenDSS parsing preserves a normally open switch when either terminal is
   fully open and the switch uses the default electrical parameters (#991,
   Burhan Abdullah in #1017).
