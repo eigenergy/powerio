@@ -18,13 +18,27 @@ do not all encode the two roles the same way.
 
 ## Island behavior
 
-- `IslandReferencePolicy::Stated` preserves the reference designation in the
-  supplied model. It does not certify that the island has an active-power
-  balancing source.
-- `IslandReferencePolicy::PerIsland` is a solver-readiness policy. It chooses
-  a reference on supplied islands and de-energizes islands with no in-service
-  generator. A reference-only island is therefore retained under `Stated`,
-  but de-energized under `PerIsland`.
+- `IslandReferencePolicy::Stated` preserves the reference designation
+  in the supplied model. It does not certify that the island has an
+  active-power balancing source.
+- `IslandReferencePolicy::DesignateMissing` keeps every stated reference,
+  including an angle-only reference on a supplied island, and designates the
+  largest-`pmax` in-service generator bus only when a supplied island has no
+  stated reference.
+- `IslandReferencePolicy::DesignateMissingSupplied` keeps every stated
+  reference that hosts an in-service generator, demotes generator-less
+  references, and designates the largest-`pmax` in-service generator bus
+  when a supplied island has no remaining reference.
+- `IslandReferencePolicy::PerIsland` is the strict solver-readiness policy:
+  it requires exactly one generator-backed reference per supplied island,
+  selecting the largest-`pmax` generator when needed and demoting other
+  references.
+- All three non-default assignment policies de-energize islands with no
+  in-service generator. A reference-only island is therefore retained under
+  `Stated`, but de-energized under the other policies.
+- Normalization keeps stated references under `Stated`,
+  `DesignateMissing`, and `DesignateMissingSupplied`; `PerIsland`
+  applies its generator-backed one-reference-per-island rule.
 - `Island::is_supplied()` reports whether the island has an in-service
   generator; it is not a test for whether a reference bus is designated.
 
