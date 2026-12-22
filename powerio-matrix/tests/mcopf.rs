@@ -1859,3 +1859,104 @@ fn regulator_series_impedance_does_not_move_with_the_tap() {
         }
     }
 }
+
+#[test]
+fn a_voltage_unbalance_cap_becomes_one_ratio_record() {
+    use powerio_matrix::build_mc_ac_opf_preparation_with_unbalance;
+    let options = McAcOpfAssemblyOptions::default();
+    let mut net = three_phase_source();
+    let plain = McAcOpfInstance::from_network(net.clone()).unwrap();
+    let enabled = build_mc_ac_opf_preparation_with_unbalance(&plain, &options).unwrap();
+    assert!(enabled.unbalance_limits.is_empty());
+    let ordinary = serde_json::to_value(prepare(net.clone())).unwrap();
+    assert!(ordinary.get("unbalance_limits").is_none());
+    assert_eq!(serde_json::to_value(enabled.preparation).unwrap(), ordinary);
+    net.buses_mut()[0]
+        .extras
+        .insert("vuf_max".into(), 0.02.into());
+    let capped = McAcOpfInstance::from_network(net.clone()).unwrap();
+    let err = build_mc_ac_opf_preparation(&capped, &options).unwrap_err();
+    assert!(
+        err.diagnostics()
+            .iter()
+            .any(|d| d.code() == "BUILD.MULTI.PHYSICS_UNSUPPORTED")
+    );
+    assert!(err.to_string().contains("vuf_max"));
+    let prep = build_mc_ac_opf_preparation_with_unbalance(&capped, &options).unwrap();
+    let [limit] = prep.unbalance_limits.as_slice() else {
+        panic!("one record expected");
+    };
+    assert_eq!(limit.identity, "b:sequence:unbalance");
+    assert!((limit.upper - 0.02).abs() < f64::EPSILON);
+    // On the balanced source the positive sequence voltage is the phase a
+    // voltage and the negative sequence voltage vanishes.
+    let measure = |combination: &[(usize, [f64; 2])]| {
+        combination
+            .iter()
+            .map(|&(n, [r, i])| {
+                num_complex::Complex64::new(r, i)
+                    * num_complex::Complex64::new(
+                        prep.preparation.terminals[n].start[0],
+                        prep.preparation.terminals[n].start[1],
+                    )
+            })
+            .sum::<num_complex::Complex64>()
+    };
+    assert!((measure(&limit.positive).norm() - 1.0).abs() < 1e-12);
+    assert!(measure(&limit.negative).norm() < 1e-12);
+    // Superpose a 3% negative sequence on the balanced terminal phasors.
+    // Positive and negative sequence must be distinguishable even when neither vanishes.
+    let mixed = |combination: &[(usize, [f64; 2])]| {
+        combination
+            .iter()
+            .map(|&(n, [r, i])| {
+                let [re, im] = prep.preparation.terminals[n].start;
+                let phase = num_complex::Complex64::new(re, im);
+                num_complex::Complex64::new(r, i) * (phase + 0.03 * phase.conj())
+            })
+            .sum::<num_complex::Complex64>()
+    };
+    let ratio = mixed(&limit.negative).norm() / mixed(&limit.positive).norm();
+    assert!((ratio - 0.03).abs() < 1e-12 && ratio > limit.upper);
+    // The neutral takes no part in either component.
+    assert_eq!(limit.positive.len(), 3);
+    assert_eq!(limit.negative.len(), 3);
+
+    // Unbounded or absent values leave no record; a bad one is refused.
+    for (value, records) in [
+        (serde_json::Value::Null, Some(0)),
+        (serde_json::json!(-0.1), None),
+        (serde_json::json!("two percent"), None),
+        (serde_json::json!(0.0), Some(1)),
+    ] {
+        let mut n = net.clone();
+        n.buses_mut()[0].extras.insert("vuf_max".into(), value);
+        let candidate = McAcOpfInstance::from_network(n).unwrap();
+        assert_eq!(
+            build_mc_ac_opf_preparation(&candidate, &options).is_ok(),
+            records == Some(0)
+        );
+        let built = build_mc_ac_opf_preparation_with_unbalance(&candidate, &options);
+        assert_eq!(built.ok().map(|p| p.unbalance_limits.len()), records);
+    }
+    // A bus without three phases cannot carry the cap.
+    let mut single = network();
+    single.buses_mut()[1]
+        .extras
+        .insert("vuf_max".into(), 0.02.into());
+    assert!(
+        build_mc_ac_opf_preparation_with_unbalance(
+            &McAcOpfInstance::from_network(single).unwrap(),
+            &options
+        )
+        .is_err()
+    );
+    // Deselecting the bus's voltage bounds removes it.
+    let instance = McAcOpfInstance::from_network(net).unwrap();
+    let mut constraints = instance.constraints().clone();
+    constraints.terminal_voltage_bounds = ConstraintSelection::None;
+    let deselected = instance.with_constraints(constraints);
+    build_mc_ac_opf_preparation(&deselected, &options).unwrap();
+    let prep = build_mc_ac_opf_preparation_with_unbalance(&deselected, &options).unwrap();
+    assert!(prep.unbalance_limits.is_empty());
+}
