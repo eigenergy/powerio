@@ -868,6 +868,9 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             "{rate_bc} branch rate_b/rate_c value set(s) dropped: PyPSA carries one s_nom rating"
         ));
     }
+    if let Some(message) = super::current::storage_loss(net) {
+        warnings.push(&F.field_dropped, message);
+    }
     let current_ratings = net
         .branches()
         .iter()

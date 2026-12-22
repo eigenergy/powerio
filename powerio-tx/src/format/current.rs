@@ -50,6 +50,75 @@ pub(super) fn scaled(ratings: BranchCurrentRatings, scale: f64) -> BranchCurrent
     )
 }
 
+/// A thermal limit does not impose a current bound at every voltage.
+pub(super) fn storage_loss(net: &BalancedNetwork) -> Option<String> {
+    let count = net
+        .storage()
+        .iter()
+        .filter(|st| st.current_rating.is_some())
+        .count();
+    (count > 0).then(|| {
+        format!("{count} storage current rating(s) omitted. This writer has no independent storage current limit.")
+    })
+}
+
+/// Warn only when the device survives but the native writer cannot
+/// state its independent current bound.
+fn warn_omitted(net: &BalancedNetwork, format: T, warnings: &mut Diagnostics) {
+    if matches!(
+        format,
+        T::Xiidm
+            | T::Jiidm
+            | T::Matpower
+            | T::MatpowerAcDc
+            | T::SiennaJson { .. }
+            | T::PowerSystemsJson
+    ) && let Some(message) = storage_loss(net)
+    {
+        warnings.push(&format.emit_family().field_dropped, message);
+    }
+    if matches!(format, T::SiennaJson { .. } | T::PowerSystemsJson) {
+        let currents = net
+            .branches()
+            .iter()
+            .filter(|b| b.current_ratings.is_some())
+            .count();
+        if currents > 0 {
+            warnings.push(
+                &format.emit_family().field_dropped,
+                format!(
+                    "{currents} branch current rating(s) omitted. The Sienna writer represents apparent power limits only."
+                ),
+            );
+        }
+    }
+}
+
+fn keep_surge_current(
+    source: SourceFormat,
+    extras: &Extras,
+    field: &str,
+    warnings: &mut Diagnostics,
+) -> bool {
+    let family = T::SurgeJson.emit_family();
+    // Preserve an unqualified source extension or an unqualified value
+    // supplied in memory. Never relabel a known unit as such an extension.
+    if source == SourceFormat::SurgeJson
+        || (source == SourceFormat::InMemory && !extras.contains_key(CURRENT_BASE))
+    {
+        warnings.push(&family.value_defaulted, format!(
+            "{field} copied as supplied. No current unit was specified for Surge. Its native reader may ignore this extension."
+        ));
+        true
+    } else {
+        warnings.push(
+            &family.field_dropped,
+            format!("{field} omitted. The source and Surge current units cannot be matched."),
+        );
+        false
+    }
+}
+
 /// Project currents for other writers. The source basis belongs in IR,
 /// not in external row data or diagnostics about dropped source fields.
 /// Use an emission-only view so neither the source nor the IR can be
@@ -59,6 +128,7 @@ pub(super) fn project(
     format: T,
     warnings: &mut Diagnostics,
 ) -> Option<BalancedNetwork> {
+    warn_omitted(net, format, warnings);
     // PowerModels itself must still see the basis when scaling to per unit.
     if format == T::PowerModelsJson
         || (format != T::SurgeJson && ampere_source(net.source_format()))
@@ -76,7 +146,9 @@ pub(super) fn project(
         |extras: &Extras| extras.contains_key(CURRENT_BASE) && current_base(net, extras).is_some();
     let branches = branch_units || (tagged && net.branches().iter().any(|br| marker(&br.extras)));
     let switches = switch_units || (tagged && net.switches().iter().any(|sw| marker(&sw.extras)));
-    let storage = tagged && net.storage().iter().any(|s| marker(&s.extras));
+    let storage = (format == T::SurgeJson
+        && net.storage().iter().any(|s| s.current_rating.is_some()))
+        || (tagged && net.storage().iter().any(|s| marker(&s.extras)));
     if !branches && !switches && !storage {
         return None;
     }
@@ -99,21 +171,13 @@ pub(super) fn project(
     let mut projected = net.clone();
     let mut amperes = |kind: &str, from: BusId, to: BusId, extras: &Extras| {
         if format == T::SurgeJson {
-            // Retain an existing Surge extension or an unqualified value
-            // supplied in memory. Never discard a known unit silently.
-            if net.source_format() == SourceFormat::SurgeJson
-                || (net.source_format() == SourceFormat::InMemory
-                    && !extras.contains_key(CURRENT_BASE))
-            {
-                warnings.push(&format.emit_family().value_defaulted, format!(
-                    "{kind} current rating from {from} to {to} copied as supplied. No current unit was specified for Surge. Its native reader may ignore this extension."
-                ));
-                return Some(1.0);
-            }
-            warnings.push(&format.emit_family().field_dropped, format!(
-                "{kind} current rating from {from} to {to} omitted. The source and Surge current units cannot be matched."
-            ));
-            return None;
+            return keep_surge_current(
+                net.source_format(),
+                extras,
+                &format!("{kind} current rating from {from} to {to}"),
+                warnings,
+            )
+            .then_some(1.0);
         }
         let scale = match current_base(net, extras) {
             Some(CurrentBase::Amperes) => Some(1.0),
@@ -121,7 +185,7 @@ pub(super) fn project(
             None => None,
         };
         if scale.is_none() {
-            warnings.push(&format.emit_family().field_dropped,format!(
+            warnings.push(&format.emit_family().field_dropped, format!(
                 "{kind} current rating from {from} to {to} omitted. A single ampere rating requires a known current base and equal positive nominal voltages."
             ));
         }
@@ -150,6 +214,17 @@ pub(super) fn project(
     }
     if storage {
         for row in Arc::make_mut(&mut tables.storage) {
+            if format == T::SurgeJson
+                && row.current_rating.is_some()
+                && !keep_surge_current(
+                    net.source_format(),
+                    &row.extras,
+                    &format!("storage current rating at bus {}", row.bus),
+                    warnings,
+                )
+            {
+                row.current_rating = None;
+            }
             restore(&mut row.extras);
         }
     }

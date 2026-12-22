@@ -2859,6 +2859,23 @@ fn surge_storage_generator_is_not_duplicated_after_canonical_write() {
 }
 
 #[test]
+fn surge_storage_current_uses_the_edited_value_even_when_cleared() {
+    let mut net = parse_str(SURGE_TINY, "surge-json").unwrap().network;
+    assert_eq!(net.storage()[0].current_rating, Some(300.0));
+    for rating in [None, Some(24.0), Some(0.0), Some(300.0)] {
+        net.storage_mut()[0].current_rating = rating;
+        let out = emit_value(&net, TargetFormat::SurgeJson).unwrap();
+        let restored = parse_str(&out.text, "surge-json").unwrap().network;
+        assert_eq!(restored.storage()[0].current_rating, rating);
+        let warned = out.diagnostics.iter().any(|d| {
+            d.message().contains("storage current rating")
+                && d.message().contains("No current unit")
+        });
+        assert_eq!(warned, rating.is_some());
+    }
+}
+
+#[test]
 fn surge_storage_generator_states_output_positive_power() {
     // Surge states a storage unit as a generator: p and q are output and
     // pmin = -charge limit. PowerIO's Storage.ps and qs are withdrawal.
