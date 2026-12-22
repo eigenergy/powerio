@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- BMOPF export keeps separately named shunt rows when an OpenDSS
+  capacitor and reactor share a name. Generated wye-wye coils also
+  avoid explicit transformer names (#1069).
+
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
