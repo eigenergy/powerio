@@ -1490,10 +1490,12 @@ Schema definition: `AcPfInstance`.
 | `initial_point` | `StoredOperatingPointAssignment` or null | | | | null |
 | `hvdc_treatment` | token `fixed_injection`, `ignore` | | | how specifications derived for a replacement network treat HVDC lines; written only when not `ignore` | `ignore` |
 
-`AcBusSpecification` is tagged by `kind`. `pq` gives `p` (MW) and `q`
-(MVAr), the prescribed net injection; `pv` gives `p` and `vm` (p.u.);
-`reference` gives `vm` and `va` (degrees); `isolated` gives nothing. Powers
-are net injections into the network, positive for generation.
+`AcBusSpecification` is tagged by `kind`. `pq` gives `p` and `q`,
+`pv` gives `p` and `vm`, `reference` gives `vm` and `va`, and `isolated`
+gives nothing. The values follow the stored network's basis. A raw network
+uses MW, MVAr and degrees. A normalized network uses per unit and radians.
+Voltage magnitudes always use per unit. Powers are net injections into the
+network, positive for generation.
 
 ### powerio.DcOpfInstance
 

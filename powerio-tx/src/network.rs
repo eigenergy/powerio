@@ -4298,6 +4298,59 @@ impl BalancedNetwork {
         self.source_format() == SourceFormat::Normalized
     }
 
+    /// Convert a power or rating in network units to MW, MVAr or MVA.
+    /// Quantities which are always physical (such as storage `ps` and `qs`)
+    /// already have these units and must be left unchanged.
+    #[must_use]
+    pub fn physical_power(&self, value: f64) -> f64 {
+        if self.is_normalized() {
+            value * self.base_mva()
+        } else {
+            value
+        }
+    }
+
+    /// Convert a voltage or phase-shift angle in network units to degrees.
+    #[must_use]
+    pub fn angle_degrees(&self, value: f64) -> f64 {
+        if self.is_normalized() {
+            value.to_degrees()
+        } else {
+            value
+        }
+    }
+
+    /// Coefficients of a cost from this network on an MW basis. Preserve
+    /// startup and shutdown costs separately. For a piecewise curve only the
+    /// active power breakpoints change basis.
+    #[must_use]
+    pub fn physical_cost_coefficients<'a>(&self, cost: &'a GenCost) -> std::borrow::Cow<'a, [f64]> {
+        if self.is_normalized() {
+            crate::normalize::cost_from_pu(&cost.coeffs, cost.model, self.base_mva()).into()
+        } else {
+            std::borrow::Cow::Borrowed(&cost.coeffs)
+        }
+    }
+
+    /// A generator capability in original units by [`GEN_EXTRA_KEYS`] index.
+    /// Normalization changes ramp rates and leaves PQ curve values and the
+    /// area participation factor as stated.
+    #[must_use]
+    pub fn physical_generator_capability(
+        &self,
+        generator: &Generator,
+        index: usize,
+    ) -> Option<f64> {
+        let value = (*generator.caps.get(index)?)?;
+        Some(
+            if crate::normalize::GEN_PU_KEYS.contains(&GEN_EXTRA_KEYS[index]) {
+                self.physical_power(value)
+            } else {
+                value
+            },
+        )
+    }
+
     /// The divisor that turns this network's power quantities into per unit:
     /// `base_mva` for a raw network, `1.0` for a normalized one, whose powers
     /// are already per unit. [`IndexedNetwork::per_unit_base`](crate::IndexedNetwork::per_unit_base)

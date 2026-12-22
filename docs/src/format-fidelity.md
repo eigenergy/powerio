@@ -599,15 +599,21 @@ system MVA base, so the balanced calculation view uses 100 MVA as its internal
 normalization and does not report a missing source value. Each finding points
 at its record through a source span.
 
-Fresh output writes nodes grouped by country in bus order. A bus keeps its name
-when it is a UCTE node code; otherwise it receives
-`<country><spot><level><busbar>`: the country letter of its area's ISO name,
-else the area number's entry in the UCTE country table in ISO order; the bus id
-in base 36 as the five character spot; the voltage level digit nearest its base
-kV (380 kV when the bus has none); and busbar `1`, bumped on a collision. Each
-derived code is reported with `EMIT.UCTE.VALUE_SUBSTITUTED`. A base kV that is
-not a UCTE level is written under the nearest level with a warning; ohm, kV,
-MW, and ampere values stay physical, so reading the file back expresses them
+Fresh output groups nodes by country in bus order. A bus keeps a valid UCTE
+node code. Otherwise PowerIO uses the country letter of the area's ISO name,
+the bus ID in base 36 as a five character spot, the nearest voltage level digit
+(380 kV when the bus has none) and busbar `1`, bumped on collision. Each
+derived code is reported with `EMIT.UCTE.VALUE_SUBSTITUTED`.
+
+Without an ISO name, the area number selects a country in ISO order.
+PyPowSyBl 1.16.1 accepts prefix `4` as RU. Version 1.17.0 reads it as IE
+and rejects the file. If the numeric fallback would select `4`, PowerIO
+uses the first unused country in ISO order when available. It preserves
+explicit node codes and ISO names, including RU. If all other prefixes
+are in use, PowerIO retains the numeric choice to keep areas distinct.
+
+PowerIO rounds an unsupported base kV to the nearest level with a warning.
+Ohm, kV, MW and ampere values stay physical, so reading the file back expresses them
 per unit on that level. A phase shift becomes a one step symmetrical angle
 regulation, its step solved against the phase regulation written beside it, and
 a voltage control with a tap range becomes a phase regulation; a line joining

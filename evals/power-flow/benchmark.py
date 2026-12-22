@@ -492,6 +492,31 @@ def compare(source, target, original_ir=None, element_map=None, pairing=None):
                   metrics=metrics, matched_labels=pairing, **solvers)
 
 
+# Fresh v0.12.7 output after an IR round trip. Freeze both files so a
+# change to the reference cannot move the baseline with the candidate.
+PMD_RELEASE = ROOT / "tests/data/dist/opendss/ieee13-v0.12.7"
+PMD_DIGESTS = {
+    "case.dss": "62c0d8e5e3bce6fece2b7584688df2e5b3948b91075745a7715c5841966b5914",
+    "buscoords.csv": "1f2144dcd2bde9be56c322b95258450652c20cee210ff6dfd8a73fd9c7f1fe4f",
+}
+
+
+def pmd_controls(forward, directory):
+    """Send the release, candidate and deliberate error to the same PMD process."""
+    if inventory(PMD_RELEASE) != PMD_DIGESTS:
+        raise ValueError("Changed IEEE 13-bus v0.12.7 reference")
+    shutil.copytree(PMD_RELEASE, directory)
+    wrong = directory / "case.dss"
+    lines = wrong.read_text().splitlines(keepends=True)
+    [index] = [i for i, line in enumerate(lines) if line.startswith("New Transformer.Reg1 ")]
+    lines[index] = lines[index].replace("taps=(1, 1)", "taps=(1, 1.05)")
+    wrong.write_text("".join(lines))
+    # Use the release name for the entry file. The CLI writes network.dss.
+    files = inventory(forward.parent)
+    files["case.dss"] = files.pop(forward.name)
+    return wrong, files
+
+
 def fixed_tap_controls(source, directory):
     """Use the vendor inputs, keeping their written taps before the very first solve."""
     directory.mkdir()
@@ -567,6 +592,10 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
         requests[f"{case['id']}/deliberate-error"] = ("matpower", path, None, operating_point)
     if case["id"] == "opendss-ieee13":
         requests[f"{case['id']}/pmd-source"] = ("dss-pmd", source, original, operating_point)
+    if case["id"] == "surge-case14" and {"xiidm", "jiidm"}.intersection(pairs):
+        # Keep the original solve with Surge's distributed slack. Repeat
+        # with the same balancing policy as the PowSyBl comparison.
+        requests["surge-case14/single"] = (solver_format, source, original, "single slack")
     if solver_format == "pandapower-json":
         requests[f"{case['id']}/lightsim-source"] = ("pandapower-lightsim", source, original, operating_point)
     if companion := case.get("companion"):
@@ -598,6 +627,9 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
             binary, output_solver_format, forward, target_ir, operating_point, case["family"], pair["check_target_data"])
         if case["id"] == "opendss-ieee13" and target == "dss":
             requests[key + "/pmd-direct"] = ("dss-pmd", forward, target_ir, operating_point)
+            wrong_pmd, pair["pmd_output_sha256"] = pmd_controls(forward, root / "pmd-control")
+            requests[key + "/pmd-release"] = ("dss-pmd", PMD_RELEASE / "case.dss", None, operating_point)
+            requests[key + "/pmd-control"] = ("dss-pmd", wrong_pmd, None, "wrong tap")
             fixed, wrong = fixed_tap_controls(source, root / "fixed")
             requests[key + "/fixed"] = ("dss", fixed, None, "fixed taps")
             requests[key + "/wrong-tap"] = ("dss", wrong, None, "wrong tap")
@@ -630,6 +662,8 @@ def prepare_case(binary, case, corpus, work, selected_targets, balanced_options=
         pair["check_returned_data"] = check_written_data(binary, original, back, format, returned_ir)
         requests[key + "/round_trip"] = solver_input(
             binary, solver_format, back, returned_ir, operating_point, case["family"], pair["check_returned_data"])
+        if case["id"] == "surge-case14" and target in ("xiidm", "jiidm"):
+            requests[key + "/single-return"] = (solver_format, back, returned_ir, "single slack")
     return result, requests, ready
 
 
@@ -683,20 +717,23 @@ def coverage(cases):
     }
 
 
+def scorecard_cases():
+    yield "matpower-case14", "matpower", "direct", "voltage_pu", "MATPOWER"
+    yield "opendss-ieee13", "dss", "fixed_taps", "voltage_V", "OpenDSS at written taps"
+    for target in ("xiidm", "jiidm"):
+        yield "surge-case14", target, "single_slack_direct", "voltage_pu", f"Single slack to {target.upper()}"
+        yield "surge-case14", target, "single_slack_return", "voltage_pu", f"Single slack from {target.upper()}"
+
+
 def seed_checks(cases):
     """Fix applicability before looking at the results, including missing checks."""
-    for name, target, comparison, keys in (
-        ("matpower-case14", "matpower", "direct",
-         ("voltage_pu", "angle_deg", "branch_active_MW", "branch_reactive_Mvar", "admittance_relative_2_norm")),
-        ("opendss-ieee13", "dss", "fixed_taps",
-         ("voltage_V", "angle_deg", "branch_active_MW", "branch_reactive_Mvar", "admittance_relative_2_norm")),
-    ):
+    for name, target, comparison, unit, _ in scorecard_cases():
         if name not in cases or target not in cases[name]["conversions"]:
             continue
         pair = cases[name]["conversions"][target]
         result = pair.get(comparison, {})
         independent = result.get("independent_readers") is True
-        for key in keys:
+        for key in (unit, "angle_deg", "branch_active_MW", "branch_reactive_Mvar", "admittance_relative_2_norm"):
             value = result.get("metrics", {}).get(key, {})
             yield {"input": name, "target": target, "comparison": comparison, "metric": key,
                    "status": value.get("status", "unavailable") if independent else "unavailable",
@@ -708,8 +745,9 @@ def scorecard(cases):
     lines = ["## Independent electrical checks on fresh files", "",
              "| Source | Scope | Passed / applicable | Measured / applicable | Worst residual / limit by metric |",
              "| --- | --- | --- | --- | --- |"]
-    for name, label in (("matpower-case14", "MATPOWER"), ("opendss-ieee13", "OpenDSS at written taps")):
-        checks = [c for c in seed_checks(cases) if c["input"] == name]
+    results = list(seed_checks(cases))
+    for name, target, comparison, _, label in scorecard_cases():
+        checks = [c for c in results if (c["input"], c["target"], c["comparison"]) == (name, target, comparison)]
         if not checks:
             continue
         count = len(checks)
@@ -724,6 +762,14 @@ def scorecard(cases):
         lines.append(f"| {name} | {label} | {mark} {passed}/{count} | {measured}/{count} | {evidence} |")
     if len(lines) == 4:
         return []
+    for target in ("xiidm", "jiidm"):
+        pair = cases.get("surge-case14", {}).get("conversions", {}).get(target)
+        if pair:
+            residual = pair["direct"].get("metrics", {}).get("angle_deg", {}).get("maximum_difference")
+            angle = f"{residual:.5g}°" if residual is not None else "unmeasured"
+            lines += ["", f"**{target.upper()} balancing control** — the direct Surge case14 comparison "
+                      f"distributes slack in Surge only (angle difference {angle}). The table repeats the "
+                      "comparison with single-slack balancing in both solvers."]
     dss = cases.get("opendss-ieee13", {}).get("conversions", {}).get("dss")
     if dss:
         reordered = dss.get("line_order_control", {}).get("metrics", {}).get("angle_deg", {})
@@ -864,7 +910,8 @@ def report_changes(previous, current):
                     compare_metrics(case, spec["source"]["format"], check, spec[check])
             for target, cell in spec["conversions"].items():
                 for check in (*PAIRWISE, "check_target_data", "check_returned_data", "same_solver_pmd",
-                              "in_lightsim", "fixed_taps", "line_order_control"):
+                              "in_lightsim", "fixed_taps", "line_order_control",
+                              "single_slack_direct", "single_slack_return"):
                     if check in cell:
                         compare_metrics(case, target, check, cell[check])
         return checks
@@ -1020,6 +1067,13 @@ def main():
             case["conversions"][target][direction] = comparison
         for target, pair in case["conversions"].items():
             route = f"{name}/{target}"
+            if name == "surge-case14" and target in ("xiidm", "jiidm") and route + "/direct" in solved:
+                _, _, ir, element_map = ready[route + "/direct"]
+                pair["single_slack_direct"] = compare(
+                    solved[f"{name}/single"], solved[route + "/direct"], ir, element_map)
+                if route + "/single-return" in solved:
+                    pair["single_slack_return"] = compare_target_and_return(
+                        pair, solved[route + "/direct"], solved[route + "/single-return"])
             if route + "/fixed" in solved:
                 fixed = solved[route + "/fixed"]
                 pair["fixed_taps"] = compare(fixed, solved[route + "/direct"])
@@ -1032,7 +1086,17 @@ def main():
                                     for key in ("voltage_V", "admittance_relative_2_norm")),
                 }
             if route + "/pmd-direct" in solved:
-                pair["same_solver_pmd"] = compare(solved[f"{name}/pmd-source"], solved[route + "/pmd-direct"])
+                original = solved[f"{name}/pmd-source"]
+                candidate = solved[route + "/pmd-direct"]
+                baseline = solved[route + "/pmd-release"]
+                pair["same_solver_pmd"] = compare(original, candidate)
+                pair["pmd_release"] = {
+                    "sha256": PMD_DIGESTS,
+                    "runtime": baseline.get("runtime"),
+                    "comparison": compare(original, baseline),
+                    "identical_voltages": "voltage" in baseline and baseline["voltage"] == candidate.get("voltage"),
+                    "wrong_tap": compare(baseline, solved[route + "/pmd-control"]),
+                }
             if f"{name}/pmd-source" in solved and target in ("pmd-json", "pmd-math-json") and route + "/direct" in solved:
                 pair["same_solver_pmd"] = compare(solved[f"{name}/pmd-source"], solved[route + "/direct"])
             if route + "/lightsim-direct" in solved:

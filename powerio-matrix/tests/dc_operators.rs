@@ -1054,3 +1054,58 @@ fn assert_reversal_close(a: &[f64], b: &[f64]) {
         assert!((a - b).abs() < 1e-11, "{a} != {b}");
     }
 }
+
+#[test]
+fn normalized_boundary_conditions_give_the_same_dc_system() {
+    use powerio_prob::{AcBusSpecification, AcPfInstance, DcBusSpecification};
+    for name in ["case9.m", "t_case9_dcline.m"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/data")
+            .join(name);
+        let mut raw = powerio_tx::parse(Source::open(path).unwrap())
+            .unwrap()
+            .into_value();
+        // Normalization filters offline rows. A comparison on a shared
+        // axis includes the energized HVDC terminals.
+        raw.buses_mut()[0].va = 30.0;
+        for base in [1.0, 50.0, 100.0] {
+            *raw.base_mva_mut() = base;
+            let normalized = raw.to_normalized().unwrap();
+            let expected =
+                DcOperators::build(&DcPfInstance::from_network(raw.clone()).unwrap()).unwrap();
+            let direct = DcPfInstance::from_network(normalized.clone()).unwrap();
+            let ac = AcPfInstance::from_network(normalized.clone()).unwrap();
+            let projected = ac.to_dc_pf().0;
+            for dc in [direct, projected] {
+                let ops = DcOperators::build(&dc).unwrap();
+                assert_eq!(ops.bus_ids(), expected.bus_ids());
+                for (a, b) in ops
+                    .bus_power_injection()
+                    .iter()
+                    .zip(expected.bus_power_injection())
+                {
+                    assert!((a - b).abs() < 1e-11, "{name} base {base}: {a} versus {b}");
+                }
+                let got = ops.calc_reference_constrained_system().unwrap();
+                let want = expected.calc_reference_constrained_system().unwrap();
+                assert_eq!(got.retained_rows, want.retained_rows);
+                for (a, b) in got.rhs.iter().zip(want.rhs) {
+                    assert!((a - b).abs() < 1e-11, "{name} base {base}: {a} versus {b}");
+                }
+            }
+            let mut specs = ac.specifications().to_vec();
+            specs[0] = AcBusSpecification::Reference { vm: 1.0, va: 0.5 };
+            specs[4] = AcBusSpecification::Pq { p: -0.1, q: 0.02 };
+            let custom = AcPfInstance::new(normalized, specs).unwrap();
+            let dc = custom.to_dc_pf().0;
+            let DcBusSpecification::Reference { va_degrees } = dc.specifications()[0] else {
+                panic!("reference")
+            };
+            let DcBusSpecification::NetActivePower { p_mw } = dc.specifications()[4] else {
+                panic!("load")
+            };
+            assert!((va_degrees - 0.5_f64.to_degrees()).abs() < 1e-12);
+            assert!((p_mw + 0.1 * base).abs() < 1e-12);
+        }
+    }
+}

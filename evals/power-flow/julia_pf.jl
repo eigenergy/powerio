@@ -8,7 +8,7 @@ if scheme == "powermodels"
 elseif scheme == "powersystems"
     using PowerSystems, PowerFlows
 else
-    using PowerModelsDistribution
+    using PowerModelsDistribution, LinearAlgebra
 end
 
 function sienna(path)
@@ -84,6 +84,9 @@ function distribution(path)
         end
     end
     answer = Dict{String,Any}("solver" => "PowerModelsDistribution $(Base.pkgversion(PMD))",
+                             "runtime" => Dict("julia" => string(VERSION), "cpu" => Sys.CPU_NAME,
+                                               "blas" => string(BLAS.get_config()),
+                                               "blas_threads" => BLAS.get_num_threads()),
                              "units" => "V", "voltage" => voltage,
                              "solver_settings" => Dict("explicit_neutral" => explicit_neutral, "stat_tol" => 1e-10),
                              "one_island" => engineering ? length(data["voltage_source"]) == 1 :

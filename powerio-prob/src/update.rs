@@ -1020,6 +1020,21 @@ fn resolve_balanced_transformer(
     Ok(index)
 }
 
+fn network_power(network: &BalancedNetwork, physical: f64) -> Result<f64, Error> {
+    if !network.is_normalized() {
+        return Ok(physical);
+    }
+    let base = require_positive(network.base_mva(), "network base MVA")?;
+    let value = require_finite(physical / base, "per unit power")?;
+    if physical != 0.0 && value == 0.0 {
+        return Err(Error::new(
+            &codes::VALIDATE_UPDATE_VALUE_INVALID,
+            "power underflows the network's per unit basis",
+        ));
+    }
+    Ok(value)
+}
+
 #[allow(clippy::too_many_lines)] // exhaustive typed dispatch; splitting it would duplicate validation
 fn apply_balanced_assignment(
     network: &mut BalancedNetwork,
@@ -1029,7 +1044,7 @@ fn apply_balanced_assignment(
     match update {
         OperatingPointUpdate::LoadActivePower { load, terminal, p } => {
             require_no_terminal(terminal.as_deref(), "load active power")?;
-            let replacement = p.megawatts_value()?;
+            let replacement = network_power(network, p.megawatts_value()?)?;
             let index = resolve_persisted_index(network.loads(), load, LOAD, "loads", |row| {
                 row.uid.as_deref()
             })?;
@@ -1051,7 +1066,7 @@ fn apply_balanced_assignment(
         }
         OperatingPointUpdate::LoadReactivePower { load, terminal, q } => {
             require_no_terminal(terminal.as_deref(), "load reactive power")?;
-            let replacement = q.megavars_value()?;
+            let replacement = network_power(network, q.megavars_value()?)?;
             let index = resolve_persisted_index(network.loads(), load, LOAD, "loads", |row| {
                 row.uid.as_deref()
             })?;
@@ -1077,7 +1092,7 @@ fn apply_balanced_assignment(
             p,
         } => {
             require_no_terminal(terminal.as_deref(), "generator active power")?;
-            let replacement = p.megawatts_value()?;
+            let replacement = network_power(network, p.megawatts_value()?)?;
             let index = resolve_persisted_index(
                 network.generators(),
                 generator,
@@ -1107,7 +1122,7 @@ fn apply_balanced_assignment(
             q,
         } => {
             require_no_terminal(terminal.as_deref(), "generator reactive power")?;
-            let replacement = q.megavars_value()?;
+            let replacement = network_power(network, q.megavars_value()?)?;
             let index = resolve_persisted_index(
                 network.generators(),
                 generator,
@@ -1212,7 +1227,12 @@ fn apply_balanced_assignment(
             transformer,
             shift_degrees,
         } => {
-            let replacement = require_finite(*shift_degrees, "transformer phase shift")?;
+            let degrees = require_finite(*shift_degrees, "transformer phase shift")?;
+            let replacement = if network.is_normalized() {
+                degrees.to_radians()
+            } else {
+                degrees
+            };
             let index = resolve_balanced_transformer(network, transformer)?;
             let previous = network.branches()[index].shift;
             network.branches_mut()[index].shift = replacement;
@@ -1302,7 +1322,7 @@ fn balanced_layout_and_defaults(
     network: &BalancedNetwork,
     quantity: &'static str,
 ) -> Result<(QuantityLayout, Vec<f64>), Error> {
-    let (identities, defaults): (Vec<String>, Vec<f64>) = match quantity {
+    let (identities, mut defaults): (Vec<String>, Vec<f64>) = match quantity {
         LOAD_ACTIVE_POWER => network
             .loads()
             .iter()
@@ -1386,6 +1406,20 @@ fn balanced_layout_and_defaults(
             .unzip(),
         _ => unreachable!("the update names a registered balanced quantity"),
     };
+    // Point quantities have fixed units. Convert the untouched rows too
+    // when a first edit materializes a column of defaults.
+    if network.is_normalized() {
+        for value in &mut defaults {
+            *value = match quantity {
+                LOAD_ACTIVE_POWER
+                | LOAD_REACTIVE_POWER
+                | GENERATOR_ACTIVE_POWER
+                | GENERATOR_REACTIVE_POWER => network.physical_power(*value),
+                BRANCH_PHASE_SHIFT => network.angle_degrees(*value),
+                _ => *value,
+            };
+        }
+    }
     Ok((QuantityLayout::from_order(quantity, identities)?, defaults))
 }
 
@@ -2843,6 +2877,117 @@ mod tests {
         assert_eq!(untouched.load_active_power("load-0"), None);
         assert_number_eq(point.network().loads()[0].p, original);
         assert_eq!(report.changes()[0].field(), UpdatedField::LoadActivePower);
+    }
+
+    #[test]
+    fn normalized_updates_use_the_destination_basis() {
+        let mut raw = balanced_network();
+        raw.switches_mut().clear();
+        let mut network = raw.to_normalized().unwrap();
+        let mut point = BalancedOperatingPointBuilder::for_point(network.clone())
+            .build_point()
+            .unwrap();
+        let updates = [
+            OperatingPointUpdate::LoadActivePower {
+                load: component(LOAD, "load-0"),
+                terminal: None,
+                p: ActivePower::from_watts(107_000_000.0),
+            },
+            OperatingPointUpdate::LoadReactivePower {
+                load: component(LOAD, "load-0"),
+                terminal: None,
+                q: ReactivePower::from_megavars(27.0),
+            },
+            OperatingPointUpdate::GeneratorActivePower {
+                generator: component(GENERATOR, "generator-0"),
+                terminal: None,
+                p: ActivePower::from_megawatts(71.0),
+            },
+            OperatingPointUpdate::GeneratorReactivePower {
+                generator: component(GENERATOR, "generator-0"),
+                terminal: None,
+                q: ReactivePower::from_vars(8_000_000.0),
+            },
+            OperatingPointUpdate::TransformerPhaseShift {
+                transformer: component(TRANSFORMER, "transformer-0"),
+                shift_degrees: 30.0,
+            },
+        ];
+        apply_updates(&mut network, &updates).unwrap();
+        assert_number_eq(network.loads()[0].p, 1.07);
+        assert_number_eq(network.loads()[0].q, 0.27);
+        assert_number_eq(network.generators()[0].pg, 0.71);
+        assert_number_eq(network.generators()[0].qg, 0.08);
+        assert_number_eq(network.branches()[0].shift, 30.0_f64.to_radians());
+        assert!(apply_updates(&mut network, &updates).unwrap().is_empty());
+
+        // A point stores MW, MVAr and degrees regardless of the backing
+        // network. Materializing one override must keep every other row.
+        apply_updates(&mut point, &updates).unwrap();
+        assert_eq!(point.load_active_power("load-0"), Some(107.0));
+        assert_eq!(point.load_reactive_power("load-0"), Some(27.0));
+        assert_eq!(point.generator_active_power("generator-0"), Some(71.0));
+        assert_eq!(point.generator_reactive_power("generator-0"), Some(8.0));
+        assert_eq!(point.branch_phase_shift("transformer-0"), Some(30.0));
+        assert_eq!(point.load_active_power("load-1"), Some(raw.loads()[1].p));
+        assert_eq!(
+            point.generator_active_power("generator-1"),
+            Some(raw.generators()[1].pg)
+        );
+    }
+
+    #[test]
+    fn normalized_power_underflow_does_not_apply_a_partial_batch() {
+        let mut raw = balanced_network();
+        raw.switches_mut().clear();
+        let mut net = raw.to_normalized().unwrap();
+        let original = net.loads()[0].p;
+        let update = |mw| OperatingPointUpdate::LoadActivePower {
+            load: component(LOAD, "load-0"),
+            terminal: None,
+            p: ActivePower::from_megawatts(mw),
+        };
+        let err = apply_updates(
+            &mut net,
+            &[
+                OperatingPointUpdate::GeneratorVoltageMagnitude {
+                    generator: component(GENERATOR, "generator-0"),
+                    vm_pu: 1.07,
+                },
+                update(f64::from_bits(1)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.diagnostics()[0].code(), "VALIDATE.UPDATE.VALUE_INVALID");
+        assert_number_eq(net.loads()[0].p, original);
+        assert_number_eq(net.generators()[0].vg, raw.generators()[0].vg);
+    }
+
+    #[test]
+    fn normalized_load_allocation_preserves_mw_and_refreshes_dc() {
+        let mut raw = balanced_network();
+        raw.switches_mut().clear();
+        let mut other = raw.loads()[0].clone();
+        other.uid = Some("other".to_owned());
+        other.p = 30.0;
+        raw.loads_mut().push(other);
+        let instance = DcPfInstance::from_network(raw.to_normalized().unwrap()).unwrap();
+        let mut module = PioModule::new(instance);
+        apply_bus_load_active_power(
+            &mut module,
+            BusId(5),
+            ActivePower::from_megawatts(80.0),
+            LoadAllocation::ProportionalToCurrentActivePower,
+        )
+        .unwrap();
+        let net = module.value().network();
+        assert!((net.loads()[0].p - 0.6).abs() < 1e-12);
+        assert!((net.loads().last().unwrap().p - 0.2).abs() < 1e-12);
+        let crate::DcBusSpecification::NetActivePower { p_mw } = module.value().specifications()[4]
+        else {
+            panic!("PQ bus")
+        };
+        assert!((p_mw + 80.0).abs() < 1e-10);
     }
 
     #[test]
