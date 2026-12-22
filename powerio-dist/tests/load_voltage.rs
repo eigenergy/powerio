@@ -217,6 +217,74 @@ fn exponential_bands_preserve_native_defaults_and_typed_edits() {
 }
 
 #[test]
+fn bmopf_exponents_return_as_native_cvr_with_a_voltage_band() {
+    let module = parse(include_str!(
+        "../../tests/data/dist/micro/onephase_cvr_load.dss"
+    ));
+    let nominal = emit_value(module.value(), DistTargetFormat::BmopfJson);
+    assert!(
+        nominal
+            .warnings
+            .iter()
+            .any(|s| s.contains("voltage-band transitions"))
+    );
+    let net = helpers::parse_bmopf_str(&nominal.text).unwrap();
+    let expected = &net.loads()[0].voltage_model;
+    assert!(matches!(expected, DistLoadVoltageModel::Exponential { .. }));
+    let fresh = emit_value(&net, DistTargetFormat::Dss);
+    assert!(fresh.text.contains("model=4 cvrwatts=1.4 cvrvars=2"));
+    assert!(
+        fresh
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("EMIT.DSS.VALUE_SUBSTITUTED") && w.contains("outside"))
+    );
+    let restored = parse(&fresh.text);
+    let load = restored
+        .value()
+        .loads()
+        .iter()
+        .find(|l| l.name == "ld1")
+        .unwrap();
+    assert_eq!(&load.voltage_model.without_voltage_bounds(), expected);
+    for volts in [48., 180., 222., 240., 270.] {
+        assert_eq!(
+            load.voltage_model.power_scale(0, volts),
+            expected.power_scale(0, volts)
+        );
+    }
+}
+
+#[test]
+fn nominal_exponents_split_by_phase_and_override_stale_cvr_values() {
+    let mut module = parse(
+        "New Circuit.c phases=3 basekv=.416\nNew Load.l phases=3 bus1=b.1.2.3.0 kv=.416 kw=3 kvar=1.5 model=4\n",
+    );
+    let load = &mut module.value_mut().loads_mut()[0];
+    load.voltage_model = DistLoadVoltageModel::Exponential {
+        v_nom: vec![240.; 3],
+        gamma_p: vec![0., 0.8, 1.4],
+        gamma_q: vec![2., 1.4, 0.4],
+    };
+    for key in ["cvrwatts", "cvrvars"] {
+        load.extras.insert(key.into(), 9.0.into());
+    }
+    let expected = load.voltage_model.clone();
+    let output = emit_value(module.value(), DistTargetFormat::Dss);
+    assert_eq!(output.text.matches("model=4").count(), 3);
+    let back = parse(&output.text);
+    assert_eq!(back.value().loads().len(), 3);
+    for (phase, branch) in back.value().loads().iter().enumerate() {
+        for volts in [186., 240., 260.] {
+            assert_eq!(
+                branch.voltage_model.power_scale(0, volts),
+                expected.power_scale(phase, volts)
+            );
+        }
+    }
+}
+
+#[test]
 fn per_branch_exponents_survive_dss_decomposition() {
     let mut module = parse(
         "New Circuit.c phases=3 basekv=.416\nNew Load.l phases=3 bus1=b.1.2.3.0 kv=.416 kw=3 kvar=1.5 model=4\n",

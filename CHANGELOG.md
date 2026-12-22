@@ -12,6 +12,9 @@
   longer moves with the tap, as the BMOPF regulator specification states. Results
   change for regulators off the neutral tap.
 
+- OpenDSS export writes exponential load exponents from BMOPF as model 4
+  and reports the voltage band limits (#1062).
+
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
