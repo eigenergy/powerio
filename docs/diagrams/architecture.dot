@@ -28,7 +28,7 @@ digraph powerio_architecture {
 
     "powerio-matrix" [label = "powerio-matrix\nsparse matrices, graph data"];
     "powerio-synth" [label = "powerio-synth\ndeterministic topology fixtures"];
-    "powerio-prob" [label = "powerio-prob\noperating points, 7 instances,\n8 solutions"];
+    "powerio-prob" [label = "powerio-prob\noperating points, 7 instances,\n8 solutions"];\n    "powerio-study" [label = "powerio-study\nexperimental study DAG prototype",\n                    fillcolor = "#fff8e1", style = "rounded,filled,dashed"];
 
     "powerio-tx" [label = "powerio-tx\nBalancedNetwork\n+ balanced formats"];
     "powerio-dist" [label = "powerio-dist\nMulticonductorNetwork\n+ OpenDSS, PMD, BMOPF"];
