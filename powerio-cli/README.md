@@ -4,11 +4,10 @@ The `powerio` command converts formats, summarizes cases, writes PowerIO IR,
 exports matrices and GridFM Parquet datasets, writes DC OPF bundles and
 sensitivities, generates synthetic cases, extracts and applies geographic
 layers, resolves and expands PSS/E contingency files, runs the private corpus
-harness, and opens a terminal interface. `convert` reads the network and
-calculation formats in the
-[format table](https://github.com/eigenergy/powerio#formats) and writes each
-one that has a writer, except GridFM: `convert --to gridfm` is refused, and
-the `gridfm` subcommand writes GridFM datasets instead. The `geo` and
+harness, and opens a terminal interface. Check the
+[format catalog](https://eigenergy.github.io/powerio/guide/format-catalog.html)
+for the network and calculation formats `convert` can read and write.
+Use the `gridfm` subcommand to write GridFM datasets. The `geo` and
 `contingency` subcommands handle geographic layers and the PSS/E `.con`,
 `.sub`, and `.mon` files.
 

@@ -5557,6 +5557,20 @@ size_t pio_balanced_network_three_winding_transformer_count(const PioBalancedNet
 size_t pio_balanced_network_area_count(const PioBalancedNetwork *network);
 
 /**
+ * Return the analysis network used by the AC and DC matrix builders.
+ * Each in-service three-winding transformer adds one star bus and three
+ * winding branches, with the service flags, tap ratios, phase shifts and
+ * magnetizing admittance of the original unit. Without a live transformer
+ * this retains the input handle. The original tables are unchanged.
+ * Release the returned handle with pio_balanced_network_release.
+ *
+ * # Safety
+ * Pointers and handles must satisfy the crate-level safety requirements.
+ */
+PioBalancedNetwork *pio_balanced_network_expand_transformers_3w(const PioBalancedNetwork *network,
+                                                                PioError **error);
+
+/**
  * Read one bus by zero based table position.
  *
  * # Safety

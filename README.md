@@ -42,14 +42,54 @@ julia -e 'using Pkg; Pkg.add("PowerIO")'
 cargo install powerio-cli         # the powerio command
 ```
 
-## Parse and emit
+## Convert a two-bus case
 
-The examples use [case9.m](https://github.com/eigenergy/powerio/blob/main/tests/data/case9.m), the nine-bus MATPOWER case
-included in this repository. Save it in your working directory first, or
-replace `"case9.m"` with the path to your own case.
+Install `powerio` with Python 3.11 or newer. Run this example without
+downloading a case or installing any optional packages. The two source
+bus IDs are 10 and 20. PowerIO first returns the unchanged input bytes,
+then writes a PowerModels document and reads it back.
 
-Rust:
+<!-- ANCHOR: quickstart -->
+```python
+import powerio
 
+case = b"""function mpc = two_bus
+mpc.version = '2';
+mpc.baseMVA = 100;
+mpc.bus = [
+  10 3  0  0 0 0 1 1 0 110 1 1.1 0.9;
+  20 1 25  5 0 0 1 1 0 110 1 1.1 0.9;
+];
+mpc.gen = [10 25 5 30 -30 1 100 1 50 0];
+mpc.branch = [10 20 0.01 0.1 0 50 50 50 0 0 1 -360 360];
+"""
+module = powerio.parse(case, format="matpower")
+assert module.value.n_buses == 2
+assert powerio.emit(module, "matpower").text.encode() == case
+
+result = powerio.emit(module, "powermodels-json")
+for diagnostic in (*module.diagnostics, *result.diagnostics):
+    print(diagnostic.code, diagnostic.message)
+converted = powerio.parse(result.text.encode(), format="powermodels-json")
+print(converted.value.n_buses, "buses")
+```
+<!-- ANCHOR_END: quickstart -->
+
+The last line prints `2 buses`. Inspect the diagnostic codes before
+relying on a conversion. A successful parse can include warnings about
+equipment or controls the target cannot represent.
+
+## Run the nine-bus example
+
+Save [case9.m](https://raw.githubusercontent.com/eigenergy/powerio/main/tests/data/case9.m)
+in your working directory or copy it from `tests/data/case9.m`.
+Choose one example to inspect the network and convert it to PSS/E RAW.
+The Rust, Python and Julia examples also reproduce the MATPOWER file
+byte for byte.
+
+### Rust
+
+<!-- ANCHOR: case9-rust -->
 ```rust,ignore
 use powerio::{PioValue, emit, parse};
 
@@ -58,124 +98,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let PioValue::BalancedNetwork(network) = module.value() else {
         panic!("expected a balanced network");
     };
-    assert_eq!(network.buses().len(), 9);
-    emit(&module, "matpower", "copy.m")?;   // the source bytes, unchanged
+    println!("{} buses", network.buses().len());
+    for finding in module.diagnostics() {
+        eprintln!("{}: {}", finding.code(), finding.message());
+    }
+    emit(&module, "matpower", "copy.m")?;      // the source bytes, unchanged
     let result = emit(&module, "psse", "case9.raw")?;
     for finding in result.diagnostics() {
-        eprintln!("{}", finding.code());    // what PSS/E cannot carry
+        eprintln!("{}", finding.code());       // what PSS/E cannot carry
     }
     Ok(())
 }
 ```
+<!-- ANCHOR_END: case9-rust -->
 
-Python:
+### Python
 
+<!-- ANCHOR: case9-python -->
 ```python
 import powerio
 
 module = powerio.parse("case9.m")
 network = module.value
-assert isinstance(network, powerio.BalancedNetwork)
-module.diagnostics                          # the reader's findings
-powerio.emit(module, "matpower", "copy.m")  # the source bytes, unchanged
-result = powerio.emit(module, "psse")       # text in memory plus findings
+assert network.n_buses == 9
+for finding in module.diagnostics:
+    print(finding.code, finding.message)
+powerio.emit(module, "matpower", "copy.m")   # the source bytes, unchanged
+result = powerio.emit(module, "psse")        # text in memory
+print(result.text.splitlines()[0])
+for finding in result.diagnostics:
+    print(finding.code, finding.message)
 ```
+<!-- ANCHOR_END: case9-python -->
 
-Julia:
+### Julia
 
+<!-- ANCHOR: case9-julia -->
 ```julia
 using PowerIO
 
-module_ = parse("case9.m")            # PioModule{BalancedNetwork}
-net = module_.value
-length(net.buses)                     # 9
-module_.diagnostics
-emit(module_, "matpower", "copy.m")
+module_ = parse("case9.m")
+net = module_.value                          # BalancedNetwork
+@assert length(net.buses) == 9
+for finding in module_.diagnostics
+    println(finding.code, " ", finding.message)
+end
+emit(module_, "matpower", "copy.m")          # the source bytes, unchanged
+result = emit(module_, "psse")               # text in memory
+@assert length(result.text) > 0
+for finding in result.diagnostics
+    println(finding.code, " ", finding.message)
+end
 ```
+<!-- ANCHOR_END: case9-julia -->
 
-Command line:
+### Command line
 
 ```sh
+powerio summary case9.m
 powerio convert case9.m --to psse -o case9.raw
 powerio serialize case9.m -o case9.pio.json
-powerio verify case9.m --kind bdoubleprime
-powerio sensitivities case9.m -o out
 ```
-
-If you write an unchanged module back to its own format, you get the source
-back byte for byte. If you write it to another format, PowerIO keeps what
-that format can represent and reports each loss as a diagnostic with a stable
-code, so you can see what the conversion dropped. `serialize` and
-`deserialize` write and read PowerIO IR, the JSON document that stores a
-complete module for another PowerIO consumer to read back. It preserves the
-typed data and its history; retained source bytes stay in the running process.
-After deserialization, `emit` writes fresh output from the stored value.
 
 ## Formats
 
-| Format | Token | Read | Write |
-|---|---|---|---|
-| MATPOWER `.m` | `matpower` | yes | yes |
-| PSS/E RAW | `psse`, `psse34`, `psse35` | revisions 32 to 35 | 33, 34, 35 |
-| PSS/E RAWX | `psse-rawx` | revision 35 | 35 |
-| PSS/E contingency, subsystem, and monitored element files `.con`, `.sub`, `.mon` | `psse-con`, `psse-sub`, `psse-mon` | yes | yes |
-| PowSybl XIIDM | `xiidm` | 1.0 to 1.17 | 1.17 |
-| PowSybl JIIDM | `jiidm` | 1.0 to 1.17 | 1.17 |
-| CIM CGMES profile set | `cgmes` | 2.4.15, 3.0 | 3.0 |
-| ENTSO-E UCTE-DEF `.uct` | `ucte` | 2003.09.01, 2007.05.01 | 2007.05.01 |
-| PowerWorld `.aux` | `powerworld` | yes | yes |
-| PowerWorld `.pwb` | `pwb` | yes | no |
-| PowerWorld `.pwd` display | `powerworld-pwd` | yes | no |
-| GE PSLF `.epc` | `pslf` | yes | yes |
-| IEEE Common Data Format | `ieee-cdf` | yes | no |
-| PowerModels JSON | `powermodels-json` | yes | yes |
-| Egret JSON | `egret-json` | yes | yes |
-| pandapower JSON, balanced and three-phase profiles | `pandapower-json` | yes | yes; a three-phase network only as its unchanged source |
-| PyPSA CSV directory | `pypsa-csv` | yes | yes |
-| SiennaSchemas SystemDocument | `sienna-json`, `sienna-0-{1,2,3,4}-json` | 0.1.0 through 0.4.0 | 0.1.0 through 0.4.0 |
-| PowerSystems.jl serialized System | `powersystems-json` | data formats 4, 5 | data format 5 |
-| Surge JSON | `surge-json` | yes | yes |
-| MG-RAVENS JSON, balanced and multiconductor profiles | `ravens-json` | yes | yes |
-| GridFM Parquet directory, `gridfm` feature | `gridfm` | yes | yes |
-| DOE GO Challenge 3 JSON | `goc3-json` | problem, or problem with solution | a complete solution |
-| DeepMind OPFData JSON | `opfdata-json` | yes | no |
-| OpenDSS `.dss` | `dss` | yes | yes |
-| PowerModelsDistribution ENGINEERING JSON | `pmd-json` | yes | yes |
-| PowerModelsDistribution MATHEMATICAL JSON | `pmd-math-json` | yes | yes |
-| BMOPF JSON | `bmopf-json` | yes; older drafts, PowerIO 0.11 output among them, read as BMOPF | the Task Force's proposed schema |
-| Distribution CIM, CIM100 RDF/XML | `cim-dist` | cim17v40, one document or a directory | cim17v40, one document |
-| PSS SINCAL project, `sincal` feature | `sincal-balanced`, `sincal-multiconductor` | yes, with an explicit profile | an unchanged source byte for byte; an experimental fresh writer in Rust |
-| Geographic layer `.geo.json` | `geo-json` | yes | yes |
+Use the [format catalog](https://eigenergy.github.io/powerio/guide/format-catalog.html)
+for reader and writer versions, feature flags and links to profile limits.
+The [getting started guide](https://eigenergy.github.io/powerio/guide/getting-started.html)
+runs a MATPOWER conversion in Rust, Python, Julia and the CLI.
 
-Python also provides optional Sienna JSON/HDF5 bundles and PyPSA NetCDF/HDF5
-transports. See [Sienna exchange and pipeline integration](docs/src/sienna.md).
-
-The balanced transmission formats parse to `BalancedNetwork`, and OpenDSS,
-PMD, BMOPF, and distribution CIM parse to `MulticonductorNetwork`. A
-three-phase pandapower document (rows in `asymmetric_load`, `asymmetric_sgen`
-or `res_bus_3ph`) parses to `MulticonductorNetwork` too, unless it has rows
-only the balanced reader maps yet (`gen`, `storage`, `dcline`, some `trafo`
-and `shunt` rows) and that reader accepts it; see
-[pandapower three-phase JSON](docs/src/distribution.md#pandapower-three-phase-json). SINCAL
-holds both kinds of network in one project, so a parse names its profile:
-`sincal-balanced` gives a `BalancedNetwork` and `sincal-multiconductor` a
-`MulticonductorNetwork`. A GO Challenge 3 problem
-parses to `AcScucInstance`, a problem with its solution to `AcScucSolution`,
-an OPFData file to `AcOpfSolution`, a GridFM dataset to
-`ScenarioSet<BalancedNetwork>`, a PyPSA directory with several snapshots to a
-`TimeSeries<BalancedNetwork>`, or to `TimeSeries<OperatingPoint<BalancedNetwork>>`
-when only the electrical state varies, a PowerWorld `.pwd` display and a
-`.geo.json` file to `GeoLayer`, and the PSS/E `.con`, `.sub`, and `.mon` files to
-`ContingencySet`, `SubsystemSet`, and `MonitoredSet`. PowerIO IR is not in the
-table: it moves only through `serialize` and `deserialize`, and `parse`
-refuses it.
-
-The `gridfm` and `sincal` cargo features gate their formats. The facade
-leaves `gridfm` off and turns `sincal` on by default; the CLI and the Python
-wheel include both. The
-[format guide](https://eigenergy.github.io/powerio/guide/format-fidelity.html)
-says what each reader keeps, what each writer reports, and how each is
-checked against its reference implementation.
+For byte-exact replay, keep the unchanged module and request the original
+format. For reuse in another process, save a supported value with
+`serialize` and restore it with `deserialize`. PowerIO IR carries typed
+data and history. The original file bytes remain in the live module.
+Check [conversion evidence](https://eigenergy.github.io/powerio/guide/conversion-evidence.html)
+for the electrical quantities verified on each case.
 
 ## Packages
 

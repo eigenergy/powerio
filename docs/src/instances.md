@@ -21,8 +21,14 @@ LinDist3FlowOpfInstance  LinDist3FlowOpfSolution
 AcScucInstance     AcScucSolution
 ```
 
-A source parses to an instance or a solution only when it declares that
-calculation:
+When attaching an initial operating point to a PF or OPF instance, keep
+the identities for each supplied quantity. PowerIO IR stores the point
+against the instance network. Writing moves each value with its bus,
+equipment or terminal ID when the rows are in a different order. A missing
+or extra identity fails with `EMIT.MODULE.SERIALIZE_FAILED`. This also
+applies to the instance stored inside a solution.
+
+The following sources declare the calculation they describe.
 
 | Source | Parses to |
 |---|---|
