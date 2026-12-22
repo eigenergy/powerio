@@ -154,11 +154,11 @@ fn psse_extra_rating_values(
 fn psse_winding_extra_rating_values(
     transformer: &Transformer3W,
     winding: usize,
+    rating_sets: &[BranchRatingSet],
     warnings: &mut Diagnostics,
 ) -> [f64; PSSE_EXTRA_BRANCH_RATINGS] {
     let label = three_winding_label(transformer, winding);
-    let rating_sets = transformer.winding_rating_sets(winding);
-    psse_extra_rating_slots(&rating_sets, |rating, slot| {
+    psse_extra_rating_slots(rating_sets, |rating, slot| {
         let set = format!("{label} rating set {}={} MVA", rating.name, rating.rate_mva);
         let Some(slot) = slot else {
             let message = format!("{set} dropped: PSS/E v34/v35 has twelve ratings per winding");
@@ -1832,6 +1832,8 @@ fn write_psse_rev_inner(
             num(t.star_vm),
             num(t.star_va)
         );
+        // Revision 33 has already reported these sets as unsupported.
+        let ratings = modern.then(|| t.stored_winding_rating_sets());
         for (winding_index, w) in t.windings.iter().enumerate() {
             let control = w.control.as_ref();
             if control.is_some_and(|control| control.mode == TransformerControlMode::DcLineQuantity)
@@ -1904,11 +1906,15 @@ fn write_psse_rev_inner(
                 rev,
                 node,
             );
-            if modern {
+            if let Some(ratings) = &ratings {
                 // Twelve winding ratings followed by revision-specific control
                 // columns, including the winding node in its stated position.
-                let extra_ratings =
-                    psse_winding_extra_rating_values(t, winding_index, &mut warnings);
+                let extra_ratings = psse_winding_extra_rating_values(
+                    t,
+                    winding_index,
+                    &ratings[winding_index],
+                    &mut warnings,
+                );
                 let _ = writeln!(
                     s,
                     "{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {control}",
@@ -6549,10 +6555,8 @@ fn read_transformer_3w(
         extras,
     };
     transformer.set_winding_in_service(windings_in_service);
-    for (winding, line) in [l3, l4, l5].into_iter().enumerate() {
-        transformer
-            .set_winding_rating_sets(winding, read_extra_branch_ratings(line, 3, raw_rev >= 34)?);
-    }
+    let ratings = |line| read_extra_branch_ratings(line, 3, raw_rev >= 34);
+    transformer.store_winding_rating_sets(&[ratings(l3)?, ratings(l4)?, ratings(l5)?]);
     Ok((transformer, control_nodes))
 }
 

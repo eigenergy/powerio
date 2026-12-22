@@ -905,13 +905,11 @@ fn norm_transformers_3w(
                     star_va: t.star_va * DEG_TO_RAD,
                     ..t.clone()
                 };
-                for winding in 0..3 {
-                    let mut sets = t.winding_rating_sets(winding);
-                    for set in &mut sets {
-                        set.rate_mva = crate::thermal_limit::scaled(set.rate_mva, 1.0 / base)?;
-                    }
-                    transformer.set_winding_rating_sets(winding, sets);
+                let mut sets = t.stored_winding_rating_sets();
+                for set in sets.iter_mut().flatten() {
+                    set.rate_mva = crate::thermal_limit::scaled(set.rate_mva, 1.0 / base)?;
                 }
+                transformer.store_winding_rating_sets(&sets);
                 if live != t.winding_in_service() {
                     transformer.set_winding_in_service(live);
                     taken_out.push(row);
