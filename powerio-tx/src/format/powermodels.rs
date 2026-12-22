@@ -34,11 +34,127 @@ use crate::diagnostics::codes::EMIT_POWERMODELS as F;
 use crate::diagnostics::{Diagnostics, codes};
 use crate::network::{
     BalancedNetwork, BalancedNetworkTables, Branch, BranchCharging, BranchCurrentRatings,
-    BranchSolution, Bus, BusId, BusType, GEN_EXTRA_KEYS, GenCost, Generator, GeneratorEnergySource,
-    Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat, Storage, Switch,
+    BranchSolution, Bus, BusId, BusType, CURRENT_BASE, Extras, GEN_EXTRA_KEYS, GenCost, Generator,
+    GeneratorEnergySource, Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat, Storage, Switch,
+    current_base, remember_current_base,
 };
 use crate::normalize::{self, GEN_PU_KEYS};
 use crate::{Error, Result};
+
+// Only these readers supply native ampere limits. A branch or switch
+// stores a single current per band. Unequal terminal voltages would
+// require two different limits and cannot use this projection.
+type Voltages = std::collections::HashMap<BusId, f64>;
+
+fn voltages(net: &BalancedNetwork) -> Voltages {
+    net.buses()
+        .iter()
+        .map(|bus| (bus.id, bus.base_kv))
+        .collect()
+}
+
+fn terminal_voltages(net: &BalancedNetwork) -> Voltages {
+    if matches!(
+        net.source_format(),
+        SourceFormat::Xiidm | SourceFormat::Jiidm | SourceFormat::Cgmes | SourceFormat::Ucte
+    ) && (net.branches().iter().any(|br| br.current_ratings.is_some())
+        || net.switches().iter().any(|sw| sw.current_rating.is_some()))
+    {
+        return voltages(net);
+    }
+    Voltages::default()
+}
+
+fn mva_per_amp(kv: &Voltages, from: BusId, to: BusId) -> Option<f64> {
+    let &nominal = kv.get(&from)?;
+    (nominal.is_finite() && nominal > 0.0 && Some(&nominal) == kv.get(&to))
+        .then(|| super::powsybl_psse::current_limit_mva(1.0, nominal))
+}
+
+fn current_factor(
+    net: &BalancedNetwork,
+    extras: &Extras,
+    amps: Option<f64>,
+    row: &str,
+    idx: usize,
+    warnings: &mut Diagnostics,
+) -> Option<f64> {
+    let scale = current_base(net, extras)
+        .or(amps)
+        .map(|mva| mva / net.base_mva());
+    if scale.is_none() {
+        warnings.push(&F.field_dropped, format!("{row} current rating omitted on row {idx}. PowerModels needs a known current base for per-unit output."));
+    }
+    scale
+}
+
+fn scaled(ratings: BranchCurrentRatings, scale: f64) -> BranchCurrentRatings {
+    BranchCurrentRatings::new(
+        ratings.c_rating_a * scale,
+        ratings.c_rating_b * scale,
+        ratings.c_rating_c * scale,
+    )
+}
+
+/// Translate PowerModels currents before a target interprets them as A.
+/// Use an emission-only view so neither the source nor the IR can be
+/// scaled a second time. Never substitute a voltage from another bus.
+pub(super) fn ampere_view(
+    net: &BalancedNetwork,
+    format: super::TargetFormat,
+    warnings: &mut Diagnostics,
+) -> Option<BalancedNetwork> {
+    use super::TargetFormat as T;
+    if !matches!(
+        net.source_format(),
+        SourceFormat::PowerModelsJson | SourceFormat::Normalized
+    ) {
+        return None;
+    }
+    let branches = matches!(
+        format,
+        T::Xiidm | T::Jiidm | T::Psse { .. } | T::PsseRawx | T::Ucte | T::SurgeJson
+    ) && net.branches().iter().any(|br| br.current_ratings.is_some());
+    let switches = matches!(format, T::Cgmes | T::Ucte)
+        && net.switches().iter().any(|sw| sw.current_rating.is_some());
+    if !branches && !switches {
+        return None;
+    }
+    let kv = voltages(net);
+    let mut projected = net.clone();
+    let mut amperes = |kind: &str, from: BusId, to: BusId, extras: &Extras| {
+        if format == T::SurgeJson {
+            warnings.push(&format.emit_family().field_dropped, format!(
+                "{kind} {from} to {to} current rating omitted. The source and Surge current units cannot be matched."
+            ));
+            return None;
+        }
+        let scale = current_base(net, extras)
+            .zip(mva_per_amp(&kv, from, to))
+            .map(|(mva, amp)| mva / amp);
+        if scale.is_none() {
+            warnings.push(&format.emit_family().field_dropped,format!(
+                "{kind} {from} to {to} current rating omitted. A single ampere rating requires a known current base and equal positive nominal voltages."
+            ));
+        }
+        scale
+    };
+    if branches {
+        for br in projected.branches_mut() {
+            br.current_ratings = br
+                .current_ratings
+                .and_then(|r| Some(scaled(r, amperes("branch", br.from, br.to, &br.extras)?)));
+        }
+    }
+    if switches {
+        for sw in projected.switches_mut() {
+            sw.current_rating = sw
+                .current_rating
+                .and_then(|i| Some(i * amperes("switch", sw.from, sw.to, &sw.extras)?));
+        }
+    }
+    Some(projected)
+}
 
 #[must_use]
 pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
@@ -65,27 +181,8 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
         );
     }
 
-    let branch = indexed(net.branches(), |br, idx| {
-        carry_row(
-            branch_obj(br, idx, p, a),
-            br.uid.as_deref(),
-            &br.extras,
-            net,
-            &[
-                "rate_a",
-                "rate_b",
-                "rate_c",
-                "c_rating_a",
-                "c_rating_b",
-                "c_rating_c",
-                "pf",
-                "qf",
-                "pt",
-                "qt",
-            ],
-            &mut warnings,
-        )
-    });
+    let kv = terminal_voltages(net);
+    let branch = branch_table(net, p, a, &kv, &mut warnings);
     // A generator has no free-form extras: `gen_obj` writes its typed
     // `GEN_EXTRA_KEYS` columns.
     let no_extras = crate::network::Extras::new();
@@ -109,8 +206,11 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
         )
     });
     let storage = indexed(net.storage(), |st, idx| {
+        let current = st.current_rating.and_then(|rating| {
+            Some(rating * current_factor(net, &st.extras, None, "storage", idx, &mut warnings)?)
+        });
         carry_row(
-            storage_obj(st, idx, p),
+            storage_obj(st, idx, p, current),
             st.uid.as_deref(),
             &st.extras,
             net,
@@ -119,8 +219,21 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
         )
     });
     let switch = indexed(net.switches(), |sw, idx| {
+        let current = sw.current_rating.and_then(|rating| {
+            Some(
+                rating
+                    * current_factor(
+                        net,
+                        &sw.extras,
+                        mva_per_amp(&kv, sw.from, sw.to),
+                        "switch",
+                        idx,
+                        &mut warnings,
+                    )?,
+            )
+        });
         carry_row(
-            switch_obj(sw, idx, p),
+            switch_obj(sw, idx, p, current),
             sw.uid.as_deref(),
             &sw.extras,
             net,
@@ -149,6 +262,47 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
     write_network_metadata(net, &mut root);
 
     finish(&F, root, warnings)
+}
+
+fn branch_table(
+    net: &BalancedNetwork,
+    p: f64,
+    a: f64,
+    kv: &Voltages,
+    warnings: &mut Diagnostics,
+) -> Map<String, Value> {
+    indexed(net.branches(), |br, idx| {
+        let current = br.current_ratings.and_then(|ratings| {
+            let scale = current_factor(
+                net,
+                &br.extras,
+                mva_per_amp(kv, br.from, br.to),
+                "branch",
+                idx,
+                warnings,
+            )?;
+            Some(scaled(ratings, scale))
+        });
+        carry_row(
+            branch_obj(br, idx, p, a, current),
+            br.uid.as_deref(),
+            &br.extras,
+            net,
+            &[
+                "rate_a",
+                "rate_b",
+                "rate_c",
+                "c_rating_a",
+                "c_rating_b",
+                "c_rating_c",
+                "pf",
+                "qf",
+                "pt",
+                "qt",
+            ],
+            warnings,
+        )
+    })
 }
 
 /// Shared network metadata carried alongside the native component tables.
@@ -346,7 +500,18 @@ fn carry_row(
         uid,
         extras
             .iter()
-            .filter(|(key, _)| !native_optional.contains(&key.as_str())),
+            .filter(|(key, _)| !native_optional.contains(&key.as_str()))
+            .filter_map(|(key, value)| {
+                if key == CURRENT_BASE
+                    && (native_optional.contains(&"c_rating_a")
+                        || native_optional.contains(&"current_rating"))
+                    && current_base(net, extras).is_some()
+                {
+                    value.get("source").map(|source| (key, source))
+                } else {
+                    Some((key, value))
+                }
+            }),
         net,
     )
 }
@@ -388,7 +553,13 @@ fn bus_obj(b: &Bus, a: f64) -> Value {
     Value::Object(m)
 }
 
-fn branch_obj(br: &Branch, idx: usize, p: f64, a: f64) -> Value {
+fn branch_obj(
+    br: &Branch,
+    idx: usize,
+    p: f64,
+    a: f64,
+    current: Option<BranchCurrentRatings>,
+) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("f_bus".into(), Value::from(br.from.0 as u64));
@@ -419,7 +590,7 @@ fn branch_obj(br: &Branch, idx: usize, p: f64, a: f64) -> Value {
     if let Some(limit) = crate::thermal_limit::as_option(br.rate_c) {
         m.insert("rate_c".into(), jnum(limit * p));
     }
-    if let Some(current) = br.current_ratings {
+    if let Some(current) = current {
         if current.c_rating_a != 0.0 {
             m.insert("c_rating_a".into(), jnum(current.c_rating_a));
         }
@@ -589,7 +760,7 @@ fn dcline_p_bounds(pmin: f64, pmax: f64, loss0: f64, loss1: f64) -> (f64, f64, f
     }
 }
 
-fn storage_obj(st: &Storage, idx: usize, p: f64) -> Value {
+fn storage_obj(st: &Storage, idx: usize, p: f64, current: Option<f64>) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("storage_bus".into(), Value::from(st.bus.0 as u64));
@@ -604,7 +775,7 @@ fn storage_obj(st: &Storage, idx: usize, p: f64) -> Value {
     m.insert("charge_efficiency".into(), jnum(st.charge_efficiency));
     m.insert("discharge_efficiency".into(), jnum(st.discharge_efficiency));
     m.insert("thermal_rating".into(), jnum(st.thermal_rating * p));
-    if let Some(current_rating) = st.current_rating {
+    if let Some(current_rating) = current {
         m.insert("current_rating".into(), jnum(current_rating));
     }
     m.insert("qmin".into(), jnum(st.qmin * p));
@@ -619,7 +790,7 @@ fn storage_obj(st: &Storage, idx: usize, p: f64) -> Value {
     Value::Object(m)
 }
 
-fn switch_obj(sw: &Switch, idx: usize, p: f64) -> Value {
+fn switch_obj(sw: &Switch, idx: usize, p: f64, current: Option<f64>) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("f_bus".into(), Value::from(sw.from.0 as u64));
@@ -628,7 +799,7 @@ fn switch_obj(sw: &Switch, idx: usize, p: f64) -> Value {
     if let Some(rating) = sw.thermal_rating {
         m.insert("thermal_rating".into(), jnum(rating * p));
     }
-    if let Some(rating) = sw.current_rating {
+    if let Some(rating) = current {
         m.insert("current_rating".into(), jnum(rating));
     }
     if let Some(pf) = sw.pf {
@@ -1249,6 +1420,9 @@ fn read_branch(
         route: None,
         extras: row.extras,
     };
+    if branch.current_ratings.is_some() || branch.extras.contains_key(CURRENT_BASE) {
+        remember_current_base(&mut branch.extras, pscale);
+    }
     super::json_extension::read_branch(&mut branch);
     Ok(branch)
 }
@@ -1284,6 +1458,9 @@ struct SwitchRow {
 }
 
 fn read_switch(mut row: SwitchRow, pscale: f64) -> Result<Switch> {
+    if row.current_rating.is_some() || row.extras.contains_key(CURRENT_BASE) {
+        remember_current_base(&mut row.extras, pscale);
+    }
     let closed = row.state.or(row.status).unwrap_or(true);
     Ok(Switch {
         from: read_bus_id(row.f_bus, "f_bus")?,
@@ -1594,6 +1771,9 @@ struct StorageRow {
 }
 
 fn read_storage(mut row: StorageRow, pscale: f64) -> Result<Storage> {
+    if row.current_rating.is_some() || row.extras.contains_key(CURRENT_BASE) {
+        remember_current_base(&mut row.extras, pscale);
+    }
     let mut storage = Storage {
         bus: read_bus_id(row.storage_bus, "storage_bus")?,
         ps: row.ps.unwrap_or(0.0),

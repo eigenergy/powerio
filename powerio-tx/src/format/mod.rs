@@ -1294,6 +1294,9 @@ fn check_acdc_target(net: &BalancedNetwork, format: TargetFormat) -> Result<()> 
 pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Result<TextEmission> {
     net.check_thermal_limits()?;
     check_acdc_target(net, format)?;
+    let mut units = Diagnostics::new();
+    let amperes = powermodels::ampere_view(net, format, &mut units);
+    let net = amperes.as_ref().unwrap_or(net);
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
         TargetFormat::EgretJson => write_egret_json(net),
@@ -1342,6 +1345,7 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
         }
         TargetFormat::Ucte => ucte::write_ucte(net)?,
     };
+    conv.diagnostics.extend(units.into_records());
     append_emit_warnings(net, format, &mut conv);
     Ok(conv)
 }

@@ -23,7 +23,8 @@ use crate::merge::{BusMergeRule, MergeSurvivor, ZeroImpedanceRule, kind_priority
 use crate::network::{
     BalancedNetwork, BalancedNetworkTables, Branch, BranchCurrentRatings, BranchRatingSet, Bus,
     BusId, BusType, Extras, IMPEDANCE_CORRECTION_APPLIED_EXTRA, IMPEDANCE_CORRECTION_NOMINAL_EXTRA,
-    ImpedanceCorrectionVariable, SourceFormat, current_correction_nominal,
+    ImpedanceCorrectionVariable, SourceFormat, current_base, current_correction_nominal,
+    remember_current_base,
 };
 
 /// The nominal impedance an earlier impedance correction recorded in `extras`
@@ -616,7 +617,9 @@ impl BalancedNetwork {
     /// and intersects their angle limits. Named rating sets combine by name the
     /// same way. An invalid section rating (NaN or negative) carries into the
     /// equivalent branch, where validation refuses it.
-    /// Chains of dummy buses collapse fully, one bus per step.
+    /// Sections with PowerModels current limits on incompatible or
+    /// indeterminate bases remain separate. Chains of compatible sections
+    /// collapse fully, one bus per step.
     pub fn reduce_passthrough_buses(&mut self) -> usize {
         let mut collapsed = 0;
         // Re-scan after each fold: the equivalent branch becomes a section for the
@@ -699,8 +702,18 @@ impl BalancedNetwork {
         if incident.len() != 2 {
             return false;
         }
-        let a = other_end(incident[0], m);
-        let c = other_end(incident[1], m);
+        // Taking a minimum requires commensurate numbers. Rows can be
+        // copied between networks even when their buses and system base match.
+        let (left, right) = (incident[0], incident[1]);
+        if left.current_ratings.is_some() && right.current_ratings.is_some() {
+            let a = current_base(self, &left.extras);
+            let b = current_base(self, &right.extras);
+            if a != b || (a.is_none() && self.source_format() == SourceFormat::PowerModelsJson) {
+                return false;
+            }
+        }
+        let a = other_end(left, m);
+        let c = other_end(right, m);
         incident.iter().all(|b| !b.is_transformer() && b.in_service) && a != m && c != m && a != c
     }
 
@@ -730,6 +743,16 @@ impl BalancedNetwork {
             angmin = s1.angmin.min(s2.angmin);
             angmax = s1.angmax.max(s2.angmax);
         }
+        // Retain the basis of the rated section, without claiming that
+        // either source row's identifiers describe the new branch.
+        let mut extras = Extras::new();
+        if let Some(base) = sections
+            .iter()
+            .filter(|s| s.current_ratings.is_some())
+            .find_map(|s| current_base(self, &s.extras))
+        {
+            remember_current_base(&mut extras, base);
+        }
         self.branches_mut().push(Branch {
             name: None,
             from: other_end(s1, m),
@@ -752,7 +775,7 @@ impl BalancedNetwork {
             solution: None,
             uid: None,
             route: None,
-            extras: Extras::new(),
+            extras,
         });
         self.buses_mut().retain(|b| b.id != m);
         // The topology changed, so the retained source text is stale.

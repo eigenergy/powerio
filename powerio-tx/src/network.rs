@@ -29,6 +29,37 @@ mod transformer_3w_serde;
 /// and cross format conversion. Keys are field names; values are JSON scalars.
 pub type Extras = BTreeMap<String, Value>;
 
+// In 0.12 the public current fields keep the numbers as supplied. A mixed
+// PowerModels current is MVA at 1 pu voltage. Its per-unit equivalent is
+// that value divided by baseMVA. Remember the source multiplier beside
+// the rated row so IR, filtering and row reordering keep the same meaning.
+pub(crate) const CURRENT_BASE: &str = "org.eigenergy.powerio.powermodels.current";
+
+pub(crate) fn remember_current_base(extras: &mut Extras, pscale: f64) {
+    let mut basis = serde_json::Map::new();
+    basis.insert("mva".to_owned(), Value::from(pscale));
+    // A source extension can share our key. Retain it verbatim without
+    // ever using its contents to determine an electrical conversion.
+    if let Some(value) = extras.remove(CURRENT_BASE) {
+        basis.insert("source".to_owned(), value);
+    }
+    extras.insert(CURRENT_BASE.to_owned(), Value::Object(basis));
+}
+
+pub(crate) fn current_base(net: &BalancedNetwork, extras: &Extras) -> Option<f64> {
+    if !matches!(
+        net.source_format(),
+        SourceFormat::PowerModelsJson | SourceFormat::Normalized
+    ) {
+        return None;
+    }
+    extras
+        .get(CURRENT_BASE)?
+        .get("mva")?
+        .as_f64()
+        .filter(|x| x.is_finite() && *x > 0.0)
+}
+
 /// An alternate name for a component, with the optional source supplied alias type.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -2746,6 +2777,11 @@ impl BranchCharging {
 }
 
 /// Current limits for a branch, in source units.
+///
+/// IIDM supplies amperes. PowerModels supplies per-unit values or the
+/// equivalent MVA at nominal voltage, according to its `per_unit` flag.
+/// Keep the row extras with these source values when editing a branch.
+/// The PowerModels zero sentinel is separate from a zero MVA bound.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
