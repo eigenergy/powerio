@@ -6,7 +6,8 @@ use super::{
 
 impl Reader<'_> {
     pub(super) fn static_storage_objects(&mut self, raw: &RawDss) {
-        for object in raw.of_class("storage") {
+        for (_, view) in raw.active_elements("storage") {
+            let object = view.as_ref();
             if object.get("enabled").is_some_and(|v| !v.to_bool()) {
                 self.net
                     .untyped_objects_mut()

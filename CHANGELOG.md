@@ -40,6 +40,10 @@
 - OpenDSS export writes a balanced, grounded CIM source with its sequence
   impedance and folds a generated RAVENS impedance branch exactly once (#797).
 
+- The OpenDSS snapshot honors the final enabled state of devices and
+  controls. Disabled equipment no longer contributes demand, injection,
+  shunt admittance or transformer windings to BMOPF (#1066).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
