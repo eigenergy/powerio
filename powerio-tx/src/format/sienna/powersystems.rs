@@ -534,9 +534,7 @@ pub(in crate::format) fn read(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|row| {
-            type_name(row).ok() == Some("ACBus") && row["bustype"] == "SLACK"
-        })
+        .filter(|row| type_name(row).ok() == Some("ACBus") && row["bustype"] == "SLACK")
         .map(|row| {
             format!(
                 "{} ({})",
