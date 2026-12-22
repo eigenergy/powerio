@@ -2777,11 +2777,6 @@ impl BranchCharging {
 }
 
 /// Current limits for a branch, in source units.
-///
-/// IIDM supplies amperes. PowerModels supplies per-unit values or the
-/// equivalent MVA at nominal voltage, according to its `per_unit` flag.
-/// Keep the row extras with these source values when editing a branch.
-/// The PowerModels zero sentinel is separate from a zero MVA bound.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -2791,6 +2786,10 @@ pub struct BranchCurrentRatings {
     pub c_rating_c: f64,
 }
 
+/// IIDM supplies amperes. PowerModels supplies per-unit values or the
+/// equivalent MVA at nominal voltage, according to its `per_unit` flag.
+/// Keep the row extras with these source values when editing a branch.
+/// The PowerModels zero sentinel is separate from a zero MVA bound.
 impl BranchCurrentRatings {
     #[must_use]
     pub const fn new(c_rating_a: f64, c_rating_b: f64, c_rating_c: f64) -> Self {
