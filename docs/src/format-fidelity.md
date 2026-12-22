@@ -110,6 +110,21 @@ generator or a pandapower static generator on a PQ bus is the common case: its
 `voltage_regulation_on = false` rides along, and PowerModels still holds the
 bus voltage.
 
+### Pandapower DC line direction
+
+PowerIO keeps the original buses, voltage setpoints and reactive limits. The
+signed transfer selects the sending terminal. With a 1 MW fixed loss and a 2%
+proportional loss, the powers **into** the link at the from and to buses are
+100 and −97 MW for a +100 MW transfer, −97 and 100 MW for −100 MW, and
+1 and 0 MW for zero. In the stored convention these powers are `pf` and `-pt`.
+
+For a nonpositive setpoint, `pt` is the signed transfer and
+`pf = (1 - rate) * pt + fixed`, with the rate expressed as a fraction.
+Solving for `pt` preserves the stored affine law. A reverse rate of 100%
+or higher falls back to the stated point with a diagnostic. The native
+`max_p_mw` limits the selected sending end. The power flow mapping preserves
+neither the native OPF equation nor two independent directional caps.
+
 ## Element maps
 
 An emission to one of seven balanced targets returns an element map: for each
@@ -171,9 +186,11 @@ oracle. The conversion matrix covers MATPOWER, PSS/E, and egret sources against
 all five legacy text targets, each PowerWorld output is read back and bridged
 to PowerModels JSON, and the PMread leg covers the PowerModels JSON read side.
 pandapower JSON and PyPSA CSV folders have dedicated import validators, because
-pandapower has its own JSON schema and PyPSA is a directory format; both
-validate the write direction only, since the balanced pandapower JSON and PyPSA
-readers have no external oracle. The three-phase pandapower reader has one.
+pandapower has its own JSON schema and PyPSA is a directory format. The
+general validators check the write direction. For balanced pandapower DC
+lines, `validate_pandapower_dcline.py` checks both directions against native
+`runpp`, including a fresh solve after IR restoration. The three-phase
+pandapower reader has a separate oracle.
 `validate_pandapower_3ph.py` solves each case with pandapower `runpp_3ph`. It
 compares the phase voltages with OpenDSS solving PowerIO's converted deck. It
 runs by hand with pandapower 3.5.6 from `requirements.txt`. DOE GO Challenge 3

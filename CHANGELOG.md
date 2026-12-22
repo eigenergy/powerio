@@ -5,6 +5,10 @@
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
+- A BMOPF regulator's series impedance is the sum of its two stated sides and no
+  longer moves with the tap, as the BMOPF regulator specification states. Results
+  change for regulators off the neutral tap.
+
 - CLI conversion of an unchanged PyPSA CSV directory preserves every source
   file. Generator cost options still invoke the modeled writer (#1027).
 
@@ -25,8 +29,15 @@
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
+- BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
+  coils. It reports the split and refuses an incomplete equivalent (#778).
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
+
+- Pandapower reverse and zero DC transfers preserve the power flow losses,
+  bus order and directional limits. Lossy links report the distinct native
+  OPF constraint (#843).
 
 ## 0.12.7
 

@@ -1923,13 +1923,20 @@ fn pandapower_genuine_fixture_reads() {
     assert_eq!(dc.vf, 1.01);
     assert!(dc.pmax.is_infinite());
 
-    // The 8-row switch table still warns; ZIP, line conductance, and transformer
-    // magnetizing admittance are typed.
+    // Keep the unsupported switch notice distinct from the loss model remark.
+    // ZIP, line conductance, and transformer magnetizing admittance are typed.
+    let mut codes: Vec<_> = parsed
+        .diagnostics
+        .iter()
+        .map(powerio_core::Diagnostic::code)
+        .collect();
+    codes.sort_unstable();
     assert_eq!(
-        parsed.render_diagnostics().len(),
-        1,
-        "{:?}",
-        parsed.render_diagnostics()
+        codes,
+        [
+            "READ.PANDAPOWER.DCLINE_PF_ONLY",
+            "READ.PANDAPOWER.TABLE_UNSUPPORTED"
+        ]
     );
     assert!(
         parsed.diagnostics.iter().any(|d| d.message()

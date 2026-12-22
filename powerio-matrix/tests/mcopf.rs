@@ -1460,6 +1460,51 @@ fn fixed_pf_coefficients_are_bounded_at_unity_and_near_zero() {
     }
 }
 
+#[test]
+fn opendss_adjacent_delta_coils_reach_opf_through_bmopf() {
+    use powerio_core::{Destination, EmittedOutput, Source};
+    use powerio_dist::{DistTargetFormat, emit, parse};
+    for (nodes, end) in [("1.2", "4"), ("1.2.3", "3")] {
+        let deck = format!(
+            "New Circuit.c bus1=b basekv=0.4 phases=3\n\
+            New Load.d bus1=b.{nodes} phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n"
+        );
+        let parsed = parse(Source::from_memory("coil.dss", deck.into_bytes()).unwrap()).unwrap();
+        let result = emit(
+            &parsed,
+            DistTargetFormat::BmopfJson,
+            Destination::memory("coil.json").unwrap(),
+        )
+        .unwrap();
+        let EmittedOutput::Memory { artifacts } = result.into_output() else {
+            unreachable!()
+        };
+        let bytes = artifacts.into_iter().next().unwrap().into_bytes();
+        let prep = prepare(
+            parse(Source::from_memory("coil.bmopf.json", bytes).unwrap())
+                .unwrap()
+                .into_value(),
+        );
+        let mut loads = prep
+            .devices
+            .iter()
+            .filter(|d| d.kind == McOpfDeviceKind::Load)
+            .collect::<Vec<_>>();
+        loads.sort_by_key(|d| &d.identity);
+        assert_eq!(loads.len(), 2);
+        for (device, (from, to)) in loads.iter().zip([("1", "2"), ("2", end)]) {
+            assert_eq!(device.coils.len(), 1);
+            let c = &device.coils[0];
+            assert_eq!(prep.terminals[c.positive].terminal, from);
+            let return_terminal = &prep.terminals[c.negative.unwrap()];
+            assert_eq!(return_terminal.terminal, to);
+            assert_eq!(return_terminal.grounded, to == "4");
+            assert_eq!(c.prescribed, Some([1., 0.]));
+            assert!(c.load_law.is_some());
+        }
+    }
+}
+
 /// An OpenDSS PVSystem `pf` keeps its OpenDSS meaning in the IVR rows: `pf > 0`
 /// puts Q on the same side as P, and `pf < 0` on the opposite side. The
 /// PVSystem and its pf control come from an OpenDSS deck; the IVR rows come
@@ -1769,5 +1814,48 @@ fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
                 .iter()
                 .any(|s| s.identity.ends_with(":core:0"))
         );
+    }
+}
+
+/// A regulator's series impedance is the sum of its two stated sides on the
+/// source winding current. It does not move with the tap: only the regulated
+/// voltage carries the ratio.
+#[test]
+fn regulator_series_impedance_does_not_move_with_the_tap() {
+    let prepared = |ratio: f64, kind: &str| {
+        let net = parsed(
+            "svr.json",
+            &serde_json::json!({
+                "bus": {
+                    "s": {"terminal_names": ["1", "n"], "perfectly_grounded_terminals": ["n"]},
+                    "r": {"terminal_names": ["1", "n"], "perfectly_grounded_terminals": ["n"]}
+                },
+                "voltage_source": {"src": {"bus": "s", "terminal_map": ["1", "n"],
+                    "v_magnitude": [2400.0, 0.0], "v_angle": [0.0, 0.0]}},
+                "transformer": {"single_phase_autotransformer": {"svr": {
+                    "bus_from": "s", "bus_to": "r",
+                    "terminal_map_from": ["1", "n"], "terminal_map_to": ["1", "n"],
+                    "s_rating": 1_666_000.0,
+                    "r_series_from": 0.001, "x_series_from": 0.002,
+                    "r_series_to": 0.003, "x_series_to": 0.004,
+                    "voltage_ratio": ratio, "voltage_ratio_min": 0.9, "voltage_ratio_max": 1.1,
+                    "regulator_type": kind
+                }}}
+            }),
+        );
+        prepare(net).transformers[0].clone()
+    };
+    for kind in ["A", "B"] {
+        for tap in [0.95, 1.0, 1.05] {
+            let tx = prepared(tap, kind);
+            let drop = &tx.equations[1].current;
+            assert_eq!(drop.len(), 1);
+            assert_eq!(drop[0].0, 0);
+            // (0.004 + j0.006) ohm on the default base of 230²/1000.
+            assert!((drop[0].1[0] + 0.004 / 52.9).abs() < 1e-12);
+            assert!((drop[0].1[1] + 0.006 / 52.9).abs() < 1e-12);
+            assert_eq!(tx.tap_equations[1].current, [] as [(usize, [f64; 2]); 0]);
+            assert!((tx.tap_equations[1].voltage[0].1[0] + 1.0 / tap).abs() < 1e-12);
+        }
     }
 }
