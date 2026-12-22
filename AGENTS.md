@@ -48,7 +48,7 @@ check the current source, tests, and release notes.
 - **`powerio-study` (consumer prototype only)**: experimental deterministic
   study-DAG validation and execution tests. It is `publish = false`, is not
   re-exported by the facade, and does not define source/outage/solver
-  provenance or a portable calculation contract.
+  provenance or a portable calculation schema.
 - **`powerio-matrix`**: sparse matrices and graph data built on the component
   crates. It must not depend on or re-export the `powerio` facade, which
   would create a dependency cycle.
