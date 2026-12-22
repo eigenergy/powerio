@@ -257,8 +257,10 @@ test('every applicable transmission writer runs in browser WASM', async ({ page 
   for (const [path, bytes] of Object.entries(archive)) if (path !== 'conversion-report.json') await zip.add(path, new Uint8ArrayReader(bytes));
   await page.getByRole('button', { name: 'Clear all', exact: true }).click();
   await page.getByLabel('Choose power system files', { exact: true }).setInputFiles({ name: 'converted.zip', mimeType: 'application/zip', buffer: Buffer.from(await zip.close()) });
-  await inspectQueued(page);
+  // ZIP discovery can finish after the first frame. Wait for the batch
+  // before counting its queued inspections, even on a slow browser.
   await expect(page.getByRole('article')).toHaveCount(writers);
+  await inspectQueued(page);
   await expect(page.getByText('Ready to convert', { exact: true })).toHaveCount(writers);
   await expect(page.getByText("Couldn't convert", { exact: true })).toHaveCount(0);
 });
