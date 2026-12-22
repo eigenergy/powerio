@@ -2,15 +2,19 @@
 
 ## Unreleased
 
-- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
-  `REF`. Source replay preserves the spelling. Fresh output writes `REF`
-  for an available reference bus (#713).
+- Offline pandapower generators and external grids no longer set a bus to PV
+  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
+  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
 
 - The multiconductor OPF preparation caps each half winding of a BMOPF
   `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
 
 - CGMES reads and writes angle references per AC island. Missing and
   competing references produce diagnostics (#1036).
+
+- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
+  `REF`. Source replay preserves the spelling. Fresh output writes `REF`
+  for an available reference bus (#713).
 
 - A BMOPF regulator's series impedance is the sum of its two stated sides and no
   longer moves with the tap, as the BMOPF regulator specification states. Results
@@ -44,6 +48,9 @@
 
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
+
+- `pio_balanced_network_expand_transformers_3w` exposes the analysis network
+  with star buses and per-winding states for AC matrix assembly (#1051).
 
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
