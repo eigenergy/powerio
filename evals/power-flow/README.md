@@ -111,6 +111,13 @@ admittance agreement. Its four voltage and power comparisons still differ,
 by up to 4.3641e-7 pu, 0.00042921 degrees, 0.003945 MW and 0.001591 MVAr.
 The gate bounds each discrepancy and checks its reported status.
 
+Surge 0.1.9 distributes the balancing mismatch by default. PowSyBl uses
+single-slack balancing here. Run Surge again on the original and each
+returned file with `distributed_slack=False`. Keep the original solves in
+the matrix and require all five metrics to agree on 14 nodes and 20
+branches in each of the four controls. Both solvers still read their
+own files. The control changes only the balancing policy.
+
 Auxiliary checks such as the fixed-tap test do not count toward those
 floors. Pass `--previous path/to/report.json` to
 **both** `benchmark.py` and `check_coverage.py` for a release comparison.

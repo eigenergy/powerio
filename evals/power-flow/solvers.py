@@ -380,11 +380,12 @@ def egret(path):
     return answer
 
 
-def surge(path):
+def surge(path, *, distributed_slack=True):
     import surge as engine
 
     network = engine.load(str(path))
     options = engine.AcPfOptions()
+    options.distributed_slack = distributed_slack
     options.enforce_q_limits = False
     options.tolerance = 1e-9
     result = engine.solve_ac_pf(network, options)
@@ -395,7 +396,7 @@ def surge(path):
         for row in result.branches if row.in_service
     ]
     labels = [str(key) for key in network.bus_numbers]
-    answer = {"solver": package("surge-py"), "units": "pu",
+    answer = {"solver": package("surge-py"), "units": "pu", "distributed_slack": distributed_slack,
               "voltage": points(zip(labels, result.vm, result.va_deg, strict=True)),
               "branch_power": powers}
     ybus = network.ybus()
@@ -711,9 +712,11 @@ def solve_many(requests, work):
             try:
                 if solver in ("tellegen", "tellegen-bmopf"):
                     solution = tellegen(request, bmopf=solver == "tellegen-bmopf")
+                elif solver == "surge":
+                    solution = surge(request[1], distributed_slack=request[3] != "single slack")
                 else:
                     fn = {"powsybl": powsybl, "opendss": opendss,
-                          "egret": egret, "pypsa": pypsa, "pandapower": pandapower, "surge": surge,
+                          "egret": egret, "pypsa": pypsa, "pandapower": pandapower,
                           "gridlabd": gridlabd,
                           "lightsim": lambda p: pandapower(p, lightsim=True),
                           "pandapower-3ph": lambda p: pandapower(p, three_phase=True)}[solver]

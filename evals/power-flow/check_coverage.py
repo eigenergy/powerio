@@ -72,6 +72,8 @@ def iidm_failures(cases):
                                     ("surge-case14", 14, 20), ("deepmind-opfdata", 14, 20)):
         independent = source != "deepmind-opfdata"
         directions = ("direct", "target_vs_return") if independent else ("direct",)
+        if source == "surge-case14":
+            directions += ("single_slack_direct", "single_slack_return")
         for target in ("xiidm", "jiidm"):
             pair = cases.get(source, {}).get("conversions", {}).get(target, {})
             for direction in directions:
@@ -83,7 +85,7 @@ def iidm_failures(cases):
                 for field in IIDM_FLOWS:
                     if metrics.get(field, {}).get("branches_compared") != branches:
                         yield f"{name} needs all {branches} branches for {field}"
-                if source != "surge-case14":
+                if source != "surge-case14" or direction.startswith("single_slack_"):
                     yield from reference_failures(result, name, buses, ("voltage_pu", "angle_deg", *IIDM_FLOWS, YBUS))
                     continue
                 yield from reference_failures(result, name, buses, (YBUS,))

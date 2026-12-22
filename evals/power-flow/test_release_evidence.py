@@ -132,13 +132,26 @@ class NonRegression(unittest.TestCase):
                 if field.startswith("branch"):
                     metric["branches_compared"] = branches
                 result["metrics"][field] = metric
-            if source == "surge-case14":
-                result["metrics"]["voltage_pu"].update(status="different", maximum_difference=4.364e-7)
             pair = {"direct": result}
+            if source == "surge-case14":
+                pair["single_slack_direct"] = copy.deepcopy(result)
+                pair["single_slack_return"] = copy.deepcopy(result)
+                result["metrics"]["voltage_pu"].update(status="different", maximum_difference=4.364e-7)
             if source != "deepmind-opfdata":
                 pair["target_vs_return"] = copy.deepcopy(result)
             cases[source] = {"conversions": {"xiidm": pair, "jiidm": copy.deepcopy(pair)}}
         self.assertFalse(list(iidm_failures(cases)))
+        self.assertEqual(len(list(seed_checks(cases))), 20)
+        self.assertEqual("\n".join(scorecard(cases)).count("🟢 5/5"), 4)
+        mixed = copy.deepcopy(cases)
+        wrong = mixed["surge-case14"]["conversions"]["jiidm"]
+        wrong["single_slack_return"] = wrong["target_vs_return"]
+        lost = mixed["surge-case14"]["conversions"]["xiidm"]
+        del lost["single_slack_direct"]
+        failures = list(iidm_failures(mixed))
+        self.assertTrue(any("single_slack_return failed voltage_pu" in f for f in failures))
+        self.assertTrue(any("single_slack_direct needs all 14 nodes" in f for f in failures))
+        self.assertIn("0/5", "\n".join(scorecard(mixed)))
         cases["powermodels-case30"]["conversions"]["xiidm"]["direct"]["independent_readers"] = False
         cases["egret-case14"]["conversions"]["jiidm"]["target_vs_return"]["metrics"][YBUS]["order"] = 13
         direct = cases["deepmind-opfdata"]["conversions"]["xiidm"]["direct"]
