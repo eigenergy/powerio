@@ -35,9 +35,27 @@ pub type Extras = BTreeMap<String, Value>;
 // the rated row so IR, filtering and row reordering keep the same meaning.
 pub(crate) const CURRENT_BASE: &str = "org.eigenergy.powerio.powermodels.current";
 
-pub(crate) fn remember_current_base(extras: &mut Extras, pscale: f64) {
+/// One source current unit is either one ampere or a stated number of MVA
+/// at nominal voltage. Preserve this distinction when source_format changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CurrentBase {
+    Amperes,
+    NominalMva(f64),
+}
+
+fn ampere_source(source: SourceFormat) -> bool {
+    matches!(
+        source,
+        SourceFormat::Xiidm | SourceFormat::Jiidm | SourceFormat::Cgmes | SourceFormat::Ucte
+    )
+}
+
+pub(crate) fn remember_current_base(extras: &mut Extras, unit: CurrentBase) {
     let mut basis = serde_json::Map::new();
-    basis.insert("mva".to_owned(), Value::from(pscale));
+    match unit {
+        CurrentBase::NominalMva(mva) => basis.insert("mva".to_owned(), Value::from(mva)),
+        CurrentBase::Amperes => basis.insert("amperes".to_owned(), Value::Bool(true)),
+    };
     // A source extension can share our key. Retain it verbatim without
     // ever using its contents to determine an electrical conversion.
     if let Some(value) = extras.remove(CURRENT_BASE) {
@@ -46,18 +64,50 @@ pub(crate) fn remember_current_base(extras: &mut Extras, pscale: f64) {
     extras.insert(CURRENT_BASE.to_owned(), Value::Object(basis));
 }
 
-pub(crate) fn current_base(net: &BalancedNetwork, extras: &Extras) -> Option<f64> {
+pub(crate) fn current_base(net: &BalancedNetwork, extras: &Extras) -> Option<CurrentBase> {
+    let source = net.source_format();
+    if ampere_source(source) {
+        return Some(CurrentBase::Amperes);
+    }
     if !matches!(
-        net.source_format(),
-        SourceFormat::PowerModelsJson | SourceFormat::Normalized
+        source,
+        SourceFormat::PowerModelsJson | SourceFormat::Normalized | SourceFormat::InMemory
     ) {
         return None;
     }
-    extras
-        .get(CURRENT_BASE)?
+    let basis = extras.get(CURRENT_BASE)?;
+    if source != SourceFormat::PowerModelsJson
+        && basis.get("amperes") == Some(&Value::Bool(true))
+        && basis.get("mva").is_none()
+    {
+        return Some(CurrentBase::Amperes);
+    }
+    basis
         .get("mva")?
         .as_f64()
-        .filter(|x| x.is_finite() && *x > 0.0)
+        .filter(|x| x.is_finite() && *x > 0.)
+        .map(CurrentBase::NominalMva)
+}
+
+impl BalancedNetwork {
+    /// Retain the unit of a native ampere limit when a derived network no
+    /// longer has its original format. PowerModels already tags its rows.
+    pub(crate) fn preserve_current_units(&mut self, source: SourceFormat) {
+        if !ampere_source(source) {
+            return;
+        }
+        let tables = self.tables_mut();
+        for branch in std::sync::Arc::make_mut(&mut tables.branches) {
+            if branch.current_ratings.is_some() {
+                remember_current_base(&mut branch.extras, CurrentBase::Amperes);
+            }
+        }
+        for switch in std::sync::Arc::make_mut(&mut tables.switches) {
+            if switch.current_rating.is_some() {
+                remember_current_base(&mut switch.extras, CurrentBase::Amperes);
+            }
+        }
+    }
 }
 
 /// An alternate name for a component, with the optional source supplied alias type.

@@ -386,6 +386,7 @@ impl BalancedNetwork {
                 SourceFormat::InMemory
             },
         });
+        net.preserve_current_units(self.source_format());
         subset::filter_connectivity(self, &mut net);
         debug_assert!(
             net.validate().is_ok(),
@@ -708,7 +709,13 @@ impl BalancedNetwork {
         if left.current_ratings.is_some() && right.current_ratings.is_some() {
             let a = current_base(self, &left.extras);
             let b = current_base(self, &right.extras);
-            if a != b || (a.is_none() && self.source_format() == SourceFormat::PowerModelsJson) {
+            if a != b
+                || (a.is_none()
+                    && matches!(
+                        self.source_format(),
+                        SourceFormat::PowerModelsJson | SourceFormat::Normalized
+                    ))
+            {
                 return false;
             }
         }

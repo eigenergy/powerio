@@ -177,6 +177,22 @@ fn a_single_ampere_limit_cannot_describe_unequal_voltage_bases() {
 }
 
 #[test]
+fn a_tagged_current_cannot_be_copied_to_an_unqualified_surge_field() {
+    let m = restored(&parse(&line()));
+    let out = emit(&m, "surge-json");
+    assert!(
+        out.diagnostics()
+            .iter()
+            .any(|d| d.message().contains("Surge current units"))
+    );
+    assert!(
+        !String::from_utf8(bytes(out))
+            .unwrap()
+            .contains("current_rating_a")
+    );
+}
+
+#[test]
 fn a_foreign_extension_cannot_supply_the_electrical_base() {
     const KEY: &str = "org.eigenergy.powerio.powermodels.current";
     let mut input = line();
@@ -209,4 +225,124 @@ fn an_old_current_without_a_basis_is_readable_and_not_relabelled() {
     let doc: Value = serde_json::from_slice(&bytes(out)).unwrap();
     assert!(doc["branch"]["1"].get("c_rating_a").is_none());
     assert_eq!(doc["branch"]["1"]["rate_a"], 0.15);
+}
+
+fn normalized(module: &PioModule<PioValue>) -> PioModule<PioValue> {
+    let PioValue::BalancedNetwork(n) = module.value() else {
+        panic!("balanced")
+    };
+    restored(&PioModule::new(PioValue::BalancedNetwork(
+        n.to_normalized().unwrap(),
+    )))
+}
+
+fn with_generator(mut doc: Value) -> Value {
+    doc["gen"]["1"] = json!({"index":1,"gen_bus":1,"pmax":100,"pmin":0,"gen_status":1});
+    doc
+}
+
+#[test]
+fn normalized_currents_keep_their_source_basis_through_ir_and_fresh_writes() {
+    for per_unit in [false, true] {
+        let mut doc = with_generator(document(100., per_unit));
+        doc["switch"]["1"]["state"] = json!(0);
+        let m = normalized(&parse(&doc));
+        let out = emit(&m, PM);
+        let output: Value = serde_json::from_slice(&bytes(out)).unwrap();
+        let scale = if per_unit { 1. } else { 100. };
+        let br = &output["branch"]["1"];
+        for (actual, expected) in [
+            (&br["c_rating_a"], 50.0),
+            (&br["c_rating_c"], 70.0),
+            (&br["rate_a"], 15.0),
+            (&output["switch"]["1"]["current_rating"], 40.0),
+            (&output["storage"]["1"]["current_rating"], 20.0),
+        ] {
+            assert!(
+                actual
+                    .as_f64()
+                    .is_some_and(|value| (value - expected / scale).abs() < 1e-12),
+                "{per_unit} {actual} {expected}"
+            );
+        }
+        assert!(
+            !output
+                .to_string()
+                .contains("org.eigenergy.powerio.powermodels.current")
+        );
+    }
+}
+
+#[test]
+fn normalized_power_models_and_iidm_agree_on_line_amperes() {
+    let m = normalized(&parse(&with_generator(line())));
+    for target in ["xiidm", "jiidm"] {
+        let native = powerio::parse(
+            Source::from_memory(format!("case.{target}"), bytes(emit(&m, target))).unwrap(),
+        )
+        .unwrap();
+        let PioValue::BalancedNetwork(n) = native.value() else {
+            panic!("balanced")
+        };
+        let expected = 50_000. / (3f64.sqrt() * 100.);
+        let amps = n.branches()[0].current_ratings.unwrap().c_rating_a;
+        assert!((amps - expected).abs() < 1e-9, "{target} {amps}");
+        let again = normalized(&normalized(&native));
+        let back: Value = serde_json::from_slice(&bytes(emit(&again, PM))).unwrap();
+        assert!(
+            back["branch"]["1"]["c_rating_a"]
+                .as_f64()
+                .is_some_and(|r| (r - 0.5).abs() < 1e-12),
+            "{target} {}",
+            back["branch"]["1"]
+        );
+        assert!(
+            !back
+                .to_string()
+                .contains("org.eigenergy.powerio.powermodels.current")
+        );
+    }
+}
+
+#[test]
+fn legacy_normalized_currents_are_not_written_as_amperes() {
+    let mut m = normalized(&parse(&with_generator(line())));
+    let PioValue::BalancedNetwork(n) = m.value_mut() else {
+        panic!("balanced")
+    };
+    n.branches_mut()[0].extras.clear();
+    let out = emit(&restored(&m), "xiidm");
+    assert!(
+        out.diagnostics()
+            .iter()
+            .any(|d| d.message().contains("known current base"))
+    );
+    assert!(
+        !String::from_utf8(bytes(out))
+            .unwrap()
+            .contains(":currentLimits")
+    );
+}
+
+#[test]
+fn a_network_cut_keeps_both_current_conventions() {
+    let original = parse(&with_generator(line()));
+    let native =
+        powerio::parse(Source::from_memory("case.xiidm", bytes(emit(&original, "xiidm"))).unwrap())
+            .unwrap();
+    for module in [&original, &native] {
+        let PioValue::BalancedNetwork(n) = module.value() else {
+            panic!("balanced")
+        };
+        let selected = n.buses().iter().map(|b| b.id).collect();
+        let cut = PioModule::new(PioValue::BalancedNetwork(n.subset_buses(&selected).network));
+        for source in [restored(&cut), normalized(&cut)] {
+            let output: Value = serde_json::from_slice(&bytes(emit(&source, PM))).unwrap();
+            assert!(
+                output["branch"]["1"]["c_rating_a"]
+                    .as_f64()
+                    .is_some_and(|r| (r - 0.5).abs() < 1e-12)
+            );
+        }
+    }
 }

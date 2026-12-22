@@ -49,8 +49,10 @@ when projecting a binding zero.
 The 0.12 typed current fields keep the source numbers. For a newly read
 PowerModels row, its `extras` carry the current base under
 `org.eigenergy.powerio.powermodels.current` through IR. A writer uses
-this base without changing the source numbers. An older IR row can lack
-that information. PowerIO reports the loss and omits a rating that
+this base without changing the source numbers. A subset or normalized
+network also records native ampere units when the new network loses the
+source format. These markers survive IR and stay out of PowerModels
+output. An older IR row can lack that information. PowerIO reports the loss and omits a rating that
 cannot be converted safely. Reparse the original PowerModels file
 when the older IR lacks the base. Folding line sections through a
 passthrough bus keeps the current base of the rated section. If both
@@ -62,7 +64,10 @@ when both nominal line-to-line voltages are known, positive and equal.
 At voltage `V` kV, `I` A corresponds to `√3 × V × I / 1000` MVA at
 nominal voltage. Unequal voltage levels need separate terminal limits.
 PowerIO keeps an independent apparent-power bound if present and
-diagnoses an unrepresentable current limit.
+diagnoses an unrepresentable current limit. Surge can carry the original
+unqualified branch numbers from a hand-built network with a warning.
+A tagged PowerModels current has no verified conversion to that field
+and is omitted with a diagnostic.
 
 The PowerIO PowerModels JSON profile accepts an optional top-level
 `base_frequency` in Hz as a PowerIO metadata extension, not a standard

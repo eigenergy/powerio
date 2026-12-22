@@ -1317,6 +1317,7 @@ impl BalancedNetwork {
             solver: None,
             source_format: SourceFormat::Normalized,
         });
+        net.preserve_current_units(self.source_format());
         // Project source topology after all electrical filters have run, including
         // unsupplied islands, isolated buses, and out-of-service equipment.
         crate::operations::filter_connectivity(self, &mut net);

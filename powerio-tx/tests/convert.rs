@@ -2906,6 +2906,10 @@ fn surge_storage_generator_states_output_positive_power() {
 fn surge_writer_round_trips_supported_core_fields() {
     let net = rich_audit_network();
     let conv = emit_value(&net, TargetFormat::SurgeJson).unwrap();
+    assert!(has_warning(
+        &conv.render_diagnostics(),
+        "No current unit was specified"
+    ));
     let back = parse_str(&conv.text, "surge-json").unwrap().network;
 
     assert_eq!(back.source_format(), SourceFormat::SurgeJson);
