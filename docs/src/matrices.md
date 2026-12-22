@@ -150,6 +150,16 @@ branch, and generator row IDs that match across the snapshots. Column names
 and units follow the
 [GridFM data kit output schema](https://gridfm.github.io/gridfm-datakit/manual/outputs/).
 
+For a standalone GridFM GraphKit dataset, keep the default `--scenario 0`.
+The disk reader in `gridfm-graphkit` 0.9.0.3 requires consecutive IDs
+starting at zero. For example, `powerio gridfm case14.m high.m -o out`
+gives the two inputs IDs 0 and 1. Pass their shared case directory
+`out/case14` to `HeteroGridDatasetDisk`. It looks for `raw/` inside it.
+
+For general Parquet exchange, `--scenario 31` gives the same inputs IDs
+31 and 32. PowerIO preserves those IDs. The GraphKit reader rejects that
+dataset on its own.
+
 Reading a GridFM dataset recovers everything its balanced tables hold: bus
 types, voltages and limits; nodal load and shunt totals; generator dispatch,
 bounds, and quadratic costs; branch parameters and terminal flows; and
