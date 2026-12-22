@@ -401,6 +401,17 @@ retains the original coil object in provenance. Successful parsing alone does
 not establish support for a transformer calculation.
 
 
+### Regulator impedance in power flow and OPF
+
+Starting in 0.12.8, single-phase autotransformers and open-delta regulator
+legs sum their two series impedances on the common nominal voltage base.
+For both ANSI types the regulated voltage ratio still changes the winding
+equations. It leaves the series ohms unchanged, even for a variable tap.
+Earlier releases scaled the second impedance by the inverse tap squared,
+so power flows, losses and OPF results can change away from unity tap.
+This follows the [BMOPFTools regulator model](https://github.com/frederikgeth/BMOPFTools.jl/blob/521b686c/docs/src/spec/transformers/single_phase_autotransformer.md).
+OpenDSS nameplate percentages keep their own base conversion.
+
 ### Per-coil capacitor arrays and regulator edits
 
 BMOPF capacitor `q_rated` arrays state vars per coil at the stated coil voltage
