@@ -3482,10 +3482,9 @@ fn missing_static_var_compensators_are_reported_once_per_target() {
     for target in missing {
         assert_eq!(warnings(&emit_value(&net, target).unwrap().diagnostics), 0);
     }
-    for id in [2, 3] {
-        let mut svc = StaticVarCompensator::new(BusId(id), -0.001, 0.002);
+    for (id, limit) in [(2, 0.002), (3, 0.003)] {
+        let mut svc = StaticVarCompensator::new(BusId(id), -limit, limit);
         svc.voltage_setpoint_kv = 345.0;
-        svc.q = -12.0;
         svc.in_service = id == 2;
         net.static_var_compensators_mut().push(svc);
     }
@@ -3517,6 +3516,17 @@ fn missing_static_var_compensators_are_reported_once_per_target() {
         let out = emit_value(&net, target).unwrap();
         assert_eq!(warnings(&out.diagnostics), 0, "{target}");
         let back = parse_str(&out.text, target.token()).unwrap().network;
-        assert_eq!(back.static_var_compensators().len(), 2, "{target}");
+        let devices = back.static_var_compensators();
+        assert_eq!(devices.len(), 2, "{target}");
+        for expected in net.static_var_compensators() {
+            assert!(
+                devices.iter().any(|svc| {
+                    svc.in_service == expected.in_service
+                        && (svc.b_max_siemens - expected.b_max_siemens).abs() < 1e-12
+                        && (svc.b_min_siemens - expected.b_min_siemens).abs() < 1e-12
+                }),
+                "{target}: {devices:?}"
+            );
+        }
     }
 }
