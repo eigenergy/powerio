@@ -167,7 +167,7 @@
     },
     "tests/data/dist/micro/xfmr_center_tap.dss output": {
       "PROFILE.PROPERTY_OUTSIDE PowerTransformerEnd.x": 3,
-      "PROFILE.PROPERTY_OUTSIDE Terminal.phases": 9
+      "PROFILE.PROPERTY_OUTSIDE Terminal.phases": 10
     },
     "tests/data/dist/micro/xfmr_delta_wye.dss output": {
       "PROFILE.PROPERTY_OUTSIDE PowerTransformerEnd.x": 2,

@@ -1142,6 +1142,71 @@ fn multiconductor_identity_order(
     Ok(identities)
 }
 
+/// Unlike a standalone point, an initial point borrows its stored network
+/// from the instance. Its own table order may differ. Only the quantities
+/// supplied by the caller need to have the same identity sets.
+fn align_initial_point(
+    mut assignment: dto::StoredOperatingPointAssignment,
+    identity_order: impl Fn(&str) -> Result<Vec<String>>,
+) -> Result<dto::StoredOperatingPointAssignment> {
+    for (name, quantity) in &mut assignment.quantities {
+        let expected = identity_order(name)?;
+        let incompatible = || {
+            powerio_core::Error::new(
+                &codes::EMIT_MODULE_SERIALIZE_FAILED,
+                format!(
+                    "initial point quantity `{name}` does not match the instance's element identities"
+                ),
+            )
+        };
+        if expected.len() != quantity.identities.len() {
+            return Err(incompatible());
+        }
+        if quantity.identities.iter().map(|id| &id.0).eq(&expected) {
+            continue;
+        }
+        // Consume each source identity exactly once. A missing member or
+        // repeated destination cannot silently reuse another member's value.
+        let mut by_id: std::collections::HashMap<_, _> = quantity
+            .identities
+            .iter()
+            .map(|id| id.0.as_str())
+            .zip(quantity.values.iter().copied())
+            .collect();
+        for (value, id) in quantity.values.iter_mut().zip(&expected) {
+            *value = by_id.remove(id.as_str()).ok_or_else(incompatible)?;
+        }
+        quantity.identities = expected.into_iter().map(dto::StoredIdentity).collect();
+    }
+    Ok(assignment)
+}
+
+fn balanced_initial_point(
+    network: &crate::BalancedNetwork,
+    point: Option<&powerio_prob::OperatingPoint<crate::BalancedNetwork>>,
+) -> Result<Option<dto::StoredOperatingPointAssignment>> {
+    point
+        .map(|point| {
+            align_initial_point(encode_balanced_point_assignment(point)?, |name| {
+                balanced_identity_order(network, name)
+            })
+        })
+        .transpose()
+}
+
+fn mc_initial_point(
+    network: &powerio_dist::MulticonductorNetwork,
+    point: Option<&powerio_prob::OperatingPoint<powerio_dist::MulticonductorNetwork>>,
+) -> Result<Option<dto::StoredOperatingPointAssignment>> {
+    point
+        .map(|point| {
+            align_initial_point(encode_mc_point_assignment(point)?, |name| {
+                multiconductor_identity_order(network, name)
+            })
+        })
+        .transpose()
+}
+
 fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::DcPfInstance> {
     // Unlike the AC record, the DC record has no explicit specifications.
     // A projection from an AC override is writable only if the reader
@@ -1172,16 +1237,7 @@ fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::D
         ));
     }
     Ok(dto::DcPfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         approximation: instance
             .branch_susceptance_formula()
@@ -1194,16 +1250,7 @@ fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::D
 fn encode_ac_pf_instance(instance: &powerio_prob::AcPfInstance) -> Result<dto::AcPfInstance> {
     let network = with_component_ids(instance.network().clone());
     Ok(dto::AcPfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         specifications: instance.specifications().to_vec(),
         hvdc_treatment: stated_hvdc_treatment(instance.hvdc_treatment()),
@@ -1213,16 +1260,7 @@ fn encode_ac_pf_instance(instance: &powerio_prob::AcPfInstance) -> Result<dto::A
 fn encode_dc_opf_instance(instance: &powerio_prob::DcOpfInstance) -> Result<dto::DcOpfInstance> {
     let network = with_component_ids(instance.network().clone());
     Ok(dto::DcOpfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         approximation: instance
             .branch_susceptance_formula()
@@ -1236,16 +1274,7 @@ fn encode_dc_opf_instance(instance: &powerio_prob::DcOpfInstance) -> Result<dto:
 fn encode_ac_opf_instance(instance: &powerio_prob::AcOpfInstance) -> Result<dto::AcOpfInstance> {
     let network = with_component_ids(instance.network().clone());
     Ok(dto::AcOpfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         objective: encode_objective(instance.objective())?,
         constraints: instance.constraints().clone(),
@@ -1257,10 +1286,7 @@ fn encode_mc_ac_pf_instance(
 ) -> Result<dto::McAcPfInstance> {
     Ok(dto::McAcPfInstance {
         network: Box::new(instance.network().clone()),
-        initial_point: instance
-            .initial_point()
-            .map(encode_mc_point_assignment)
-            .transpose()?,
+        initial_point: mc_initial_point(instance.network(), instance.initial_point())?,
     })
 }
 
@@ -1271,10 +1297,7 @@ fn encode_mc_ac_opf_instance(
         network: Box::new(instance.network().clone()),
         objective: encode_objective(instance.objective())?,
         constraints: instance.constraints().clone(),
-        initial_point: instance
-            .initial_point()
-            .map(encode_mc_point_assignment)
-            .transpose()?,
+        initial_point: mc_initial_point(instance.network(), instance.initial_point())?,
     })
 }
 

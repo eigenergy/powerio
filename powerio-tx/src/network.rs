@@ -1523,6 +1523,13 @@ impl BalancedNetwork {
         }
     }
 
+    /// A weak reference identifies this snapshot without keeping the tables
+    /// alive. Arc::make_mut dissociates existing weak references on the first
+    /// edit, including when this handle is the sole strong owner.
+    pub(crate) fn table_identity(&self) -> std::sync::Weak<BalancedNetworkTables> {
+        std::sync::Arc::downgrade(&self.tables)
+    }
+
     /// The one mutation door: copies the shared tables on first write to a
     /// shared handle, so no other handle observes the change.
     pub(crate) fn tables_mut(&mut self) -> &mut BalancedNetworkTables {

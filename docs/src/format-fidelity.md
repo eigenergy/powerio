@@ -99,10 +99,11 @@ neither the native OPF equation nor two independent directional caps.
 
 ## Element maps
 
-An emission to one of seven balanced targets returns an element map: for each
+An emission to one of nine balanced targets returns an element map: for each
 bus, branch, and generator `uid`, in module order, the row the writer wrote
 for it. The writers that record one are `matpower`, `psse`, `pandapower-json`,
-`pypsa-csv`, `surge-json`, `egret-json`, and `powersystems-json`; `serialize`
+`pypsa-csv`, `surge-json`, `egret-json`, `powersystems-json`, `xiidm` and
+`jiidm`. The `serialize` function
 returns the identity map over the PowerIO IR network. Rust reads it with
 `EmitResult::element_map()` (its sections through `bus()`, `branch()`, and
 `generator()`), C with `pio_emit_result_element_map`, the CLI with
@@ -136,7 +137,12 @@ written for a storage unit) are absent. No two elements share a `(table, index)`
 | `surge-json` | `buses`, `branches`, `generators` | entries of the `network` array | bus: its number; generator: its `id`; branch: none |
 | `egret-json` | `bus`, `branch`, `generator` | position in the written key order, which sorts keys as strings (`"10"` before `"2"`) | the `elements` dictionary key: the bus number, or a 1-based ordinal for branches and generators |
 | `powersystems-json` | the component's `__metadata__.type` (`ACBus`, `Line`, `TapTransformer`, `ThermalStandard`, ...) | components of that type in `data.components` | the component `name`, omitted when another component of the type has the same name |
+| `xiidm` and `jiidm` | `bus`, `line` or `twoWindingsTransformer`, `generator` | elements of the same tag across all voltage levels and subnetworks in document order | the written `id`, absent on node-breaker buses |
 | PowerIO IR (`serialize`) | `buses`, `branches`, `generators` | the element's own position | none |
+
+In IIDM, a closed switch can join several configured buses into one
+calculation bus. That bus maps to `null` because it has no unique row.
+Each configured bus still counts toward the next index.
 
 Look an egret or pandapower row up by its key: an egret `index` follows the
 sorted key order, not the module order, and a pandapower bus row is addressed
@@ -325,6 +331,16 @@ TopologicalNode mRID is invented; the `bus_breaker_buses` table stays empty and
 counts and the identity rule; `READ.CGMES.CONNECTIVITY_INSUFFICIENT`, an error,
 says which data is missing when a set has neither TopologicalNode records nor
 calculable connectivity, such as a bus branch EQ without TP.
+
+CGMES angle references belong to individual AC islands. A fresh SV file
+states the buses and angle reference of each island. A closed AC tie joins
+components. A DC transfer does not. When an island has several references,
+the writer names the lowest bus ID and reports the others. With none, it
+omits that SV island record and reports the omission. The reader keeps
+stated references. On each component lacking one it considers only local
+in-service equipment in priority order, then external injections, then the
+largest synchronous machine. It reports the choice or the missing reference.
+This does not assign balancing participation.
 
 The calculated topology has limits. SvVoltage observations reference
 TopologicalNodes, so bus voltages keep their defaults and
@@ -946,10 +962,11 @@ it does not equate schema acceptance with electrical equivalence.
 
 The writer reproduces PMD's `transform_data_model` (see
 [Distribution networks](distribution.md#powermodelsdistribution-mathematical-model)),
-and the tests hold it to PMD v0.16 exports of PMD's own cases. Findings
-state what the MATHEMATICAL model does not carry: the winding power rating
-(the reader restates impedances on the emergency rating), a load's voltage
-band transitions and dropout, regulator controls, a load without a nominal
+and the tests hold it to PMD v0.16 exports of PMD's own cases. PowerIO
+passes each winding's `sm_nom` through the corresponding virtual transformer.
+It reports a missing nameplate and the base used to recover the impedance.
+Other findings cover load voltage band transitions and dropout,
+regulator controls, a load without a nominal
 voltage (the bus base stands in), and an island no stated base reaches.
 Storage and objects no `map` entry claims are kept untyped.
 
