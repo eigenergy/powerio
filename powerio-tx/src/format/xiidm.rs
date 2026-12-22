@@ -7378,6 +7378,85 @@ fn states_converter_model(line: &Hvdc) -> bool {
         && line.converter2.is_some()
 }
 
+/// Project the PSS/E two-terminal record at its stated AC terminal powers.
+/// Its RDC and VSCHD are retained independently of the generic affine loss
+/// law. Never restore them over an edited model or typed IIDM stations.
+fn project_psse_lcc(line: &mut Hvdc, id: &str, messages: &mut Vec<String>) -> Option<[f64; 2]> {
+    if !line.extras.keys().any(|key| key.starts_with("psse_dc_")) {
+        return None;
+    }
+    let voltage = line
+        .extras
+        .get("psse_dc_vschd")
+        .and_then(serde_json::Value::as_f64);
+    let rdc = line
+        .extras
+        .get("psse_dc_rdc")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let fallback = |messages: &mut Vec<String>| {
+        messages.push(format!(
+            "DC line `{id}` has a PSS/E LCC schedule that cannot supply the missing IIDM circuit fields at these terminal powers. The generic projection uses VSC defaults for missing stations and omits the LCC controls"
+        ));
+        None
+    };
+    let Some(v) = voltage.filter(|v| v.is_finite() && *v > 0.0) else {
+        return fallback(messages);
+    };
+    if line.converter1.is_some()
+        || line.converter2.is_some()
+        || line.converters_mode.is_some()
+        || line.nominal_voltage_kv.is_some()
+        || line.resistance_ohm.is_some()
+        || line.loss0 != 0.0
+        || line.loss1 != 0.0
+        || line.pf < line.pt
+        || line.pt < 0.0
+        || line.qf > 0.0
+        || line.qt > 0.0
+    {
+        return fallback(messages);
+    }
+    let factor = |p: f64, q: f64| {
+        if q == 0.0 { 1.0 } else { p / p.hypot(q) }
+    };
+    let factors = [factor(line.pf, line.qf), factor(line.pt, line.qt)];
+    if factors.iter().any(|&f| !f.is_finite() || f <= 0.0) {
+        return fallback(messages);
+    }
+    // At a fixed setpoint PowSyBl uses the sending-end current P / V.
+    // An inverter-side schedule or a terminal edit may price the loss at
+    // another current. Preserve both powers in that case, and say why the
+    // resistance is only an equivalent at this point.
+    let i = line.pf / v;
+    let loss = line.pf - line.pt;
+    // MDC=0 carries a dormant schedule. The reader prices no loss
+    // while disconnected, which does not make the circuit lossless.
+    let dormant = !line.in_service && loss == 0.0;
+    let r = if rdc.is_finite() && rdc >= 0.0 && (dormant || (rdc * i * i - loss).abs() <= 1e-9) {
+        rdc
+    } else {
+        let equivalent = loss / i / i;
+        if !equivalent.is_finite() || (equivalent * i * i - loss).abs() > 1e-9 {
+            return fallback(messages);
+        }
+        messages.push(format!(
+            "DC line `{id}` uses {equivalent} ohm at this setpoint to preserve both terminal powers. The PSS/E RDC of {rdc} ohm would change the delivered power at {v} kV"
+        ));
+        equivalent
+    };
+    if !(r * i * i).is_finite() {
+        return fallback(messages);
+    }
+    line.nominal_voltage_kv = Some(v);
+    line.resistance_ohm = Some(r);
+    line.loss0 = loss;
+    messages.push(format!(
+        "DC line `{id}` uses PSS/E VSCHD as the IIDM nominal voltage and fixed LCC power factors from the terminal powers (unity for absent or zero reactive demand). The DC schedule and bridge controls are not preserved"
+    ));
+    Some(factors)
+}
+
 /// Build the DC circuit XIIDM states for a DC line that states a loss model
 /// instead.
 ///
@@ -7407,6 +7486,7 @@ fn substitute_converter_model(network: &mut BalancedNetwork) -> Vec<String> {
             continue;
         }
         let id = line.uid.clone().unwrap_or_else(|| "hvdc".to_owned());
+        let lcc = project_psse_lcc(line, &id, &mut messages);
         let nominal_v = line.nominal_voltage_kv.unwrap_or_else(|| {
             nominal_voltage
                 .get(&line.from)
@@ -7451,28 +7531,41 @@ fn substitute_converter_model(network: &mut BalancedNetwork) -> Vec<String> {
         });
         let mut station_identity =
             |side: u8| -> String { unused_id(&mut used, &format!("{id}-converter{side}")) };
-        let station =
-            |identity: &str, loss_factor_percent: f64, setpoint_kv: f64| -> Result<HvdcConverter> {
-                Ok(HvdcConverter {
-                    component: component_id("hvdc_converter", identity)?,
-                    kind: HvdcConverterKind::Vsc,
-                    loss_factor_percent,
-                    voltage_regulator_on: Some(true),
-                    voltage_setpoint_kv: Some(setpoint_kv),
-                    reactive_power_setpoint_mvar: None,
-                    power_factor: None,
-                    regulating_terminal: None,
-                })
-            };
+        let station = |identity: &str,
+                       loss_factor_percent: f64,
+                       setpoint_kv: f64,
+                       power_factor: Option<f64>|
+         -> Result<HvdcConverter> {
+            Ok(HvdcConverter {
+                component: component_id("hvdc_converter", identity)?,
+                kind: if power_factor.is_some() {
+                    HvdcConverterKind::Lcc
+                } else {
+                    HvdcConverterKind::Vsc
+                },
+                loss_factor_percent,
+                voltage_regulator_on: power_factor.is_none().then_some(true),
+                voltage_setpoint_kv: power_factor.is_none().then_some(setpoint_kv),
+                reactive_power_setpoint_mvar: None,
+                power_factor,
+                regulating_terminal: None,
+            })
+        };
         let from_kv = nominal_voltage.get(&line.from).copied().unwrap_or(1.0);
         let to_kv = nominal_voltage.get(&line.to).copied().unwrap_or(1.0);
         if line.converter1.is_none() {
             let identity = station_identity(1);
-            line.converter1 = station(&identity, loss_factor_percent, line.vf * from_kv).ok();
+            line.converter1 = station(
+                &identity,
+                loss_factor_percent,
+                line.vf * from_kv,
+                lcc.map(|f| f[0]),
+            )
+            .ok();
         }
         if line.converter2.is_none() {
             let identity = station_identity(2);
-            line.converter2 = station(&identity, 0.0, line.vt * to_kv).ok();
+            line.converter2 = station(&identity, 0.0, line.vt * to_kv, lcc.map(|f| f[1])).ok();
         }
     }
     messages

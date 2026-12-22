@@ -63,6 +63,9 @@
 - XIIDM and JIIDM element maps identify the emitted bus, line, transformer
   and generator rows and report missing or ambiguous matches (#954).
 
+- IIDM export preserves PSS/E two-terminal DC losses at the stated transfer,
+  uses LCC stations and reports control approximations or missing data (#1054).
+
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
 
@@ -72,8 +75,14 @@
 - OpenDSS export writes exponential load exponents from BMOPF as model 4
   and reports the voltage band limits (#1062).
 
+- OpenDSS output preserves edits to both active and reactive demand when a
+  retained power factor disagrees with the new load (#1063).
+
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).
+
+- Three-winding star expansion treats roundoff from a cancelling pairwise
+  sum as zero, so AC and DC operators diagnose a zero winding impedance (#1053).
 
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).

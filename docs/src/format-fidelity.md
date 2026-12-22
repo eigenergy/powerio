@@ -295,6 +295,19 @@ PowSybl's JSON layout: plural array fields for repeated elements, typed
 scalars, and each element's attributes in the order PowSybl's sequential JSON
 reader consumes them.
 
+A PSS/E two-terminal DC record with a positive scheduled voltage can
+supply two LCC stations. The writer uses `VSCHD` as the DC nominal voltage,
+keeps `RDC` when the terminal powers agree with the IIDM circuit and keeps
+the resistance of a disconnected line. An inverter-side schedule or a power
+edit may require an equivalent resistance at the stated transfer. A diagnostic
+identifies that substitution. The fixed power factors describe the AC terminal
+powers, with unity for absent or zero reactive demand. The writer reports
+the loss of the control model. These factors do not predict the firing
+angles, commutation overlap or reactive demand at another operating point.
+A missing voltage or an incompatible schedule produces a diagnostic naming
+the VSC defaults used for missing stations. Explicit IIDM converter stations
+take precedence over PSS/E metadata.
+
 The mapping covers substations, voltage levels, bus breaker and node breaker
 topology, busbar sections, switches, lines, tie and boundary lines, loads,
 generators, batteries, shunts, static VAR compensators, two and three winding
