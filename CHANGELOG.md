@@ -54,6 +54,9 @@
 - A cached balanced index now rebuilds its bus order, load, shunt and HVDC
   totals after the network changes (#1038).
 
+- C and Julia network views report physical units on normalized inputs.
+  Julia now assembles the same admittance matrix from either unit basis (#1057).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 
