@@ -1,93 +1,18 @@
 //! Branch-preserving load decomposition for canonical OpenDSS output.
 
-use super::{Configuration, DistLoad, DistLoadVoltageModel, MulticonductorNetwork, delta_edges};
+use super::{Configuration, DistLoad, MulticonductorNetwork, delta_edges};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn parameters(model: &DistLoadVoltageModel) -> Vec<&[f64]> {
-    match model {
-        DistLoadVoltageModel::ConstantPower { v_nom }
-        | DistLoadVoltageModel::ConstantCurrent { v_nom }
-        | DistLoadVoltageModel::ConstantImpedance { v_nom }
-        | DistLoadVoltageModel::BoundedConstantPower { v_nom, .. } => vec![v_nom],
-        DistLoadVoltageModel::Exponential {
-            v_nom,
-            gamma_p,
-            gamma_q,
-        }
-        | DistLoadVoltageModel::BoundedExponential {
-            v_nom,
-            gamma_p,
-            gamma_q,
-            ..
-        } => vec![v_nom, gamma_p, gamma_q],
-        DistLoadVoltageModel::Zip {
-            v_nom,
-            alpha_z,
-            alpha_i,
-            alpha_p,
-            beta_z,
-            beta_i,
-            beta_p,
-        }
-        | DistLoadVoltageModel::BoundedZip {
-            v_nom,
-            alpha_z,
-            alpha_i,
-            alpha_p,
-            beta_z,
-            beta_i,
-            beta_p,
-            ..
-        } => vec![v_nom, alpha_z, alpha_i, alpha_p, beta_z, beta_i, beta_p],
-    }
-}
+use crate::load_branch::parameters;
 
-pub(super) fn phase_model(model: &DistLoadVoltageModel, phase: usize) -> DistLoadVoltageModel {
-    let mut model = model.clone();
-    let arrays = match &mut model {
-        DistLoadVoltageModel::ConstantPower { v_nom }
-        | DistLoadVoltageModel::ConstantCurrent { v_nom }
-        | DistLoadVoltageModel::ConstantImpedance { v_nom }
-        | DistLoadVoltageModel::BoundedConstantPower { v_nom, .. } => vec![v_nom],
-        DistLoadVoltageModel::Exponential {
-            v_nom,
-            gamma_p,
-            gamma_q,
-        }
-        | DistLoadVoltageModel::BoundedExponential {
-            v_nom,
-            gamma_p,
-            gamma_q,
-            ..
-        } => vec![v_nom, gamma_p, gamma_q],
-        DistLoadVoltageModel::Zip {
-            v_nom,
-            alpha_z,
-            alpha_i,
-            alpha_p,
-            beta_z,
-            beta_i,
-            beta_p,
-        }
-        | DistLoadVoltageModel::BoundedZip {
-            v_nom,
-            alpha_z,
-            alpha_i,
-            alpha_p,
-            beta_z,
-            beta_i,
-            beta_p,
-            ..
-        } => vec![v_nom, alpha_z, alpha_i, alpha_p, beta_z, beta_i, beta_p],
-    };
-    for (i, values) in arrays.into_iter().enumerate() {
-        // Empty nominal voltages are a supported legacy convention. Public
-        // emission validates every supplied array before selecting a branch.
-        if i != 0 || values.len() != 1 {
-            *values = values.get(phase).copied().into_iter().collect();
-        }
-    }
-    model
+/// Reproduce the reader's kW/PF calculation. Allow only the roundoff
+/// from scaling to per-phase watts and summing back to kW and kvar.
+pub(super) fn factor_matches(kw: f64, kvar: f64, pf: f64) -> bool {
+    let derived = kw
+        * crate::electrical::calc_reactive_ratio(pf, crate::electrical::ReactiveRatioForm::OpenDss);
+    derived.is_finite()
+        && kvar.is_finite()
+        && (derived - kvar).abs() <= 8.0 * f64::EPSILON * derived.abs().max(kvar.abs())
 }
 
 /// Whether the per phase values differ. Any nonzero imbalance needs
@@ -173,24 +98,8 @@ pub(super) fn validate(net: &MulticonductorNetwork) -> Result<(), String> {
         if !names.insert(load.name.to_ascii_lowercase()) {
             return Err(format!("load {}: duplicate native object name", load.name));
         }
-        let n = load.p_nom.len();
         super::storage::validate(load)?;
-        for (i, array) in parameters(&load.voltage_model).iter().enumerate() {
-            let legacy_scalar_voltage = i == 0
-                && array.len() == 1
-                && !matches!(
-                    load.voltage_model,
-                    DistLoadVoltageModel::BoundedZip { .. }
-                        | DistLoadVoltageModel::BoundedExponential { .. }
-                        | DistLoadVoltageModel::BoundedConstantPower { .. }
-                );
-            if (i != 0 || !array.is_empty()) && array.len() != n && !legacy_scalar_voltage {
-                return Err(format!(
-                    "load {}: voltage-law array must align with its {n} power branches",
-                    load.name
-                ));
-            }
-        }
+        crate::load_branch::validate_voltage_arrays(load)?;
         {
             let grounded = grounded
                 .get(&load.bus.to_ascii_lowercase())

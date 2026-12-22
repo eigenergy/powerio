@@ -1069,12 +1069,16 @@ def test_diagnostic_records_are_json_ready():
     reported = _parse(
         DATA / "pandapower" / "example.json", value_type=powerio.BalancedNetwork
     ).diagnostics
-    record = powerio.diagnostic_record(reported[0])
-    assert list(record) == ["code", "severity", "message", "target"]
-    assert record["code"] == "READ.PANDAPOWER.TABLE_UNSUPPORTED"
-    assert record["severity"] == "warning"
-    assert record["target"] is None
-    assert len(powerio.diagnostic_records(reported)) == len(reported)
+    diagnostics = powerio.diagnostic_records(reported)
+    assert len(diagnostics) == len(reported) == 2
+    for record in diagnostics:
+        assert list(record) == ["code", "severity", "message", "target"]
+        assert record["target"] is None
+    assert {record["code"]: record["severity"] for record in diagnostics} == {
+        "READ.PANDAPOWER.TABLE_UNSUPPORTED": "warning",
+        "READ.PANDAPOWER.DCLINE_PF_ONLY": "remark",
+    }
+    assert powerio.diagnostic_record(reported[0]) == diagnostics[0]
 
 
 def test_pio_module_multiconductor_accessor_keeps_every_diagnostic():
@@ -2255,6 +2259,27 @@ def test_emit_result_id_map_names_each_written_row():
     }
 
 
+@pytest.mark.parametrize("target", ["xiidm", "jiidm"])
+def test_iidm_id_map_uses_distinct_line_and_transformer_positions(target):
+    module = powerio.parse(DATA / "case4par.m")
+    rows = powerio.emit(module, target).id_map
+    assert rows["format"] == target
+    assert rows["bus"]["10"]["key"] == "B10"
+    assert rows["gen"]["bus-10-2"]["key"] == "bus-10-2"
+    assert rows["branch"]["30-20"] == {
+        "table": "twoWindingsTransformer",
+        "index": 0,
+        "key": "30-20",
+        "flip": False,
+    }
+    assert rows["branch"]["20-10"] == {
+        "table": "line",
+        "index": 4,
+        "key": "20-10",
+        "flip": False,
+    }
+
+
 def test_emit_matpower_to_each_format():
     for fmt in [
         "powermodels-json",
@@ -2976,6 +3001,29 @@ def test_dc_index_map_drops_inactive_branch_rows():
     assert index_map["branch_rows"] == active_rows
     assert len(index_map["branch_ids"]) == len(active_rows)
     assert net.calc_branch_susceptances().shape == (len(active_rows),)
+
+
+def test_three_winding_zero_leg_is_not_a_huge_finite_admittance():
+    path = DATA / "psse" / "case3_3w_v33.raw"
+    net = powerio.parse(path).value
+    with pytest.raises(powerio.PowerIOError) as ac:
+        net.calc_admittance_matrix()
+    assert ac.value.code == "BUILD.BRANCH.ZERO_IMPEDANCE"
+    with pytest.raises(powerio.PowerIOError) as dc:
+        net.calc_dc_index_map()
+    assert dc.value.code == "BUILD.OPERATOR.ZERO_IMPEDANCE"
+
+    axes = net.calc_dc_index_map(skip_zero_impedance=True)
+    assert axes["skipped_branch_rows"] == [1]
+    assert axes["branch_rows"] == [0, 2]
+    text = path.read_text().replace("'T3W         ',1,", "'T3W         ',2,")
+    opened = powerio.parse(io.StringIO(text), format="psse", name="open.raw").value
+    np.testing.assert_allclose(
+        net.calc_admittance_matrix(skip_zero_impedance=True).toarray(),
+        opened.calc_admittance_matrix().toarray(),
+        atol=1e-12,
+        rtol=1e-12,
+    )
 
 
 def test_dc_calculations_refuse_or_skip_a_zero_impedance_branch():

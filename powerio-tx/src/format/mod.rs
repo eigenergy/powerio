@@ -1173,8 +1173,9 @@ fn emit_text(
     if let Some(text) = echo_text(module, format) {
         return Ok(TextEmission::faithful(text));
     }
-    let mut conv =
-        emit_model_text(module.value(), format, module.extensions()).map_err(core_error)?;
+    let working = module.value().physical_for_emission().map_err(core_error)?;
+    let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
+    warn_normalized_tap(module.value(), format, &mut conv);
     warn_psse_downgrade(module, format, &mut conv);
     Ok(conv)
 }
@@ -1405,7 +1406,6 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
         }
     }
     conv.diagnostics.extend(sincal_source_omitted(net));
-    warn_normalized_tap(net, format, conv);
     warn_missing_reference(net, format, conv);
     warn_dropped_frequency(net, format, conv);
     warn_dropped_locations(net, format, conv);
@@ -1512,11 +1512,8 @@ pub fn emit_with_options(
         );
     }
     if format == TargetFormat::Cgmes {
-        let (working, mut diagnostics) = if options.is_default() {
-            (module.value().clone(), Vec::new())
-        } else {
-            apply_emit_cost_policy(module.value(), options).map_err(core_error)?
-        };
+        let (working, mut diagnostics) =
+            prepare_for_emission(module.value(), options).map_err(core_error)?;
         let (artifacts, format_diagnostics) = cgmes::artifacts(&working).map_err(core_error)?;
         diagnostics.extend(format_diagnostics.into_records());
         diagnostics.extend(sincal_source_omitted(&working));
@@ -1578,15 +1575,10 @@ pub fn __emit_pypsa_csv_with_options(
     if module.value().ac_dc_equivalent().is_some() {
         return Err(core_error(Error::UnsupportedAcDc));
     }
-    let (working, mut diagnostics) = if options.is_default() {
-        (None, Vec::new())
-    } else {
-        let (network, diagnostics) =
-            apply_emit_cost_policy(module.value(), options).map_err(core_error)?;
-        (Some(network), diagnostics)
-    };
+    let (working, mut diagnostics) =
+        prepare_for_emission(module.value(), options).map_err(core_error)?;
     let (artifacts, format_diagnostics, map) =
-        pypsa::pypsa_csv_artifacts_with_map(working.as_ref().unwrap_or(module.value()));
+        pypsa::pypsa_csv_artifacts_with_map(&working, normalized_tap_warning(module.value()));
     diagnostics.extend(format_diagnostics);
     diagnostics.extend(sincal_source_omitted(module.value()));
     powerio_core::attach_retention_details(
@@ -1627,21 +1619,24 @@ fn emit_text_with_options(
         return emit_text(module, format);
     }
     let (working, policy_warnings) =
-        apply_emit_cost_policy(module.value(), options).map_err(core_error)?;
+        prepare_for_emission(module.value(), options).map_err(core_error)?;
     let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
+    warn_normalized_tap(module.value(), format, &mut conv);
     conv.prepend(policy_warnings);
     Ok(conv)
 }
 
-/// Apply the emission cost policy to a copy of `net` and report what it did.
-///
-/// Shared by the text and directory writers so both surfaces run one policy and
-/// describe it with the same findings. The caller's network is never mutated.
-pub(crate) fn apply_emit_cost_policy(
-    net: &BalancedNetwork,
+/// Fresh writers and cost patches both expect physical units. Borrow
+/// ordinary networks unless the caller asked for a policy edit.
+fn prepare_for_emission<'a>(
+    net: &'a BalancedNetwork,
     options: &EmitOptions,
-) -> Result<(BalancedNetwork, Vec<Diagnostic>)> {
-    let mut working = net.clone();
+) -> Result<(std::borrow::Cow<'a, BalancedNetwork>, Vec<Diagnostic>)> {
+    let working = net.physical_for_emission()?;
+    if options.is_default() {
+        return Ok((working, Vec::new()));
+    }
+    let mut working = working.into_owned();
     let report =
         working.apply_gen_cost_policy(&options.gen_cost_patches, options.missing_gen_cost)?;
     let mut policy_warnings = Diagnostics::new();
@@ -1673,7 +1668,10 @@ pub(crate) fn apply_emit_cost_policy(
             },
         );
     }
-    Ok((working, policy_warnings.into_records()))
+    Ok((
+        std::borrow::Cow::Owned(working),
+        policy_warnings.into_records(),
+    ))
 }
 
 /// Allocate a circuit id for an element keyed by `key` — a bus for loads/shunts,
@@ -2414,8 +2412,9 @@ pub(super) fn thermal_limit_differs(value: f64, reference: f64) -> bool {
     value.is_finite() && value != reference
 }
 
-/// Set a bus's kind through the `bus_pos` index, leaving Isolated buses alone.
-/// Shared by the readers that derive bus kinds from generator/slack tables.
+/// Callers choose which controllers participate in their format. A PV controller
+/// sharing a bus with a slack cannot demote that reference. An isolated
+/// bus stays isolated, regardless of the generator row order.
 pub(crate) fn set_bus_kind(
     buses: &mut [Bus],
     bus_pos: &HashMap<BusId, usize>,
@@ -2423,7 +2422,7 @@ pub(crate) fn set_bus_kind(
     kind: BusType,
 ) {
     if let Some(&idx) = bus_pos.get(&bus)
-        && buses[idx].kind != BusType::Isolated
+        && !matches!(buses[idx].kind, BusType::Isolated | BusType::Ref)
     {
         buses[idx].kind = kind;
     }

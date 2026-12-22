@@ -108,3 +108,40 @@ fn a_winding_1_admittance_leaves_with_its_winding() {
     without.transformers_3w_mut()[0].set_winding_in_service([false, true, true]);
     assert_same(&ybus(&net), &ybus(&without));
 }
+
+#[test]
+fn a_cancelled_winding_cannot_create_a_huge_finite_admittance() {
+    use powerio_matrix::{DcOperatorOptions, DcOperators};
+    use powerio_prob::DcPfInstance;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/data/psse/case3_3w_v33.raw"
+    );
+    let mut net = powerio_tx::parse(powerio_core::Source::open(path).unwrap())
+        .unwrap()
+        .into_value();
+    let view = IndexedNetwork::new(&net);
+    let ac = calc_admittance_matrix(&view, &BuildOptions::default()).unwrap_err();
+    assert_eq!(ac.code().code, "BUILD.BRANCH.ZERO_IMPEDANCE");
+    let dc = DcPfInstance::from_network(net.clone()).unwrap();
+    let error = DcOperators::build(&dc).unwrap_err();
+    assert_eq!(
+        error.diagnostics()[0].code(),
+        "BUILD.OPERATOR.ZERO_IMPEDANCE"
+    );
+    let ac_skip = BuildOptions {
+        skip_zero_impedance: true,
+        ..BuildOptions::default()
+    };
+    let skipped = calc_admittance_matrix(&view, &ac_skip).unwrap();
+    let dc_skip = DcOperatorOptions::default().with_skip_zero_impedance(true);
+    let operators = DcOperators::build_with(&dc, &dc_skip).unwrap();
+    assert_eq!(operators.skipped_branch_rows(), &[1]);
+    net.transformers_3w_mut()[0].set_winding_in_service([true, false, true]);
+    assert_same(&skipped, &ybus(&net));
+    let open = DcPfInstance::from_network(net).unwrap();
+    assert_eq!(
+        DcOperators::build(&open).unwrap().skipped_branch_rows(),
+        &[] as &[usize]
+    );
+}

@@ -1523,6 +1523,13 @@ impl BalancedNetwork {
         }
     }
 
+    /// A weak reference identifies this snapshot without keeping the tables
+    /// alive. Arc::make_mut dissociates existing weak references on the first
+    /// edit, including when this handle is the sole strong owner.
+    pub(crate) fn table_identity(&self) -> std::sync::Weak<BalancedNetworkTables> {
+        std::sync::Arc::downgrade(&self.tables)
+    }
+
     /// The one mutation door: copies the shared tables on first write to a
     /// shared handle, so no other handle observes the change.
     pub(crate) fn tables_mut(&mut self) -> &mut BalancedNetworkTables {
@@ -3808,16 +3815,38 @@ impl Transformer3W {
         self.magnetizing_connection != native && (self.mag_g != 0.0 || self.mag_b != 0.0)
     }
 
+    // (a + b - c) / 2 for a single component of a star leg. Subtract
+    // exactly matching terms first to preserve a small third input. A
+    // residual at the rounding scale of a cancelling sum (e.g. 0.1 + 0.2
+    // minus 0.3) cannot define an invertible series impedance. This is
+    // relative to the inputs, never an absolute impedance cutoff.
+    #[allow(clippy::float_cmp)] // Only exact equality permits cancelling terms before addition.
+    fn star_component(a: f64, b: f64, c: f64) -> f64 {
+        if a == c && a.is_finite() {
+            return b * 0.5;
+        }
+        if b == c && b.is_finite() {
+            return a * 0.5;
+        }
+        let sum = a + b;
+        let delta = sum - c;
+        if a != 0.0 && b != 0.0 && sum.is_finite() && delta.abs() <= f64::EPSILON * sum.abs() {
+            return 0.0;
+        }
+        delta * 0.5
+    }
+
     /// The per-winding star impedances `(r, x)` — winding *k* to the star point —
     /// from the pairwise values, per unit on the system base.
     ///
     /// Standard pairwise→star conversion: `z1 = (z12 + z31 - z23) / 2`, and so on.
     /// Because the impedances are already on a common base, the split is linear in
-    /// `r` and `x` separately.
+    /// `r` and `x` separately. A cancelling sum within one relative
+    /// machine epsilon of the subtracted term gives a zero component.
     #[must_use]
     pub fn calc_star_impedances(&self) -> [(f64, f64); 3] {
         let [z12, z23, z31] = self.z;
-        let half = |a: f64, b: f64, c: f64| (a + b - c) / 2.0;
+        let half = Self::star_component;
         [
             (half(z12.r, z31.r, z23.r), half(z12.x, z31.x, z23.x)),
             (half(z12.r, z23.r, z31.r), half(z12.x, z23.x, z31.x)),
@@ -4073,8 +4102,9 @@ impl Transformer3W {
             if let Some(z) = nominal {
                 // Star leg k from the pairwise nominal: (Z_ka + Z_kb - Z_ab) / 2.
                 let (a, b, c) = [(0, 2, 1), (0, 1, 2), (1, 2, 0)][k];
-                let leg: [f64; 2] =
-                    std::array::from_fn(|part| (z[a][part] + z[b][part] - z[c][part]) / 2.0);
+                let leg: [f64; 2] = std::array::from_fn(|part| {
+                    Self::star_component(z[a][part], z[b][part], z[c][part])
+                });
                 branch.extras.insert(
                     IMPEDANCE_CORRECTION_NOMINAL_EXTRA.into(),
                     serde_json::json!(leg),
@@ -4289,6 +4319,59 @@ impl BalancedNetwork {
     #[must_use]
     pub fn is_normalized(&self) -> bool {
         self.source_format() == SourceFormat::Normalized
+    }
+
+    /// Convert a power or rating in network units to MW, MVAr or MVA.
+    /// Quantities which are always physical (such as storage `ps` and `qs`)
+    /// already have these units and must be left unchanged.
+    #[must_use]
+    pub fn physical_power(&self, value: f64) -> f64 {
+        if self.is_normalized() {
+            value * self.base_mva()
+        } else {
+            value
+        }
+    }
+
+    /// Convert a voltage or phase-shift angle in network units to degrees.
+    #[must_use]
+    pub fn angle_degrees(&self, value: f64) -> f64 {
+        if self.is_normalized() {
+            value.to_degrees()
+        } else {
+            value
+        }
+    }
+
+    /// Coefficients of a cost from this network on an MW basis. Preserve
+    /// startup and shutdown costs separately. For a piecewise curve only the
+    /// active power breakpoints change basis.
+    #[must_use]
+    pub fn physical_cost_coefficients<'a>(&self, cost: &'a GenCost) -> std::borrow::Cow<'a, [f64]> {
+        if self.is_normalized() {
+            crate::normalize::cost_from_pu(&cost.coeffs, cost.model, self.base_mva()).into()
+        } else {
+            std::borrow::Cow::Borrowed(&cost.coeffs)
+        }
+    }
+
+    /// A generator capability in original units by [`GEN_EXTRA_KEYS`] index.
+    /// Normalization changes ramp rates and leaves PQ curve values and the
+    /// area participation factor as stated.
+    #[must_use]
+    pub fn physical_generator_capability(
+        &self,
+        generator: &Generator,
+        index: usize,
+    ) -> Option<f64> {
+        let value = (*generator.caps.get(index)?)?;
+        Some(
+            if crate::normalize::GEN_PU_KEYS.contains(&GEN_EXTRA_KEYS[index]) {
+                self.physical_power(value)
+            } else {
+                value
+            },
+        )
     }
 
     /// The divisor that turns this network's power quantities into per unit:
@@ -6510,6 +6593,29 @@ mod tests {
         close(x2, 0.0);
         close(r3, 0.02);
         close(x3, 0.20);
+    }
+
+    #[test]
+    fn pairwise_cancellation_is_scale_relative_and_keeps_a_resolvable_leg() {
+        let mut t = transformer_3w();
+        for scale in [1.0, 1e-20, 1e9] {
+            for (i, z) in t.z.iter_mut().enumerate() {
+                z.r = [0.01, 0.02, 0.03][i] * scale;
+                z.x = [0.1, 0.2, 0.3][i] * scale;
+            }
+            let legs = t.calc_star_impedances();
+            assert_eq!(legs[1], (0.0, 0.0));
+            assert!((legs[0].1 / scale - 0.1).abs() < 1e-14);
+            t.z[2].r -= 1e-14 * scale;
+            t.z[2].x -= 1e-13 * scale;
+            let finite = t.calc_star_impedances()[1];
+            assert!(finite.0 > 4e-15 * scale && finite.1 > 4e-14 * scale);
+        }
+        // Equal pairwise values cancel each other, leaving the third input.
+        t.z[0].x = 1e-22;
+        t.z[1].x = 1.0;
+        t.z[2].x = 1.0;
+        assert_eq!(t.calc_star_impedances()[1].1.to_bits(), 5e-23_f64.to_bits());
     }
 
     #[test]
