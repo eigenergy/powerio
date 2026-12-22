@@ -1,7 +1,7 @@
-"""Check XIIDM/JIIDM extension targets with native PowSybl (#837).
+"""Check XIIDM/JIIDM extension targets and element maps with native PowSybl (#837, #954).
 
 Run: python evals/powsybl/check_extension_targets.py /path/to/powerio
-Requires pypowsybl (tested with 1.16.1). All inputs are synthetic and temporary.
+Requires pypowsybl (tested with 1.16.1). Uses case4par.m and synthetic inputs.
 IR edits represent partial hierarchy and disconnected equipment; output always
 uses fresh serialization. Negative controls restore the invalid references.
 """
@@ -45,10 +45,37 @@ SOURCE = f'''<network xmlns="{IIDM}" xmlns:apc="{APC}" xmlns:slt="{SLACK}"
 </network>'''
 
 
+def check_parallel_lines(binary, root):
+    case = Path(__file__).resolve().parents[2] / "tests/data/case4par.m"
+    for target in ("xiidm", "jiidm"):
+        output = root / f"parallel.{target}"
+        sidecar = root / f"parallel-{target}.json"
+        subprocess.run([binary, "convert", str(case), "--to", target, "-o", str(output),
+                        "--id-map", str(sidecar)], check=True, capture_output=True, text=True)
+        native = pp.network.load(str(output))
+        rows = json.loads(sidecar.read_text())
+        assert rows["format"] == target
+        assert set(native.get_bus_breaker_view_buses().index) == {b["key"] for b in rows["bus"].values()}
+        assert set(native.get_generators().index) == {g["key"] for g in rows["gen"].values()}
+        tables = {"line": native.get_lines(), "twoWindingsTransformer": native.get_2_windings_transformers()}
+        for tag, table in tables.items():
+            records = [r for r in rows["branch"].values() if r["table"] == tag]
+            assert set(table.index) == {row["key"] for row in records}
+            assert sorted(r["index"] for r in records) == list(range(len(table)))
+        for uid, row in rows["branch"].items():
+            endpoints = uid.removesuffix("-2").split("-")
+            assert row["flip"] is False
+            record = tables[row["table"]].loc[row["key"]]
+            for side, bus in enumerate(endpoints, 1):
+                expected = native.get_bus_breaker_view_buses().loc[rows["bus"][bus]["key"], "voltage_level_id"]
+                assert record[f"voltage_level{side}_id"] == expected
+
+
 def check(binary):
     cases = negative_controls = 0
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
+        check_parallel_lines(binary, root)
         source = root / "source.xiidm"
         source.write_text(SOURCE)
         # Independently check the starting fixture before mutating its IR.
@@ -57,7 +84,7 @@ def check(binary):
         subprocess.run([binary, "serialize", str(source), "-o", str(ir)],
                        check=True, capture_output=True, text=True)
         original = json.loads(ir.read_text())
-        for scenario in ("complete", "disconnected", "omitted-injections", "omitted-branch"):
+        for scenario in ("complete", "disconnected", "partial", "omitted-injections", "omitted-branch"):
             document = copy.deepcopy(original)
             network = document["value"]["data"]
             detailed = network["detailed_connectivity"]
@@ -68,12 +95,19 @@ def check(binary):
                     if terminal["equipment"]["local_id"] in ("G", "BAT"):
                         terminal.pop("bus")
                         terminal["connected"] = False
-            elif scenario.startswith("omitted"):
+            elif scenario == "partial":
                 detailed["voltage_levels"] = [v for v in detailed["voltage_levels"]
                                               if v["component"]["local_id"] == "VL2"]
                 for table in ("bus_breaker_buses", "terminals"):
                     detailed[table] = [v for v in detailed[table]
                                        if v["voltage_level"]["local_id"] == "VL2"]
+            elif scenario.startswith("omitted"):
+                # An unusable *stated* terminal still omits the equipment.
+                # Missing levels alone now produce a valid derived connection.
+                for terminal in detailed["terminals"]:
+                    if terminal["voltage_level"]["local_id"] == "VL1":
+                        terminal.pop("bus", None)
+                        terminal.pop("connectable_bus", None)
                 if scenario == "omitted-branch":
                     network["generators"] = []
                     network["storage"] = []
@@ -82,10 +116,21 @@ def check(binary):
             ir.write_text(json.dumps(document))
             for target in ("xiidm", "jiidm"):
                 output = root / f"{scenario}.{target}"
-                result = subprocess.run([binary, "convert", str(ir), "--to", target, "-o", str(output)],
-                                        check=True, capture_output=True, text=True)
+                sidecar = root / f"{scenario}-{target}.json"
+                result = subprocess.run([binary, "convert", str(ir), "--to", target, "-o", str(output),
+                                         "--id-map", str(sidecar)], check=True, capture_output=True, text=True)
                 native = pp.network.load(str(output))
-                if scenario in ("complete", "disconnected"):
+                rows = json.loads(sidecar.read_text())
+                assert rows["format"] == target
+                if scenario.startswith("omitted"):
+                    assert rows["branch"] == {"LINE": None}
+                    assert rows["gen"] == ({} if scenario == "omitted-branch" else {"G": None})
+                    assert "EMIT.ELEMENT_MAP.UNMAPPED" in result.stderr
+                else:
+                    assert rows["gen"]["G"] == {"table": "generator", "index": 0, "key": "G"}
+                    assert rows["branch"]["LINE"] == {"table": "line", "index": 0, "key": "LINE", "flip": False}
+                    assert set(native.get_bus_breaker_view_buses().index) == {b["key"] for b in rows["bus"].values()}
+                if scenario in ("complete", "disconnected", "partial"):
                     assert set(native.get_generators().index) == {"G"}
                     assert set(native.get_batteries().index) == {"BAT"}
                     controls = native.get_extensions("activePowerControl")
@@ -101,13 +146,22 @@ def check(binary):
                     assert battery_control.attrib["participate"] == "false"
                     assert float(battery_control.attrib["droop"]) == 5
                     assert float(battery_control.attrib["participationFactor"]) == 3
-                    connected = scenario == "complete"
+                    connected = scenario != "disconnected"
+                    if scenario == "partial":
+                        assert set(native.get_voltage_levels().index) == {"powerio-vl-1", "VL2"}
+                        assert set(native.get_lines().index) == {"LINE"}
+                        line = native.get_lines().loc["LINE"]
+                        assert line["voltage_level1_id"] == "powerio-vl-1"
+                        assert line["voltage_level2_id"] == "VL2"
+                        assert line["bus1_id"] == native.get_generators().loc["G", "bus_id"]
+                        assert f"EMIT.{target.upper()}.VALUE_DEFAULTED" in result.stderr
                     assert bool(native.get_generators().loc["G", "connected"]) == connected
                     assert bool(native.get_batteries().loc["BAT", "connected"]) == connected
                     # An in-service line takes precedence over disconnected
                     # injections while stating the same reference bus.
                     expected_slack = "G" if connected else "LINE"
-                    assert native.get_extensions("slackTerminal").loc["VL1", "element_id"] == expected_slack
+                    reference = "powerio-vl-1" if scenario == "partial" else "VL1"
+                    assert native.get_extensions("slackTerminal").loc[reference, "element_id"] == expected_slack
                 else:
                     assert native.get_generators().empty
                     assert native.get_batteries().empty
@@ -145,7 +199,7 @@ def check(binary):
                             raise AssertionError(f"native importer accepted {extension_name} for missing {missing}")
                         negative_controls += 1
                 cases += 1
-    print(f"PASS: {cases} XIIDM/JIIDM cases, {negative_controls} rejected orphan references; "
+    print(f"Passed {cases} XIIDM/JIIDM cases and rejected {negative_controls} orphan references with "
           f"native PowSybl {pp.__version__}")
 
 

@@ -14,6 +14,16 @@ Choose explicit voltage and per-coil power bases with
 [API example](https://eigenergy.github.io/powerio/powerio_matrix/fn.build_mc_ac_opf_preparation.html#examples)
 shows the call and is compiled by the crate's documentation tests.
 
+A selected BMOPFTools `vuf_max` cap causes the ordinary builder to return
+`BUILD.MULTI.PHYSICS_UNSUPPORTED`. Solvers that enforce voltage unbalance
+can call `build_mc_ac_opf_preparation_with_unbalance`. Use both fields of
+the result. Assemble the ordinary IVR model from `preparation`, then impose
+`|V_negative|² ≤ upper² |V_positive|²` for each entry in `unbalance_limits`.
+Each sequence voltage is a complex linear combination of terminal voltages
+on the same axis. A zero cap forbids negative sequence. A null cap or a bus
+excluded by `terminal_voltage_bounds` adds no row. The extension remains
+outside the BMOPF schema.
+
 DELTA loads, generators, capacitors and transformer windings, and THREE_LEG
 inverters, must connect only phase terminals. Preparation rejects neutral and
 earth endpoints with `BUILD.MULTI.OPF_INVALID`, using explicit terminal

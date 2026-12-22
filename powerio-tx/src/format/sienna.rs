@@ -278,7 +278,16 @@ pub(super) fn read(
         let kind = match row.get("bustype").and_then(Value::as_str).unwrap_or("PQ") {
             "PQ" => BusType::Pq,
             "PV" => BusType::Pv,
-            "REF" | "SLACK" => BusType::Ref,
+            "REF" => BusType::Ref,
+            "SLACK" => {
+                retained(
+                    warnings,
+                    format!(
+                        "ACBus {n} uses SLACK. The balanced model maps this to Ref. Only unchanged source replay preserves the SLACK spelling."
+                    ),
+                );
+                BusType::Ref
+            }
             "ISOLATED" => BusType::Isolated,
             other => return Err(error(format!("unknown bustype {other}"))),
         };
