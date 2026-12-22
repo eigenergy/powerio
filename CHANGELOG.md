@@ -28,6 +28,10 @@
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
 
+- DC power flow and C bus specifications report MW and degrees for normalized
+  inputs. Typed edits convert powers and phase shifts to the destination
+  units. Rust AC instances expose `physical_specification` (#1048).
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 

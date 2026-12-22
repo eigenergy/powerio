@@ -63,6 +63,26 @@ pub enum AcBusSpecification {
     Isolated,
 }
 
+impl AcBusSpecification {
+    fn physical(self, network: &BalancedNetwork) -> Self {
+        match self {
+            Self::Pq { p, q } => Self::Pq {
+                p: crate::physical_power(network, p),
+                q: crate::physical_power(network, q),
+            },
+            Self::Pv { p, vm } => Self::Pv {
+                p: crate::physical_power(network, p),
+                vm,
+            },
+            Self::Reference { vm, va } => Self::Reference {
+                vm,
+                va: crate::angle_degrees(network, va),
+            },
+            Self::Isolated => Self::Isolated,
+        }
+    }
+}
+
 /// The DC power flow instance: the shared network plus per bus boundary
 /// specifications and the selected branch susceptance formula.
 #[derive(Clone, Debug)]
@@ -108,11 +128,13 @@ impl DcPfInstance {
             .buses()
             .iter()
             .map(|bus| match bus.kind {
-                BusType::Ref => DcBusSpecification::Reference { va_degrees: bus.va },
+                BusType::Ref => DcBusSpecification::Reference {
+                    va_degrees: crate::angle_degrees(&network, bus.va),
+                },
                 BusType::Isolated => DcBusSpecification::Isolated,
                 // Every other declared kind states a net injection.
                 _ => DcBusSpecification::NetActivePower {
-                    p_mw: net_active_power(&totals, bus.id),
+                    p_mw: crate::physical_power(&network, net_active_power(&totals, bus.id)),
                 },
             })
             .collect();
@@ -370,10 +392,23 @@ impl AcPfInstance {
         &self.network
     }
 
-    /// The per bus specifications, in bus table order.
+    /// The per bus specifications in bus table order. Raw networks use MW,
+    /// MVAr and degrees. Normalized networks use per unit and radians. For
+    /// MW, MVAr and degrees on either basis use [`Self::physical_specification`].
     #[must_use]
     pub fn specifications(&self) -> &[AcBusSpecification] {
         &self.specifications
+    }
+
+    /// The specification at a zero based bus row, with active power in MW,
+    /// reactive power in MVAr, voltage magnitude in per unit and angle in
+    /// degrees. This also converts explicit overrides on normalized networks.
+    /// Returns `None` for an absent row.
+    #[must_use]
+    pub fn physical_specification(&self, row: usize) -> Option<AcBusSpecification> {
+        self.specifications
+            .get(row)
+            .map(|spec| spec.physical(&self.network))
     }
 
     /// How [`from_network_with_hvdc`](Self::from_network_with_hvdc) and
@@ -432,15 +467,17 @@ impl AcPfInstance {
             specifications: self
                 .specifications
                 .iter()
-                .map(|specification| match *specification {
-                    AcBusSpecification::Pq { p, .. } | AcBusSpecification::Pv { p, .. } => {
-                        DcBusSpecification::NetActivePower { p_mw: p }
-                    }
-                    AcBusSpecification::Reference { va, .. } => {
-                        DcBusSpecification::Reference { va_degrees: va }
-                    }
-                    AcBusSpecification::Isolated => DcBusSpecification::Isolated,
-                })
+                .map(
+                    |specification| match specification.physical(&self.network) {
+                        AcBusSpecification::Pq { p, .. } | AcBusSpecification::Pv { p, .. } => {
+                            DcBusSpecification::NetActivePower { p_mw: p }
+                        }
+                        AcBusSpecification::Reference { va, .. } => {
+                            DcBusSpecification::Reference { va_degrees: va }
+                        }
+                        AcBusSpecification::Isolated => DcBusSpecification::Isolated,
+                    },
+                )
                 .collect(),
             branch_susceptance_formula: BranchSusceptanceFormula::default(),
             hvdc_treatment: self.hvdc_treatment,

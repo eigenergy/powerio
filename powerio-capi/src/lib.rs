@@ -7726,7 +7726,7 @@ pub unsafe extern "C" fn pio_ac_pf_instance_bus_specification_at(
                         "the calculation instance is not powerio.AcPfInstance",
                     )
                 })?;
-            let specification = instance.specifications().get(index).ok_or_else(|| {
+            let specification = instance.physical_specification(index).ok_or_else(|| {
                 boundary_error(
                     &codes::BIND_CAPI_INDEX_OUT_OF_RANGE,
                     format!("AC bus specification index {index} is out of range"),
@@ -7744,7 +7744,7 @@ pub unsafe extern "C" fn pio_ac_pf_instance_bus_specification_at(
                 })?
                 .id
                 .0;
-            let (kind, p, q, vm, va) = match *specification {
+            let (kind, p, q, vm, va) = match specification {
                 powerio_prob::AcBusSpecification::Pq { p, q } => ("pq", p, q, 0.0, 0.0),
                 powerio_prob::AcBusSpecification::Pv { p, vm } => ("pv", p, 0.0, vm, 0.0),
                 powerio_prob::AcBusSpecification::Reference { vm, va } => {
@@ -24168,6 +24168,40 @@ mod tests {
                 pio_value_release(value);
                 pio_module_release(module);
             }
+        }
+    }
+
+    #[test]
+    fn normalized_ac_boundary_view_states_mw_mvar_and_degrees() {
+        let mut network = unsafe { case9_network() };
+        network.buses_mut()[0].va = 30.0;
+        let ac =
+            powerio_prob::AcPfInstance::from_network(network.to_normalized().unwrap()).unwrap();
+        unsafe {
+            let module = module_handle(powerio::PioModule::new(PioValue::AcPfInstance(ac)));
+            let value = pio_module_value(module);
+            let mut error = std::ptr::null_mut();
+            let instance = pio_value_ac_pf_instance(value, &mut error);
+            let mut out = std::mem::MaybeUninit::<PioAcBusSpecificationView>::uninit();
+            assert!(pio_ac_pf_instance_bus_specification_at(
+                instance,
+                0,
+                out.as_mut_ptr(),
+                &mut error
+            ));
+            assert!((out.assume_init().voltage_angle_degrees - 30.0).abs() < 1e-12);
+            assert!(pio_ac_pf_instance_bus_specification_at(
+                instance,
+                4,
+                out.as_mut_ptr(),
+                &mut error
+            ));
+            let pq = out.assume_init();
+            assert!((pq.net_active_power_mw + 90.0).abs() < 1e-12);
+            assert!((pq.net_reactive_power_mvar + 30.0).abs() < 1e-12);
+            pio_calculation_instance_release(instance);
+            pio_value_release(value);
+            pio_module_release(module);
         }
     }
 
