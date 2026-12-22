@@ -128,7 +128,7 @@ fn the_dependency_graph_matches_the_settled_layout() {
 
 /// The normal dependency `dependency` of workspace `package`, from `cargo
 /// metadata`, so a test can read its `optional` flag.
-fn normal_dependency(package: &str, dependency: &str) -> serde_json::Value {
+fn normal_dependency(package: &str, dependency: &str) -> &'static serde_json::Value {
     packages()
         .iter()
         .find(|entry| entry["name"] == package)
@@ -138,7 +138,6 @@ fn normal_dependency(package: &str, dependency: &str) -> serde_json::Value {
         .iter()
         .find(|dep| dep["name"] == dependency && dep["kind"].is_null())
         .unwrap_or_else(|| panic!("{package} names {dependency}"))
-        .clone()
 }
 
 #[test]
@@ -203,13 +202,15 @@ fn book_matches_workspace_dependencies() {
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/src/crate-graph.md");
     let book = std::fs::read_to_string(&path).unwrap();
-    let (before, rest) = book.split_once("<!-- crate-graph:start -->\n").unwrap();
+    let (before, rest) = book.split_once("<!-- crate-graph:start -->").unwrap();
     let (current, after) = rest.split_once("<!-- crate-graph:end -->").unwrap();
-    let generated = format!("\n{table}\n");
+    let mut generated = format!("\n\n{table}\n");
+    if rest.starts_with("\r\n") {
+        generated = generated.replace('\n', "\r\n");
+    }
     if std::env::var("POWERIO_UPDATE_CRATE_GRAPH").as_deref() == Ok("1") {
-        let book = format!(
-            "{before}<!-- crate-graph:start -->\n{generated}<!-- crate-graph:end -->{after}"
-        );
+        let book =
+            format!("{before}<!-- crate-graph:start -->{generated}<!-- crate-graph:end -->{after}");
         std::fs::write(path, book).unwrap();
     } else {
         assert_eq!(
