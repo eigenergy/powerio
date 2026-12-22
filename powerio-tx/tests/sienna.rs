@@ -266,7 +266,6 @@ fn powersystems_native_reference_cases() {
     }
 }
 
-
 #[test]
 fn powersystems_slack_spelling_is_retained_for_replay_and_diagnosed_on_projection() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/case9.m");
@@ -288,10 +287,19 @@ fn powersystems_slack_spelling_is_retained_for_replay_and_diagnosed_on_projectio
         Source::from_memory("powersystems-slack.json", original.as_bytes().to_vec()).unwrap(),
     )
     .unwrap();
-    assert!(parsed.value().buses().iter().any(|bus| bus.kind == powerio_tx::network::BusType::Ref));
+    assert!(
+        parsed
+            .value()
+            .buses()
+            .iter()
+            .any(|bus| bus.kind == powerio_tx::network::BusType::Ref)
+    );
     let diagnostics =
-        powerio_tx::diagnostics::render_diagnostics(parsed.diagnostics()).join("\\n");
-    assert!(diagnostics.contains("READ.SIENNA.RETAINED_SOURCE_ONLY"), "{diagnostics}");
+        powerio_tx::diagnostics::render_diagnostics(parsed.diagnostics()).join("\n");
+    assert!(
+        diagnostics.contains("READ.SIENNA.RETAINED_SOURCE_ONLY"),
+        "{diagnostics}"
+    );
     assert!(diagnostics.contains("SLACK"), "{diagnostics}");
     assert!(diagnostics.contains("unchanged source replay"), "{diagnostics}");
 
