@@ -17,6 +17,8 @@ powsybl_inputs="$output_dir/powsybl-inputs"
 "$python_binary" -m unittest discover -s "$repository_root/evals/powsybl" -p 'test_check_outputs.py'
 "$python_binary" "$repository_root/evals/powsybl/check_ravens.py" "$powerio_binary"
 "$python_binary" "$repository_root/evals/powsybl/check_phase_tap_base.py" "$powerio_binary"
+"$python_binary" "$repository_root/evals/powsybl/check_psse_lcc.py" "$powerio_binary"
+"$python_binary" "$repository_root/evals/powsybl/check_cgmes_islands.py" "$powerio_binary"
 "$python_binary" "$repository_root/evals/powsybl/check_extension_targets.py" "$powerio_binary"
 
 cgmes_2415_source="$powsybl_core/cgmes/cgmes-conformity/src/main/resources/conformity/cas-2/MicroGrid/Type2_T2/CGMES_v2.4.15_MicroGridTestConfiguration_T2_Assembled_Complete_v2"

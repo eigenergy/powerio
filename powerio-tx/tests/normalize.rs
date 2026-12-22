@@ -136,8 +136,7 @@ fn no_false_write_back() {
 
     assert_eq!(n.source_format(), SourceFormat::Normalized);
 
-    // Writing it serializes the per-unit/radian model, so it must NOT echo the
-    // raw MATPOWER bytes.
+    // Write the surviving rows in physical units, without replaying the source.
     let out = emit_value(&n, TargetFormat::Matpower).unwrap();
     assert_ne!(
         out.text.trim_end(),
@@ -807,3 +806,119 @@ transformer data  [1]
 0 0 0 0 0 0 100 90 80 0 0.0 0 0 0 0 0 1.05
 end
 "#;
+
+#[test]
+fn fresh_writes_restore_physical_units_once() {
+    for base in [1.0, 50.0, 100.0] {
+        let mut raw = parse_matpower_file(data("case9.m")).unwrap();
+        *raw.base_mva_mut() = base;
+        raw.buses_mut()[1].va = 30.0;
+        raw.branches_mut()[0].shift = 10.0;
+        let normalized = raw.to_normalized().unwrap();
+        for target in [
+            TargetFormat::Matpower,
+            TargetFormat::PowerModelsJson,
+            TargetFormat::Psse { rev: 33 },
+            TargetFormat::EgretJson,
+            TargetFormat::PandapowerJson,
+            TargetFormat::Xiidm,
+            TargetFormat::Jiidm,
+        ] {
+            let emitted = emit_value(&normalized, target).unwrap();
+            let n = parse_str(&emitted.text, target.token()).unwrap().network;
+            let demand: f64 = n.loads().iter().map(|l| l.p).sum();
+            let angle = n.buses().iter().map(|b| b.va.abs()).fold(0.0, f64::max);
+            let shift = n
+                .branches()
+                .iter()
+                .map(|b| b.shift.abs())
+                .fold(0.0, f64::max);
+            assert!(approx(demand, 315.0), "{target} {base} MVA: {demand} MW");
+            assert!(approx(angle, 30.0), "{target} {base} MVA: {angle}°");
+            assert!(approx(shift, 10.0), "{target} {base} MVA: {shift}°");
+            assert!(approx(n.branches()[0].rate_a, 250.0), "{target} {base} MVA");
+        }
+        assert!(normalized.is_normalized());
+        assert!(approx(normalized.buses()[1].va, 30.0_f64.to_radians()));
+        assert!(approx(
+            normalized.loads().iter().map(|l| l.p).sum(),
+            315.0 / base
+        ));
+    }
+}
+
+#[test]
+fn repeating_normalization_keeps_the_unit_basis() {
+    let mut raw = parse_matpower_file(data("t_case9_dcline.m")).unwrap();
+    raw.buses_mut()[0].va = -45.0;
+    let once = raw.to_normalized().unwrap();
+    let twice = once.to_normalized().unwrap();
+    assert!(approx(twice.buses()[0].va, once.buses()[0].va));
+    assert!(approx(twice.hvdc()[0].pf, once.hvdc()[0].pf));
+    assert!(approx(twice.loads()[0].p, once.loads()[0].p));
+    assert_eq!(
+        serde_json::to_value(&once).unwrap(),
+        serde_json::to_value(&twice).unwrap()
+    );
+}
+
+#[test]
+fn normalized_writes_preserve_costs_constraints_and_terminal_signs() {
+    let mut raw = parse_matpower_file(data("t_case9_dcline.m")).unwrap();
+    raw.branches_mut()[0].rate_a = 0.0;
+    raw.branches_mut()[1].rate_a = f64::INFINITY;
+    let normalized = raw.to_normalized().unwrap();
+    let write = |net| {
+        let text = emit_value(net, TargetFormat::PowerModelsJson).unwrap().text;
+        parse_str(&text, "powermodels-json").unwrap().network
+    };
+    let expected = write(&raw);
+    let got = write(&normalized);
+    assert!(approx(got.branches()[0].rate_a, 0.0));
+    assert!(got.branches()[1].rate_a.is_infinite());
+    let dc = &got.hvdc()[0];
+    let source = &expected.hvdc()[0];
+    assert!(approx(dc.pf, source.pf) && approx(dc.pt, source.pt));
+    assert!(approx(dc.pmax, source.pmax) && approx(dc.loss0, source.loss0));
+    for (actual, original) in got.generators().iter().zip(expected.generators()) {
+        let a = &actual.cost.as_ref().unwrap().coeffs;
+        let b = &original.cost.as_ref().unwrap().coeffs;
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(&x, &y)| approx(x, y)));
+    }
+}
+
+#[test]
+fn normalized_egret_points_keep_mw() {
+    use powerio_core::{Destination, EmittedOutput, TimePoint, TimeSeries};
+    let first = parse_matpower_file(data("case9.m"))
+        .unwrap()
+        .to_normalized()
+        .unwrap();
+    let mut second = first.clone();
+    second.loads_mut()[0].p = 1.07;
+    let series = TimeSeries::new(
+        vec![
+            TimePoint::new("first", None).unwrap(),
+            TimePoint::new("second", None).unwrap(),
+        ],
+        vec![first, second],
+    )
+    .unwrap();
+    let result = powerio_tx::format::__emit_egret_time_series(
+        &series,
+        Destination::memory("case.json").unwrap(),
+    )
+    .unwrap();
+    let EmittedOutput::Memory { artifacts } = result.output() else {
+        panic!("memory expected");
+    };
+    let text = std::str::from_utf8(artifacts[0].bytes()).unwrap();
+    let back = powerio_tx::format::__parse_egret_time_series(text, None).unwrap();
+    for (point, demand) in back.values().iter().zip([315.0, 332.0]) {
+        assert!(approx(
+            point.loads().iter().map(|load| load.p).sum(),
+            demand
+        ));
+    }
+}
