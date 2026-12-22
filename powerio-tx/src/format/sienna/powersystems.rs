@@ -530,6 +530,30 @@ pub(in crate::format) fn read(
     warnings: &mut Diagnostics,
 ) -> Result<BalancedNetwork> {
     let doc = to_schema(root)?;
+    let slack_buses: Vec<String> = root["data"]["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            type_name(row).ok() == Some("ACBus") && row["bustype"] == "SLACK"
+        })
+        .map(|row| {
+            format!(
+                "{} ({})",
+                row["number"].as_i64().unwrap_or_default(),
+                row["name"].as_str().unwrap_or("<unnamed>")
+            )
+        })
+        .collect();
+    if !slack_buses.is_empty() {
+        retained(
+            warnings,
+            format!(
+                "PowerSystems ACBus {} use SLACK; the balanced model maps this spelling to Ref, while fresh PowerSystems output writes REF; the distinct source spelling survives only in unchanged source replay",
+                slack_buses.join(", ")
+            ),
+        );
+    }
     if root["data"]["components"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
             row["__metadata__"]["type"] == "SwitchedAdmittance"
