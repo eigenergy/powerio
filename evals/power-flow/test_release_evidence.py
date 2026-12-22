@@ -1,12 +1,29 @@
 """Release evidence must distinguish absent checks from electrical agreement."""
 
 import copy
+import os
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from benchmark import TOLERANCE, coverage, fixed_tap_controls, scorecard, seed_checks, vendor_line_order
-from check_coverage import YBUS, fixed_tap_failures, lost_stages, regressions
+import solvers
+from benchmark import (
+    TOLERANCE,
+    coverage,
+    fixed_tap_controls,
+    scorecard,
+    seed_checks,
+    vendor_line_order,
+)
+from check_coverage import (
+    YBUS,
+    fixed_tap_failures,
+    iidm_failures,
+    lost_stages,
+    regressions,
+)
 from native_fidelity import fixture, verify_fixtures
 
 
@@ -26,6 +43,23 @@ def comparison(voltage, admittance):
                for key in ("branch_active_MW", "branch_reactive_Mvar")},
         },
     }
+
+
+class SolverCoverage(unittest.TestCase):
+    def test_timed_out_batch_cannot_credit_any_requested_case(self):
+        requests = {key: ("powersystems-json", Path(key)) for key in ("source", "converted")}
+        with (
+            TemporaryDirectory() as folder,
+            patch.dict(os.environ, POWERSYSTEMS_PROJECT=folder),
+            patch.object(solvers, "executable", return_value="julia"),
+            patch.object(solvers, "command", side_effect=subprocess.TimeoutExpired("julia", 600)) as run,
+        ):
+            results = solvers.solve_many(requests, Path(folder))
+        self.assertEqual(run.call_args.kwargs["timeout"], 600)
+        self.assertEqual(results.keys(), requests.keys())
+        for result in results.values():
+            self.assertEqual(result["status"], "unavailable")
+            self.assertIn("timed out", result["detail"])
 
 
 class WrittenTaps(unittest.TestCase):
@@ -120,6 +154,50 @@ class WrittenTaps(unittest.TestCase):
 
 
 class NonRegression(unittest.TestCase):
+    def test_iidm_qualified_and_exploratory_cases_are_checked_individually(self):
+        cases = {}
+        for source, nodes, branches in (("powermodels-case30", 30, 41), ("egret-case14", 14, 20),
+                                        ("surge-case14", 14, 20), ("deepmind-opfdata", 14, 20)):
+            result = {"independent_readers": source != "deepmind-opfdata",
+                      "original_nodes": nodes, "output_nodes": nodes, "nodes_compared": nodes,
+                      "metrics": {YBUS: {"status": "agree", "order": nodes, "relative_error": 0.0}}}
+            for field in ("voltage_pu", "angle_deg", "branch_active_MW", "branch_reactive_Mvar"):
+                metric = {"status": "agree", "maximum_difference": 0.0}
+                if field.startswith("branch"):
+                    metric["branches_compared"] = branches
+                result["metrics"][field] = metric
+            pair = {"direct": result}
+            if source == "surge-case14":
+                pair["single_slack_direct"] = copy.deepcopy(result)
+                pair["single_slack_return"] = copy.deepcopy(result)
+                result["metrics"]["voltage_pu"].update(status="different", maximum_difference=4.364e-7)
+            if source != "deepmind-opfdata":
+                pair["target_vs_return"] = copy.deepcopy(result)
+            cases[source] = {"conversions": {"xiidm": pair, "jiidm": copy.deepcopy(pair)}}
+        self.assertFalse(list(iidm_failures(cases)))
+        self.assertEqual(len(list(seed_checks(cases))), 20)
+        self.assertEqual("\n".join(scorecard(cases)).count("🟢 5/5"), 4)
+        mixed = copy.deepcopy(cases)
+        wrong = mixed["surge-case14"]["conversions"]["jiidm"]
+        wrong["single_slack_return"] = wrong["target_vs_return"]
+        lost = mixed["surge-case14"]["conversions"]["xiidm"]
+        del lost["single_slack_direct"]
+        failures = list(iidm_failures(mixed))
+        self.assertTrue(any("single_slack_return failed voltage_pu" in f for f in failures))
+        self.assertTrue(any("single_slack_direct needs all 14 nodes" in f for f in failures))
+        self.assertIn("0/5", "\n".join(scorecard(mixed)))
+        cases["powermodels-case30"]["conversions"]["xiidm"]["direct"]["independent_readers"] = False
+        cases["egret-case14"]["conversions"]["jiidm"]["target_vs_return"]["metrics"][YBUS]["order"] = 13
+        direct = cases["deepmind-opfdata"]["conversions"]["xiidm"]["direct"]
+        direct["metrics"]["branch_active_MW"]["branches_compared"] = 19
+        surge = cases["surge-case14"]["conversions"]["jiidm"]
+        surge["direct"]["metrics"]["voltage_pu"]["status"] = "agree"
+        surge["target_vs_return"]["metrics"]["angle_deg"].update(status="different", maximum_difference=0.1)
+        failures = list(iidm_failures(cases))
+        self.assertEqual(len(failures), 5, failures)
+        for detail in ("independent readers", "order-14", "all 20 branches", "mislabeled", "worse angle_deg"):
+            self.assertTrue(any(detail in error for error in failures), detail)
+
     def test_conversion_steps_remain_required_when_neither_solver_succeeded(self):
         ok = {"status": "ok"}
         pair = {"direct": {"status": "solve_failed"}, "write_target": ok, "write_source_format": ok}
