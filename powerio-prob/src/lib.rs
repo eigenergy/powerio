@@ -16,24 +16,6 @@ mod update;
 
 pub use powerio_tx::BranchSusceptanceFormula;
 
-// Balanced networks can hold per unit powers and radians. Explicitly
-// unit-labelled quantities and DC specifications always use physical units.
-fn physical_power(network: &powerio_tx::BalancedNetwork, value: f64) -> f64 {
-    if network.is_normalized() {
-        value * network.base_mva()
-    } else {
-        value
-    }
-}
-
-fn angle_degrees(network: &powerio_tx::BalancedNetwork, value: f64) -> f64 {
-    if network.is_normalized() {
-        value.to_degrees()
-    } else {
-        value
-    }
-}
-
 pub mod diagnostics;
 pub mod error;
 pub use error::{Error, Result};

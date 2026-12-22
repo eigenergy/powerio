@@ -113,6 +113,10 @@ powers follow the native fallback independently of those exponents. The Rust
 distinct tagged models; readers without a configuration reject it. Canonical DSS
 writes the typed exponents and voltage limits ahead of stale extras or writer
 defaults. Unequal per-branch parameters emit separate single-phase loads.
+For a nominal exponential law, including one read from BMOPF, the writer
+sets `model=4` and both CVR exponents. It reports that OpenDSS uses its
+own continuation outside the voltage band. A BMOPF round trip cannot
+recover the original band.
 
 PowerModelsDistribution engineering JSON imports every component section the
 typed model has a slot for. Its `time_series` section has none: the series
@@ -346,9 +350,11 @@ reader folds through them: a load's ZIP parts, a transformer's virtual buses
 and branches, and a source's generator and virtual bus come back as one
 element each; a wye load that lists as many connections as powers returns
 on the neutral the reduction eliminated, restored at its bus as a grounded
-terminal. The reader restates the winding impedances on the emergency
-rating, since the MATHEMATICAL model carries no winding power rating, and
-says so. A load without a nominal voltage and an island no stated base
+terminal. Each virtual transformer carries its winding nameplate in
+`sm_nom` in engineering power units, including in a per-unit file. The
+emergency limit `sm_ub` scales with the system power base. If a nameplate
+is absent or invalid, the reader reports the substitute base and restates
+the impedance on it. A load without a nominal voltage and an island no stated base
 reaches are written with a stated default and a finding where PMD's own
 functions would stop. `tests/data/dist/pmd/math/` holds PMD v0.16 exports of
 five of its own cases, ENGINEERING and MATHEMATICAL side by side, which the
@@ -459,6 +465,16 @@ or another frequency.
 (`READ.CIM_DIST.CONTEXT_UNMAPPED`). The IEC 61968 customer classes route a
 document here but are not mapped yet, so `ServiceLocation` and `UsagePoint`
 are reported as unmapped classes.
+
+A single-phase service can have a two-wire primary and two half windings
+on one bus. In the `PowerTransformerEnd` form, PowerIO writes independent
+coils (`WindingConnection.I`), with `s1N` and `s2N` on the secondary.
+The coils run from terminal 1 to the neutral and from the neutral to
+terminal 2. Reversing a phase-to-phase primary swaps the two secondary
+clocks, 0 and 6. The neutral stays a wire through the service drop. A
+solid bond grounds it, while a grounding reactor retains its impedance.
+An unsupported terminal assignment gets `EMIT.CIM_DIST.VALUE_COLLAPSED`.
+MG-RAVENS carries the coil order in `OrderedPhaseCodeKind`.
 
 A tank end's terminals follow from its `TransformerTankEnd.phases`, in the
 form the dss reader gives the equivalent OpenDSS transformer: a line to

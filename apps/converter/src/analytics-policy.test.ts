@@ -22,6 +22,15 @@ test('free text, numeric values, nested data, and electrical codes cannot enter 
   expect(normalize('parse_result', Object.create({ source: secret }))).toEqual({ name: 'parse_result', data: {} });
 });
 
+test('older BMOPF input reports only the known schema code', () => {
+  const code = 'READ.BMOPF.SCHEMA_LEGACY';
+  expect(safeCode(code)).toBe(code);
+  expect(normalize('problem', {
+    source: 'bmopf-json', stage: 'parse', code, message: 'private field', schema: 'local/path',
+  })).toEqual({ name: 'problem', data: { source: 'bmopf-json', stage: 'parse', code } });
+  expect(safeCode(code + '.PRIVATE')).toBe('other');
+});
+
 test('every collected parser code is declared in the source and engine version is explicit', () => {
   const policy = readFileSync(new URL('../public/analytics-policy.js', import.meta.url), 'utf8');
   const source = ['powerio-core/src/codes.rs', 'powerio-tx/src/diagnostics.rs', 'powerio-dist/src/diagnostics.rs',

@@ -67,16 +67,16 @@ impl AcBusSpecification {
     fn physical(self, network: &BalancedNetwork) -> Self {
         match self {
             Self::Pq { p, q } => Self::Pq {
-                p: crate::physical_power(network, p),
-                q: crate::physical_power(network, q),
+                p: network.physical_power(p),
+                q: network.physical_power(q),
             },
             Self::Pv { p, vm } => Self::Pv {
-                p: crate::physical_power(network, p),
+                p: network.physical_power(p),
                 vm,
             },
             Self::Reference { vm, va } => Self::Reference {
                 vm,
-                va: crate::angle_degrees(network, va),
+                va: network.angle_degrees(va),
             },
             Self::Isolated => Self::Isolated,
         }
@@ -129,12 +129,12 @@ impl DcPfInstance {
             .iter()
             .map(|bus| match bus.kind {
                 BusType::Ref => DcBusSpecification::Reference {
-                    va_degrees: crate::angle_degrees(&network, bus.va),
+                    va_degrees: network.angle_degrees(bus.va),
                 },
                 BusType::Isolated => DcBusSpecification::Isolated,
                 // Every other declared kind states a net injection.
                 _ => DcBusSpecification::NetActivePower {
-                    p_mw: crate::physical_power(&network, net_active_power(&totals, bus.id)),
+                    p_mw: network.physical_power(net_active_power(&totals, bus.id)),
                 },
             })
             .collect();

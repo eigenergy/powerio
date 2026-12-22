@@ -1414,8 +1414,8 @@ fn balanced_layout_and_defaults(
                 LOAD_ACTIVE_POWER
                 | LOAD_REACTIVE_POWER
                 | GENERATOR_ACTIVE_POWER
-                | GENERATOR_REACTIVE_POWER => crate::physical_power(network, *value),
-                BRANCH_PHASE_SHIFT => crate::angle_degrees(network, *value),
+                | GENERATOR_REACTIVE_POWER => network.physical_power(*value),
+                BRANCH_PHASE_SHIFT => network.angle_degrees(*value),
                 _ => *value,
             };
         }

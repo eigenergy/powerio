@@ -318,13 +318,38 @@ pub(crate) fn emit_cim_dist_text(net: &MulticonductorNetwork) -> TextEmission {
         doc.close("Feeder");
     }
 
+    // An explicit center tap is a conductor. Identify its actual earth
+    // connections, including any solid bonds elsewhere on the service.
+    // Transformers that came from the tank form go back to it, grouped
+    // under their PowerTransformer; every other transformer takes the
+    // PowerTransformerEnd form.
+    let tank_codes: Vec<Option<Vec<&'static str>>> = net
+        .transformers()
+        .iter()
+        .map(|xf| tank_phase_codes(&mut doc, xf))
+        .collect();
+    let mut returns: std::collections::HashSet<_> = net
+        .transformers()
+        .iter()
+        .zip(&tank_codes)
+        .filter(|(xf, codes)| codes.is_none() && split_codes(xf).is_some())
+        .map(|(xf, _)| xf.windings[1].bus.to_ascii_lowercase())
+        .collect();
+    super::trace_service_returns(&mut returns, net.lines(), net.switches());
     let mut node_of = std::collections::HashMap::new();
     for bus in net.buses() {
         let id = doc.mrid_of(&bus.extras, "node", &bus.id);
         node_of.insert(bus.id.to_ascii_lowercase(), id.clone());
         doc.named("ConnectivityNode", &id, &bus.id);
         doc.close("ConnectivityNode");
-        bus_losses(&mut doc, bus);
+        let wired = returns.contains(&bus.id.to_ascii_lowercase());
+        if wired && bus.grounded.iter().any(|t| is_neutral(t)) {
+            let ground = det_mrid("ground", &id);
+            doc.named("Ground", &ground, &format!("{}_ground", bus.id));
+            doc.close("Ground");
+            doc.terminal(&ground, 1, &id, Some("N"));
+        }
+        bus_losses(&mut doc, bus, wired);
     }
     let node = |doc: &mut Doc, bus: &str| -> String {
         node_of
@@ -836,14 +861,6 @@ pub(crate) fn emit_cim_dist_text(net: &MulticonductorNetwork) -> TextEmission {
         );
     }
 
-    // Transformers that came from the tank form go back to it, grouped
-    // under their PowerTransformer; every other transformer takes the
-    // PowerTransformerEnd form.
-    let tank_codes: Vec<Option<Vec<&'static str>>> = net
-        .transformers()
-        .iter()
-        .map(|xf| tank_phase_codes(&mut doc, xf))
-        .collect();
     // Each winding's phase clock, the vector group shift the physics
     // stamps (`leadlag` included); a unit whose shift is unknown is refused.
     let clocks: Vec<Option<Vec<f64>>> = net
@@ -936,7 +953,7 @@ pub(crate) fn emit_cim_dist_text(net: &MulticonductorNetwork) -> TextEmission {
             continue;
         }
         let buses: Vec<String> = xf.windings.iter().map(|w| node(&mut doc, &w.bus)).collect();
-        write_end_form(&mut doc, xf, xf_clocks, &buses);
+        write_end_form(&mut doc, net, xf, xf_clocks, &buses);
     }
     catalogs.write(&mut doc);
 
@@ -1054,11 +1071,46 @@ fn write_changer(doc: &mut Doc, what: &str, name: &str, end: &str, number: usize
     doc.close("RatioTapChanger");
 }
 
+/// A split service has one primary coil and two half windings. A CIM
+/// PhaseCode names an unordered set. When the primary pair is reversed
+/// against that order, both secondary clocks move half a turn.
+fn split_codes(xf: &DistTransformer) -> Option<([String; 3], bool)> {
+    if !crate::cim::split_phase_service(xf) {
+        return None;
+    }
+    let [p, a, b] = xf.windings.as_slice() else {
+        return None;
+    };
+    if p.conn != DistWindingConn::Wye
+        || phase_letter(&a.terminal_map[0]) != Some("A")
+        || phase_letter(&b.terminal_map[1]) != Some("B")
+    {
+        return None;
+    }
+    let (code, ordered) = phase_code(&p.terminal_map, false);
+    let code = code?;
+    if !matches!(code.as_str(), "AB" | "BC" | "AC" | "AN" | "BN" | "CN") {
+        return None;
+    }
+    Some(([code, "s1N".into(), "s2N".into()], !ordered))
+}
+
 /// A transformer in the `PowerTransformerEnd` form: one end per winding,
 /// the pair reactance on end 1 (two windings) or as mesh impedances (more),
 /// and the no-load extras as a `TransformerCoreAdmittance` on end 1.
 #[allow(clippy::too_many_lines)] // one object family per block, in output order
-fn write_end_form(doc: &mut Doc, xf: &DistTransformer, clocks: &[f64], buses: &[String]) {
+fn write_end_form(
+    doc: &mut Doc,
+    net: &MulticonductorNetwork,
+    xf: &DistTransformer,
+    clocks: &[f64],
+    buses: &[String],
+) {
+    let split = split_codes(xf);
+    if split.is_none() && crate::cim::split_phase_service(xf) {
+        doc.warn(&C::EMIT_CIM_DIST_VALUE_COLLAPSED, format!(
+            "transformer {}: the center-tap terminal pairs cannot use CIM s1N and s2N. Winding polarity and the common return may change", xf.name));
+    }
     let id = doc.mrid_of(&xf.extras, "xf", &xf.name);
     let what = format!("transformer {}", xf.name);
     doc.named("PowerTransformer", &id, &xf.name);
@@ -1080,12 +1132,15 @@ fn write_end_form(doc: &mut Doc, xf: &DistTransformer, clocks: &[f64], buses: &[
     let mut end_ids = Vec::with_capacity(xf.windings.len());
     for (index, winding) in xf.windings.iter().enumerate() {
         let number = index + 1;
-        let code = doc.ordered_code(
-            &what,
-            &format!("winding {number}"),
-            &winding.terminal_map,
-            false,
-        );
+        let code = match &split {
+            Some((codes, _)) => Some(codes[index].clone()),
+            None => doc.ordered_code(
+                &what,
+                &format!("winding {number}"),
+                &winding.terminal_map,
+                false,
+            ),
+        };
         let terminal = doc.terminal(&id, number, &buses[index], code.as_deref());
         let end = imported_ends
             .get(index)
@@ -1103,6 +1158,7 @@ fn write_end_form(doc: &mut Doc, xf: &DistTransformer, clocks: &[f64], buses: &[
         doc.number(&what, "PowerTransformerEnd.ratedU", winding.v_ref);
         doc.number(&what, "PowerTransformerEnd.ratedS", winding.s_rating);
         let kind = match winding.conn {
+            _ if split.is_some() => "I",
             DistWindingConn::Delta => "D",
             _ if winding.terminal_map.iter().any(|t| is_neutral(t)) => "Yn",
             _ => "Y",
@@ -1111,7 +1167,13 @@ fn write_end_form(doc: &mut Doc, xf: &DistTransformer, clocks: &[f64], buses: &[
             "PowerTransformerEnd.connectionKind",
             &format!("WindingConnection.{kind}"),
         );
-        if state_clocks {
+        if let Some((_, reversed)) = &split {
+            let invert = index != 0 && ((index == 2) != *reversed);
+            doc.integer(
+                "PowerTransformerEnd.phaseAngleClock",
+                if invert { 6 } else { 0 },
+            );
+        } else if state_clocks {
             doc.number(
                 &what,
                 "PowerTransformerEnd.phaseAngleClock",
@@ -1129,7 +1191,19 @@ fn write_end_form(doc: &mut Doc, xf: &DistTransformer, clocks: &[f64], buses: &[
             _ => 0.0,
         };
         doc.number(&what, "PowerTransformerEnd.x", x);
-        write_grounding(doc, &what, winding);
+        if split.is_some() && winding.r_neutral.is_none() && winding.x_neutral.is_none() {
+            let bonded = winding.terminal_map.iter().any(|t| is_neutral(t))
+                && net
+                    .bus(&winding.bus)
+                    .is_some_and(|b| b.grounded.iter().any(|t| is_neutral(t)));
+            doc.boolean("TransformerEnd.grounded", bonded);
+            if bonded {
+                doc.number(&what, "TransformerEnd.rground", 0.0);
+                doc.number(&what, "TransformerEnd.xground", 0.0);
+            }
+        } else {
+            write_grounding(doc, &what, winding);
+        }
         doc.close("PowerTransformerEnd");
         doc.unnamed_conductors(&what, &format!("winding {number}"), &winding.terminal_map);
         write_tap(doc, &what, &xf.name, &end, number, winding.tap);
@@ -1713,7 +1787,7 @@ fn write_phase_impedance(
 
 /// What a bus states that a CIM connectivity node cannot: voltage bounds, a
 /// location, grounding other than the implied neutral, and extras.
-fn bus_losses(doc: &mut Doc, bus: &DistBus) {
+fn bus_losses(doc: &mut Doc, bus: &DistBus, wired: bool) {
     let bounds = bus.v_min.is_some()
         || bus.v_max.is_some()
         || bus.v_min_phase.is_some()
@@ -1748,7 +1822,7 @@ fn bus_losses(doc: &mut Doc, bus: &DistBus) {
     // A reader grounds the neutral terminal and nothing else.
     let implied: Vec<&String> = bus.terminals.iter().filter(|t| is_neutral(t)).collect();
     let grounded: Vec<&String> = bus.grounded.iter().collect();
-    if grounded != implied {
+    if grounded != implied && (!wired || grounded.iter().any(|t| !is_neutral(t))) {
         doc.warn(
             &C::EMIT_CIM_DIST_VALUE_COLLAPSED,
             format!(
@@ -1852,7 +1926,7 @@ fn sequence_impedance(source: &VoltageSource) -> Option<(f64, f64, f64, f64)> {
 /// The sequence values a CIM read stated, while the `rs`/`xs` matrices are
 /// still exactly the ones it built from them.
 #[allow(clippy::float_cmp)] // the matrices must be the reader's own, bit for bit
-fn stated_sequence(source: &VoltageSource) -> Option<(f64, f64, f64, f64)> {
+pub(crate) fn stated_sequence(source: &VoltageSource) -> Option<(f64, f64, f64, f64)> {
     let stated = source.extras.get("cim_sequence_impedance")?;
     let value = |key: &str| stated.get(key).and_then(serde_json::Value::as_f64);
     let (r1, x1, r0, x0) = (value("r")?, value("x")?, value("r0")?, value("x0")?);

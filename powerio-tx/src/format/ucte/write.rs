@@ -115,7 +115,8 @@ struct Losses {
 /// A bus whose name is a UCTE node code keeps it. Any other bus gets
 /// `<country><spot><level><busbar>`: the country letter of its area's ISO
 /// code when the area name is one, else the area number's entry in the UCTE
-/// country table in ISO order; the bus id in base 36 as the five character
+/// country table in ISO order (substituting an unused code for '4' when
+/// possible); the bus id in base 36 as the five character
 /// spot; the voltage level digit nearest its base kV (level 1, 380 kV, for a
 /// bus whose base kV is not stated); and busbar `1`, bumped on a collision.
 fn assign_node_codes(net: &BalancedNetwork, losses: &mut Losses) -> Result<Vec<NodeCode>> {
@@ -162,16 +163,40 @@ fn assign_node_codes(net: &BalancedNetwork, losses: &mut Losses) -> Result<Vec<N
             codes.push(None);
         }
     }
+    // Preserve every stated code and all unambiguous generated ones.
+    // Prefix '4' means RU in the reference UCTE reader, but the 1.17
+    // PyPowSyBl importer interprets it as IE and rejects the network.
+    // Use spare prefixes in area number order, independent of bus order.
+    // If all are taken, keep the original code to avoid merging two areas.
+    let stated = |area| area_iso.get(&area).and_then(|iso| country_letter(iso));
+    let numeric = |area: usize| fallback[(area.max(1) - 1) % fallback.len()];
+    let mut replacements = std::collections::BTreeMap::new();
+    let mut reserved = BTreeSet::new();
+    for (bus, code) in net.buses().iter().zip(&codes) {
+        if let Some(letter) = code.map(NodeCode::country).or_else(|| stated(bus.area)) {
+            reserved.insert(letter);
+        } else if numeric(bus.area) == '4' {
+            replacements.insert(bus.area, '4');
+        } else {
+            reserved.insert(numeric(bus.area));
+        }
+    }
+    let mut available = fallback
+        .iter()
+        .copied()
+        .filter(|c| *c != '4' && !reserved.contains(c));
+    for letter in replacements.values_mut() {
+        *letter = available.next().unwrap_or('4');
+    }
     let mut assigned = Vec::with_capacity(net.buses().len());
     for (bus, code) in net.buses().iter().zip(codes) {
         if let Some(code) = code {
             assigned.push(code);
             continue;
         }
-        let letter = area_iso
-            .get(&bus.area)
-            .and_then(|iso| country_letter(iso))
-            .unwrap_or_else(|| fallback[(bus.area.max(1) - 1) % fallback.len()]);
+        let letter = stated(bus.area)
+            .or_else(|| replacements.get(&bus.area).copied())
+            .unwrap_or_else(|| numeric(bus.area));
         assigned.push(derive_node_code(bus, letter, &mut used, losses)?);
     }
     Ok(assigned)
@@ -1143,7 +1168,7 @@ fn report_losses(net: &BalancedNetwork, losses: &Losses, warnings: &mut Diagnost
         warnings.push(
             &F.value_substituted,
             format!(
-                "{} bus name(s) are not UCTE node codes; each was given <country letter of the area's ISO name, else the area number's UCTE country in ISO order><bus id in base 36, five characters><voltage level digit><busbar 1, bumped on collision>: {}",
+                "{} bus name(s) are not UCTE node codes; each was given <country letter of the area's ISO name, else the area number's UCTE country in ISO order, replacing ambiguous prefix 4 when a spare code is available><bus id in base 36, five characters><voltage level digit><busbar 1, bumped on collision>: {}",
                 losses.derived_codes.len(),
                 sample(&losses.derived_codes)
             ),

@@ -1345,6 +1345,145 @@ mod tests {
         );
     }
 
+    fn two_ac_islands() -> BalancedNetwork {
+        let mut net = network();
+        net.buses_mut().extend([
+            Bus::new(BusId(30), BusType::Ref, 230.0),
+            Bus::new(BusId(40), BusType::Pq, 230.0),
+        ]);
+        net.generators_mut().push(Generator::new(BusId(30)));
+        let mut tie = Branch::new(BusId(2), BusId(30), 0.01, 0.1);
+        tie.in_service = false;
+        net.branches_mut()
+            .extend([tie, Branch::new(BusId(30), BusId(40), 0.01, 0.1)]);
+        net.assign_missing_component_ids();
+        net
+    }
+
+    #[test]
+    fn sv_islands_keep_each_angle_reference_on_its_own_ac_component() {
+        for version in [CgmesVersion::V2_4_15, CgmesVersion::V3_0] {
+            let mut net = two_ac_islands();
+            net.hvdc_mut().push(Hvdc::new(BusId(1), BusId(30)));
+            let output = write::write_cgmes(&net, version).unwrap();
+            let sv = output
+                .files
+                .iter()
+                .find(|(name, _)| name.ends_with("_SV.xml"))
+                .unwrap();
+            assert_eq!(sv.1.matches("<cim:TopologicalIsland ").count(), 2);
+            for island in sv.1.split("<cim:TopologicalIsland ").skip(1) {
+                let (island, _) = island.split_once("</cim:TopologicalIsland>").unwrap();
+                assert_eq!(
+                    island
+                        .matches("TopologicalIsland.TopologicalNodes ")
+                        .count(),
+                    2
+                );
+                let (_, suffix) = island
+                    .split_once("AngleRefTopologicalNode rdf:resource=")
+                    .unwrap();
+                let reference = suffix.split_once("/>").unwrap().0;
+                assert!(island.contains(&format!("TopologicalNodes rdf:resource={reference}")));
+            }
+            let result = read::read_cgmes_documents(output.files, Some("islands")).unwrap();
+            let view = crate::IndexedNetwork::new(&result.network);
+            assert_eq!(view.calc_island_count(), 2);
+            assert_eq!(view.reference_bus_indices().len(), 2);
+            view.check_reference_coverage().unwrap();
+        }
+    }
+
+    #[test]
+    fn each_sv_island_reference_survives_without_any_machine_priority() {
+        let mut net = two_ac_islands();
+        net.generators_mut().clear();
+        let output = write::write_cgmes(&net, CgmesVersion::V3_0).unwrap();
+        let restored = read::read_cgmes_documents(output.files, Some("explicit")).unwrap();
+        assert_eq!(restored.network.generators().len(), 0);
+        let view = crate::IndexedNetwork::new(&restored.network);
+        assert_eq!(view.reference_bus_indices().len(), 2);
+        view.check_reference_coverage().unwrap();
+    }
+
+    #[test]
+    fn each_island_falls_back_only_to_its_own_live_machine_without_sv() {
+        let mut net = two_ac_islands();
+        let mut offline = Generator::new(BusId(40));
+        offline.in_service = false;
+        offline.mbase = 10_000.0;
+        net.generators_mut().push(offline);
+        net.assign_missing_component_ids();
+        let mut output = write::write_cgmes(&net, CgmesVersion::V3_0).unwrap();
+        output.files.retain(|(name, _)| !name.ends_with("_SV.xml"));
+        let restored = read::read_cgmes_documents(output.files, Some("no-sv")).unwrap();
+        assert_eq!(
+            restored
+                .warnings
+                .iter()
+                .filter(|w| w.contains("no stated angle reference"))
+                .count(),
+            2
+        );
+        let partition = restored.network.calc_islands();
+        assert_eq!(partition.islands.len(), 2);
+        for island in &partition.islands {
+            assert_eq!(island.generators.len(), 1);
+            assert_eq!(
+                island.references,
+                [restored.network.generators()[island.generators[0]].bus]
+            );
+        }
+    }
+
+    #[test]
+    fn sv_islands_diagnose_competing_and_missing_references() {
+        let mut net = two_ac_islands();
+        net.branches_mut()[1].in_service = true;
+        let output = write::write_cgmes(&net, CgmesVersion::V3_0).unwrap();
+        let xml = output
+            .files
+            .iter()
+            .find(|(name, _)| name.ends_with("_SV.xml"))
+            .unwrap();
+        assert_eq!(xml.1.matches("<cim:TopologicalIsland ").count(), 1);
+        assert_eq!(
+            xml.1
+                .matches("TopologicalIsland.AngleRefTopologicalNode ")
+                .count(),
+            1
+        );
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|w| w.contains("2 angle references"))
+        );
+        net.branches_mut()[1].in_service = false;
+        net.buses_mut()[2].kind = BusType::Pq;
+        net.generators_mut()[1].in_service = false;
+        let output = write::write_cgmes(&net, CgmesVersion::V3_0).unwrap();
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|w| w.contains("no angle reference"))
+        );
+        let result = read::read_cgmes_documents(output.files, Some("partial")).unwrap();
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("no angle reference"))
+        );
+        assert_eq!(
+            crate::IndexedNetwork::new(&result.network)
+                .reference_bus_indices()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn simple_hvdc_reports_the_missing_physical_cgmes_data() {
         let mut network = detailed_network();
