@@ -2913,11 +2913,14 @@ fn convert_balanced_module(
                 "`--to pypsa-csv` writes a directory and cannot write to stdout"
             );
         }
-        let result = powerio_tx::__emit_pypsa_csv_with_options(
-            module,
-            &options,
-            powerio_core::Destination::path(output),
-        )
+        let target = powerio_core::Destination::path(output);
+        let result = if options.is_default() {
+            // The facade can replay an unchanged source directory. A merged
+            // or restored network has no such source and runs the writer.
+            powerio::emit(module, to.name(), target)
+        } else {
+            powerio_tx::__emit_pypsa_csv_with_options(module, &options, target)
+        }
         .with_context(|| format!("emitting PyPSA CSV folder {}", output.display()))?;
         return finish_path_emission(module.diagnostics(), &result, output, destination.id_map);
     }
