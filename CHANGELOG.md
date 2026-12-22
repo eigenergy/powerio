@@ -34,6 +34,9 @@
   neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
   separate from emergency limits (#835).
 
+- OpenDSS export writes a balanced, grounded CIM source with its sequence
+  impedance and folds a generated RAVENS impedance branch exactly once (#797).
+
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
