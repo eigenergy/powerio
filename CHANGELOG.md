@@ -19,6 +19,9 @@
 - The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
   windings have different phase counts, as BMOPFTools does.
 
+- A cached balanced index now rebuilds its bus order, load, shunt and HVDC
+  totals after the network changes (#1038).
+
 - XIIDM and JIIDM export add voltage levels for buses missing from a partial
   substation hierarchy, keeping their generators and branches connected (#837).
 
