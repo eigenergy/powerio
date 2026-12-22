@@ -5833,17 +5833,17 @@ mod tests {
         use super::{
             BuildOptions, IndexedNetwork, Scheme, calc_admittance_matrix, calc_bprime_matrix,
         };
+        // The original case has a zero-impedance second star leg. This
+        // comparison needs all three windings to have a finite admittance.
+        let finite_three_winding = include_str!("../../tests/data/psse/case3_3w_v33.raw")
+            .replace("3.00000E-1, 100.00", "2.50000E-1, 100.00");
         for (bytes, name, format) in [
             (
                 include_bytes!("../../tests/data/case14.m").as_slice(),
                 "case.m",
                 "matpower",
             ),
-            (
-                include_bytes!("../../tests/data/psse/case3_3w_v33.raw").as_slice(),
-                "case.raw",
-                "psse",
-            ),
+            (finite_three_winding.as_bytes(), "case.raw", "psse"),
         ] {
             let network = balanced_handle(bytes, name, format);
             assert!(network.core.get().is_none());

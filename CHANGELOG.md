@@ -74,6 +74,9 @@
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).
 
+- Three-winding star expansion treats roundoff from a cancelling pairwise
+  sum as zero, so AC and DC operators diagnose a zero winding impedance (#1053).
+
 - Scenario lookup follows whole-entry edits and reordering. IR writing rejects
   duplicate IDs, invalid probabilities and mismatched nested series (#1025).
 

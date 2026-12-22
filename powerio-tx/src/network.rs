@@ -3815,16 +3815,38 @@ impl Transformer3W {
         self.magnetizing_connection != native && (self.mag_g != 0.0 || self.mag_b != 0.0)
     }
 
+    // (a + b - c) / 2 for a single component of a star leg. Subtract
+    // exactly matching terms first to preserve a small third input. A
+    // residual at the rounding scale of a cancelling sum (e.g. 0.1 + 0.2
+    // minus 0.3) cannot define an invertible series impedance. This is
+    // relative to the inputs, never an absolute impedance cutoff.
+    #[allow(clippy::float_cmp)] // Only exact equality permits cancelling terms before addition.
+    fn star_component(a: f64, b: f64, c: f64) -> f64 {
+        if a == c && a.is_finite() {
+            return b * 0.5;
+        }
+        if b == c && b.is_finite() {
+            return a * 0.5;
+        }
+        let sum = a + b;
+        let delta = sum - c;
+        if a != 0.0 && b != 0.0 && sum.is_finite() && delta.abs() <= f64::EPSILON * sum.abs() {
+            return 0.0;
+        }
+        delta * 0.5
+    }
+
     /// The per-winding star impedances `(r, x)` — winding *k* to the star point —
     /// from the pairwise values, per unit on the system base.
     ///
     /// Standard pairwise→star conversion: `z1 = (z12 + z31 - z23) / 2`, and so on.
     /// Because the impedances are already on a common base, the split is linear in
-    /// `r` and `x` separately.
+    /// `r` and `x` separately. A cancelling sum within one relative
+    /// machine epsilon of the subtracted term gives a zero component.
     #[must_use]
     pub fn calc_star_impedances(&self) -> [(f64, f64); 3] {
         let [z12, z23, z31] = self.z;
-        let half = |a: f64, b: f64, c: f64| (a + b - c) / 2.0;
+        let half = Self::star_component;
         [
             (half(z12.r, z31.r, z23.r), half(z12.x, z31.x, z23.x)),
             (half(z12.r, z23.r, z31.r), half(z12.x, z23.x, z31.x)),
@@ -4080,8 +4102,9 @@ impl Transformer3W {
             if let Some(z) = nominal {
                 // Star leg k from the pairwise nominal: (Z_ka + Z_kb - Z_ab) / 2.
                 let (a, b, c) = [(0, 2, 1), (0, 1, 2), (1, 2, 0)][k];
-                let leg: [f64; 2] =
-                    std::array::from_fn(|part| (z[a][part] + z[b][part] - z[c][part]) / 2.0);
+                let leg: [f64; 2] = std::array::from_fn(|part| {
+                    Self::star_component(z[a][part], z[b][part], z[c][part])
+                });
                 branch.extras.insert(
                     IMPEDANCE_CORRECTION_NOMINAL_EXTRA.into(),
                     serde_json::json!(leg),
@@ -6570,6 +6593,29 @@ mod tests {
         close(x2, 0.0);
         close(r3, 0.02);
         close(x3, 0.20);
+    }
+
+    #[test]
+    fn pairwise_cancellation_is_scale_relative_and_keeps_a_resolvable_leg() {
+        let mut t = transformer_3w();
+        for scale in [1.0, 1e-20, 1e9] {
+            for (i, z) in t.z.iter_mut().enumerate() {
+                z.r = [0.01, 0.02, 0.03][i] * scale;
+                z.x = [0.1, 0.2, 0.3][i] * scale;
+            }
+            let legs = t.calc_star_impedances();
+            assert_eq!(legs[1], (0.0, 0.0));
+            assert!((legs[0].1 / scale - 0.1).abs() < 1e-14);
+            t.z[2].r -= 1e-14 * scale;
+            t.z[2].x -= 1e-13 * scale;
+            let finite = t.calc_star_impedances()[1];
+            assert!(finite.0 > 4e-15 * scale && finite.1 > 4e-14 * scale);
+        }
+        // Equal pairwise values cancel each other, leaving the third input.
+        t.z[0].x = 1e-22;
+        t.z[1].x = 1.0;
+        t.z[2].x = 1.0;
+        assert_eq!(t.calc_star_impedances()[1].1.to_bits(), 5e-23_f64.to_bits());
     }
 
     #[test]
