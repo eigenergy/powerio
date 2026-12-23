@@ -1,5 +1,5 @@
 //! Runtime-generated PowerSystems fixtures exercise independent serialization.
-use powerio::{PioValue, Source, parse};
+use powerio::{Destination, EmittedOutput, PioValue, Source, parse};
 use powerio_matrix::{BuildOptions, IndexedNetwork, calc_admittance_matrix};
 
 #[test]
@@ -36,11 +36,6 @@ fn powersystems_serialized_networks_keep_admittance_and_dispatch() {
         assert_eq!(actual.buses().len(), expected.buses().len());
         compare_ybus(actual, &input.join(format!("{case}.ybus.json")));
         compare_costs(actual, &input.join(format!("{case}.costs.json")));
-        let exported = input.join(format!("{case}.export-ybus.json"));
-        if exported.exists() {
-            compare_ybus(expected, &exported);
-            compare_costs(expected, &input.join(format!("{case}.export-costs.json")));
-        }
         for bus in expected.buses() {
             let a: f64 = actual
                 .generators()
@@ -69,7 +64,55 @@ fn powersystems_serialized_networks_keep_admittance_and_dispatch() {
                 .sum();
             assert!((a - e).abs() < 1e-8, "{case}: load on {:?}", bus.id);
         }
+        let exported = input.join(format!("{case}.export-ybus.json"));
+        if exported.exists() {
+            compare_ybus(expected, &exported);
+            compare_costs(expected, &input.join(format!("{case}.export-costs.json")));
+            compare_edited_native(native, &input, case);
+        }
     }
+}
+
+fn compare_edited_native(
+    mut edited: powerio::PioModule<PioValue>,
+    input: &std::path::Path,
+    case: &str,
+) {
+    // Force a fresh native write with Julia's original cost curves.
+    // An unchanged module would only exercise retained byte replay.
+    let PioValue::BalancedNetwork(net) = edited.value_mut() else {
+        unreachable!()
+    };
+    let bus = net.loads()[0].bus;
+    let demand = |n: &powerio::BalancedNetwork| {
+        n.loads()
+            .iter()
+            .filter(|l| l.bus == bus)
+            .map(|l| l.p)
+            .sum::<f64>()
+    };
+    let expected_mw = demand(net) + 17.0;
+    net.loads_mut()[0].p += 17.0;
+    let result = powerio::emit(
+        &edited,
+        "powersystems-json",
+        Destination::memory("edited.json").unwrap(),
+    )
+    .unwrap();
+    let EmittedOutput::Memory { artifacts } = result.into_output() else {
+        unreachable!()
+    };
+    let back =
+        parse(Source::from_memory("edited.json", artifacts[0].bytes().to_vec()).unwrap()).unwrap();
+    let PioValue::BalancedNetwork(net) = back.value() else {
+        panic!("expected balanced PowerSystems network");
+    };
+    assert!(
+        (demand(net) - expected_mw).abs() < 1e-8,
+        "{case}: edited load at {bus:?}"
+    );
+    compare_ybus(net, &input.join(format!("{case}.ybus.json")));
+    compare_costs(net, &input.join(format!("{case}.costs.json")));
 }
 
 fn compare_ybus(net: &powerio::BalancedNetwork, path: &std::path::Path) {
