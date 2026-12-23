@@ -187,6 +187,27 @@ def test_preferred_balanced_names_and_complete_tables():
         assert len(rows) == getattr(net, count)
 
 
+def test_hvdc_terminal_signs_across_storage_and_fresh_output():
+    source = DATA / "hvdc" / "terminal_powers.m"
+    module = powerio.parse(source)
+    assert powerio.emit(module, "matpower").text == source.read_text()
+    restored = _parse_module(_emit_module(module))
+    for net in (module.value, restored.value):
+        assert [(row["pf"], row["pt"], row["qf"], row["qt"]) for row in net.hvdc] == [
+            (-97, -100, -11, 6),
+            (50, 47, 3, -8),
+            (15, 12, 4, 2),
+        ]
+        assert [row["in_service"] for row in net.hvdc] == [True, True, False]
+    fresh = json.loads(powerio.emit(restored, "powermodels-json").text)
+    assert fresh["per_unit"] is True
+    row = fresh["dcline"]["1"]
+    assert (row["f_bus"], row["t_bus"]) == (30, 4)
+    assert [row[k] for k in ("pf", "pt", "qf", "qt")] == pytest.approx(
+        [-0.97, 1, 0.11, -0.06]
+    )
+
+
 def test_hvdc_table_preserves_nonfinite_limits_and_independent_rows():
     module = powerio.parse(DATA / "t_case9_dcline.m")
     stored = json.loads(_emit_module(module))

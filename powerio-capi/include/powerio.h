@@ -1900,7 +1900,12 @@ typedef struct {
 } PioBalancedHvdcConverterView;
 
 /**
- * One balanced two terminal HVDC line.
+ * One balanced two terminal HVDC line in the stored MATPOWER signs.
+ *
+ * From active power is positive into the link. To active power and both
+ * reactive powers are positive into their buses. To obtain the powers
+ * drawn from each bus, use (from_active, -from_reactive) and
+ * (-to_active, -to_reactive). The active loss is from_active - to_active.
  */
 typedef struct {
     PioStringView component_id;
