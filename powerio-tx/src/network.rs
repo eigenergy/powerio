@@ -3994,6 +3994,10 @@ impl Transformer3W {
     pub fn set_winding_rating_sets(&mut self, winding: usize, rating_sets: Vec<BranchRatingSet>) {
         let mut sets = self.stored_winding_rating_sets();
         sets[winding] = rating_sets;
+        self.store_winding_rating_sets(&sets);
+    }
+
+    pub(crate) fn store_winding_rating_sets(&mut self, sets: &[Vec<BranchRatingSet>; 3]) {
         if sets.iter().all(Vec::is_empty) {
             self.extras.remove(WINDING_RATING_SETS_EXTRA);
         } else {
@@ -4017,7 +4021,7 @@ impl Transformer3W {
         })
     }
 
-    fn stored_winding_rating_sets(&self) -> [Vec<BranchRatingSet>; 3] {
+    pub(crate) fn stored_winding_rating_sets(&self) -> [Vec<BranchRatingSet>; 3] {
         self.decode_winding_rating_sets()
             .and_then(std::result::Result::ok)
             .unwrap_or_default()
@@ -4180,9 +4184,13 @@ impl Transformer3W {
         let independent = self.extras.get("psse_zcod").and_then(Value::as_i64) != Some(1);
         let pairwise = self.z.map(|z| [z.r, z.x]);
         let nominal = current_correction_nominal::<[[f64; 2]; 3]>(&self.extras, &pairwise);
-        for (k, branch) in branches.iter_mut().enumerate() {
+        for (k, (branch, ratings)) in branches
+            .iter_mut()
+            .zip(self.stored_winding_rating_sets())
+            .enumerate()
+        {
             branch.in_service &= windings_in_service[k];
-            branch.rating_sets = self.winding_rating_sets(k);
+            branch.rating_sets = ratings;
             let Some(correction) = self.winding_impedance_correction(k).filter(|_| independent)
             else {
                 continue;
@@ -6725,6 +6733,40 @@ mod tests {
         }
         close(branches[2].r, 0.02);
         close(branches[2].x, 0.20);
+    }
+
+    #[test]
+    fn winding_rating_sets_keep_each_side_and_the_archived_layout() {
+        let mut unit = transformer_3w();
+        let sets = [
+            vec![BranchRatingSet::new("summer", 0.0)],
+            vec![
+                BranchRatingSet::new("emergency", 75.0),
+                BranchRatingSet::new("spare", f64::INFINITY),
+            ],
+            vec![],
+        ];
+        for (i, ratings) in sets.iter().enumerate() {
+            unit.set_winding_rating_sets(i, ratings.clone());
+        }
+        // Pin the 0.12 extension independently of both setter paths.
+        let stored = serde_json::json!([
+            [{"name": "summer", "rate_mva": 0.0}],
+            [
+                {"name": "emergency", "rate_mva": 75.0},
+                {"name": "spare", "rate_mva": "Infinity"}
+            ],
+            []
+        ]);
+        assert_eq!(unit.extras["winding_rating_sets"], stored);
+        unit.extras.remove("winding_rating_sets");
+        unit.store_winding_rating_sets(&sets);
+        assert_eq!(unit.extras["winding_rating_sets"], stored);
+        assert_eq!(unit.stored_winding_rating_sets(), sets);
+        let (_, expanded) = unit.to_star_expansion(BusId(99));
+        assert_eq!(expanded.map(|branch| branch.rating_sets), sets);
+        unit.store_winding_rating_sets(&Default::default());
+        assert!(!unit.extras.contains_key(WINDING_RATING_SETS_EXTRA));
     }
 
     #[test]

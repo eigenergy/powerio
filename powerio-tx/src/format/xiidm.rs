@@ -6306,11 +6306,7 @@ fn read_three_winding_transformer(
     if connected == 2 {
         transformer.set_winding_in_service(std::array::from_fn(|side| terminals[side].1.connected));
     }
-    for (side, rating_sets) in winding_rating_sets.into_iter().enumerate() {
-        if !rating_sets.is_empty() {
-            transformer.set_winding_rating_sets(side, rating_sets);
-        }
-    }
+    transformer.store_winding_rating_sets(&winding_rating_sets);
     Ok(transformer)
 }
 

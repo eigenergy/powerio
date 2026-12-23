@@ -6940,6 +6940,7 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
         eq.close("PowerTransformer");
 
         let star_impedances = transformer.calc_star_impedances();
+        let ratings = transformer.stored_winding_rating_sets();
         for (index, winding) in transformer.windings.iter().enumerate() {
             let end_number = index + 1;
             if let Some(control) = &winding.control {
@@ -7158,7 +7159,7 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
                     limit_body.close("CurrentLimit");
                 }
             }
-            for rating_set in transformer.winding_rating_sets(index) {
+            for rating_set in &ratings[index] {
                 w.warnings.push_as(
                     &codes::EMIT_CGMES.rating_set_dropped,
                     format!(

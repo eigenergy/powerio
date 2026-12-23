@@ -1433,6 +1433,7 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
             }
         }
         for (row, transformer) in net.transformers_3w().iter().enumerate() {
+            let ratings = transformer.stored_winding_rating_sets();
             for (side, winding) in transformer.windings.iter().enumerate() {
                 let identity = || {
                     format!(
@@ -1449,7 +1450,7 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
                 ] {
                     warn(&identity, field, limit);
                 }
-                for rating in transformer.winding_rating_sets(side) {
+                for rating in &ratings[side] {
                     warn(&identity, &rating.name, rating.rate_mva);
                 }
             }
@@ -2322,8 +2323,12 @@ pub(super) fn warn_winding_rating_sets(
 ) {
     for transformer in net.transformers_3w() {
         let [i, j, k] = transformer.windings.each_ref().map(|winding| winding.bus);
-        for index in 0..3 {
-            for rating in transformer.winding_rating_sets(index) {
+        for (index, sets) in transformer
+            .stored_winding_rating_sets()
+            .into_iter()
+            .enumerate()
+        {
+            for rating in sets {
                 warnings.push(
                     &family.rating_set_dropped,
                     format!(

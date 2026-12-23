@@ -1477,7 +1477,12 @@ pub(super) fn write_document(
     let transformers_with_rating_sets = net
         .transformers_3w()
         .iter()
-        .filter(|transformer| (0..3).any(|i| !transformer.winding_rating_sets(i).is_empty()))
+        .filter(|transformer| {
+            transformer
+                .stored_winding_rating_sets()
+                .iter()
+                .any(|sets| !sets.is_empty())
+        })
         .count();
     if transformers_with_rating_sets > 0 {
         warnings.push(
