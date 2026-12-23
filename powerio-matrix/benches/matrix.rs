@@ -14,19 +14,24 @@ use powerio_matrix::matrix::{
     calc_weighted_laplacian, ground_at_each,
 };
 use powerio_matrix::pipeline::{MatrixKind, Pipeline, RhsKind};
-use powerio_matrix::{BalancedNetwork, DcOperators, IndexedNetwork};
-use powerio_prob::DcPfInstance;
+use powerio_matrix::{
+    BalancedNetwork, DcOperators, IndexedNetwork, VoltageCoordinates, calc_power_flow_jacobian,
+};
+use powerio_prob::{AcPfInstance, DcPfInstance};
+use std::hint::black_box;
+use std::path::Path;
+
+#[path = "../tests/common/jacobian.rs"]
+mod jacobian;
 
 fn parse_matpower(text: &str) -> Result<BalancedNetwork, powerio_core::Error> {
     let source = powerio_core::Source::from_memory("case.m", text.as_bytes().to_vec())?
         .with_format(powerio_core::FormatId::new("matpower")?);
     powerio_tx::parse(source).map(powerio_core::PioModule::into_value)
 }
-use std::hint::black_box;
-use std::path::Path;
 
 fn fixture(name: &str) -> String {
-    assert!(matches!(name, "case118" | "case2869pegase"));
+    assert!(matches!(name, "case9" | "case118" | "case2869pegase"));
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../tests/data")
         .join(format!("{name}.m"));
@@ -62,6 +67,59 @@ fn bench_matrix_builders(c: &mut Criterion) {
         });
         c.bench_function(&format!("matrix_adjacency_{case}"), |b| {
             b.iter(|| calc_adjacency_matrix(black_box(&view)).unwrap());
+        });
+    }
+}
+
+fn bench_jacobian(c: &mut Criterion) {
+    for case in ["case9", "case118", "case2869pegase"] {
+        let net = network(case);
+        let n = net.buses().len();
+        let mut edited = net.clone();
+        edited.loads_mut()[0].p += 17.0;
+        let original = AcPfInstance::from_network(net).unwrap();
+        let instance = AcPfInstance::from_network(edited).unwrap();
+        let initial = jacobian::operating_point(original.network(), "0");
+        let point = jacobian::operating_point(instance.network(), "1");
+        let polar = VoltageCoordinates::Polar;
+        let mut jac = calc_power_flow_jacobian(&original, &initial, polar).unwrap();
+        // Check a load-only edit from an independent series before timing it.
+        jac.update(&instance, &point).unwrap();
+        let mut fresh = calc_power_flow_jacobian(&instance, &point, polar).unwrap();
+        assert_eq!(jac.matrix(), fresh.matrix());
+
+        let vm = vec![1.01; n];
+        let va = vec![0.12; n];
+        let injection = jac.calc_bus_power_injection(&vm, &va).unwrap();
+        fresh.update_from_voltages(&vm, &va).unwrap();
+        jac.update_from_injection(&injection).unwrap();
+        assert_eq!(jac.matrix(), fresh.matrix());
+
+        c.bench_function(&format!("jacobian_rebuild_{case}"), |b| {
+            b.iter(|| {
+                calc_power_flow_jacobian(black_box(&instance), black_box(&point), polar).unwrap()
+            });
+        });
+        c.bench_function(&format!("jacobian_instance_{case}"), |b| {
+            b.iter(|| {
+                black_box(&mut jac)
+                    .update(black_box(&instance), black_box(&point))
+                    .unwrap();
+            });
+        });
+        c.bench_function(&format!("jacobian_voltages_{case}"), |b| {
+            b.iter(|| {
+                black_box(&mut jac)
+                    .update_from_voltages(black_box(&vm), black_box(&va))
+                    .unwrap();
+            });
+        });
+        c.bench_function(&format!("jacobian_injection_{case}"), |b| {
+            b.iter(|| {
+                black_box(&mut jac)
+                    .update_from_injection(black_box(&injection))
+                    .unwrap();
+            });
         });
     }
 }
@@ -142,6 +200,7 @@ fn bench_pipeline_paths(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_matrix_builders,
+    bench_jacobian,
     bench_dcopf_parts,
     bench_dense_sensitivities,
     bench_pipeline_paths
