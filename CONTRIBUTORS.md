@@ -14,6 +14,10 @@ change in the linked pull request.
   electrical-readiness gate and parser regressions in
   [#494](https://github.com/eigenergy/powerio/pull/494) and
   [#495](https://github.com/eigenergy/powerio/pull/495).
+- [BurhanAbdullah](https://github.com/BurhanAbdullah) identified the need to
+  distinguish [angle references and balancing sources](https://github.com/eigenergy/powerio/issues/713).
+  [#1065](https://github.com/eigenergy/powerio/pull/1065) documents that
+  distinction and reports the PowerSystems projection.
 - [cameronkhanpour](https://github.com/cameronkhanpour) identified Windows
   checkout conversion breaking byte-exact fixture tests
   ([#72](https://github.com/eigenergy/powerio/issues/72), fixed in
@@ -45,6 +49,18 @@ change in the linked pull request.
   preserves an absent emergency rating through that conversion. The
   [delta–delta reproducer and winding mapping](https://github.com/eigenergy/powerio/issues/993)
   led to [preserving three-phase delta–delta transformers in BMOPF](https://github.com/eigenergy/powerio/commit/9c9d9093c4f208597b505f9ae12ed99d64292da1).
+  The [open-switch case](https://github.com/eigenergy/powerio/issues/991)
+  led to [#1017](https://github.com/eigenergy/powerio/pull/1017).
+  The [BMOPFTools comparisons](https://github.com/eigenergy/powerio/issues/1018)
+  led to fixes for [unequal winding phase counts](https://github.com/eigenergy/powerio/pull/1022),
+  [center-tap limits](https://github.com/eigenergy/powerio/pull/1021) and
+  [regulator leakage](https://github.com/eigenergy/powerio/pull/1020).
+  The [voltage unbalance report](https://github.com/eigenergy/powerio/issues/1019)
+  led to [opt-in OPF preparation](https://github.com/eigenergy/powerio/pull/1023).
+  The [disabled device reproducer](https://github.com/eigenergy/powerio/issues/1066)
+  led to [#1084](https://github.com/eigenergy/powerio/pull/1084).
+  The same report reproduced [colliding BMOPF equipment names](https://github.com/eigenergy/powerio/issues/1069),
+  corrected in [#1090](https://github.com/eigenergy/powerio/pull/1090).
 - [jd-foster](https://github.com/jd-foster) reported that the same PSS/E file
   parsed with a lowercase suffix but failed with an uppercase suffix
   ([#97](https://github.com/eigenergy/powerio/issues/97)), leading to

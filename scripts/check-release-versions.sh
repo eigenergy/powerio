@@ -96,6 +96,7 @@ for snapshot, expected_hash in {
     "0.12.5/schema.json": "6f27d17033fcda59241652fef52be4bd8565ee809fbca41dc4d22c22ffc4573e",
     "0.12.6/schema.json": "af061fcc69aef3595a79275951f7996499121d9651bc307fd4abac32c019e99c",
     "0.12.7/schema.json": "1335b167eb5e803db90bb9fa687b99f51bef607ad60f02310cff9470214604d8",
+    "0.12.8/schema.json": "457cf7e3d69a5af6631ed90f66ee8ad8bfe7c33cfc40460aca285bafda5e4394",
     "0.2/schema.json": "39f463f408064fe5e316a6ba57b13d89668949750bbf7691753b2a04f9230aff",
     "0.9/schema.json": "abc3f4bfba169d1fbab7d3cdb12921fa2e0861a5a2de67e9c497b6c67c0ffcdf",
     "1/schema.json": "052d99b03b17afdb0c87999723e6d9fdd783378c1bd28d4a53969b83c578581a",
