@@ -90,7 +90,8 @@ impl PioTimeSeries {
     }
 
     /// Mutably borrow one entry through the collection's copy on write
-    /// storage.
+    /// storage. Keep its structural type. Both scenario construction and
+    /// serialization check the entries against [`Self::element_type`].
     pub fn get_mut(&mut self, index: usize) -> Option<&mut PioValue> {
         self.values.get_mut(index)
     }
@@ -100,6 +101,7 @@ impl PioTimeSeries {
     }
 
     /// Iterate over mutable entries through one copy on write split.
+    /// As with [`Self::get_mut`], keep each entry's structural type.
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (&TimePoint, &mut PioValue)> {
         self.values.iter_mut()
     }
@@ -167,6 +169,14 @@ impl PioScenarioSet {
             ));
         }
         require_element_type(scenarios.iter().map(Scenario::value), &element_type)?;
+        // A time series keeps its original structural name after a mutable
+        // borrow. Check its entries before admitting it to the scenario set.
+        // The supported inner types are networks and operating points only.
+        for scenario in &scenarios {
+            if let PioValue::TimeSeries(series) = scenario.value() {
+                require_element_type(series.iter().map(|(_, v)| v), series.element_type())?;
+            }
+        }
         let values = ScenarioSet::new(scenarios)?;
         Ok(Self {
             type_name: format!("powerio.ScenarioSet<{element_type}>").into_boxed_str(),
@@ -504,6 +514,43 @@ mod tests {
         let value = PioValue::from(small_balanced());
         assert!(matches!(value, PioValue::BalancedNetwork(_)));
         assert_eq!(value.type_name(), "powerio.BalancedNetwork");
+    }
+
+    #[test]
+    fn scenario_construction_checks_the_contents_of_mutated_time_series() {
+        let sample = || {
+            PioTimeSeries::from_values(
+                vec![
+                    TimePoint::new("now", None).unwrap(),
+                    TimePoint::new("then", None).unwrap(),
+                ],
+                vec![small_balanced().into(), small_balanced().into()],
+            )
+            .unwrap()
+        };
+        let build = |second| {
+            PioScenarioSet::from_scenarios(vec![
+                Scenario::new(
+                    powerio_core::ScenarioId::new("base").unwrap(),
+                    None,
+                    PioValue::TimeSeries(sample()),
+                ),
+                Scenario::new(
+                    powerio_core::ScenarioId::new("variant").unwrap(),
+                    None,
+                    PioValue::TimeSeries(second),
+                ),
+            ])
+        };
+        let mut edited = sample();
+        *edited.get_mut(1).unwrap() = small_balanced().into();
+        assert_eq!(build(edited.clone()).unwrap().len(), 2);
+        *edited.get_mut(1).unwrap() = PioValue::TimeSeries(sample());
+        let err = build(edited).expect_err("nested entry has the wrong structural type");
+        assert_eq!(
+            err.diagnostics()[0].code(),
+            "VALIDATE.COLLECTION.ELEMENT_TYPE"
+        );
     }
 
     #[test]

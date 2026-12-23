@@ -110,8 +110,9 @@
 - Three-winding star expansion treats roundoff from a cancelling pairwise
   sum as zero, so AC and DC operators diagnose a zero winding impedance (#1053).
 
-- Scenario lookup follows whole-entry edits and reordering. IR writing rejects
-  duplicate IDs, invalid probabilities and mismatched nested series (#1025).
+- Scenario lookup follows whole-entry edits and reordering. Construction and
+  IR writing check nested time series types. IR writing also checks ID
+  uniqueness and probabilities (#1025).
 
 - Pandapower reverse and zero DC transfers preserve the power flow losses,
   bus order and directional limits. Lossy links report the distinct native
