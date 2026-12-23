@@ -1,0 +1,16 @@
+# This consumer selects its own compatible versions, independently of the
+# PowerIO workspace. A type-identity change must fail cargo check.
+[package]
+name = "public-api-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+powerio-matrix = { path = "../../powerio-matrix", features = ["gridfm"] }
+powerio-tx = { path = "../../powerio-tx" }
+arrow = { version = "60", default-features = false }
+sprs = { version = "0.11", default-features = false }
+num-complex = "0.4"
