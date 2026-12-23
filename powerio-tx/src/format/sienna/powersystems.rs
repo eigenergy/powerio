@@ -771,9 +771,13 @@ pub(in crate::format) fn write(
                 if row.get("ramp_limits").is_none() {
                     row["ramp_limits"] = Value::Null;
                 }
-                if row.get("reactive_power_limits").is_none() {
-                    row["reactive_power_limits"] = Value::Null;
-                }
+            }
+            if matches!(
+                kind.as_str(),
+                "ThermalStandard" | "ThermalMultiStart" | "Source"
+            ) && row.get("reactive_power_limits").is_none()
+            {
+                row["reactive_power_limits"] = Value::Null;
             }
             if let Some(cost) = row.get_mut("operation_cost") {
                 encode_cost(cost)?;
