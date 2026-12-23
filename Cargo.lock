@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "facade-only"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "powerio",
 ]
@@ -2386,7 +2386,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "powerio"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "arrow",
  "bytes",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-archive"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "memchr",
  "powerio-core",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-capi"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "powerio",
  "powerio-core",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-cli"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-core"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "errno",
  "libc",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-dist"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "jsonschema",
  "libc",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-matrix"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "approx 0.7.0",
  "arrow",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-prob"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "powerio-core",
  "powerio-dist",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-py"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "mimalloc",
  "powerio",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-synth"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "powerio-tx",
  "rand 0.10.5",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-tnd"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "num-complex",
  "powerio-archive",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-tx"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "criterion",
  "lexical-core",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-wasm"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "powerio",
  "rusqlite",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-water"
-version = "0.12.7"
+version = "0.12.8"
 dependencies = [
  "powerio-core",
  "schemars",

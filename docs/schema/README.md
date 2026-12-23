@@ -152,6 +152,9 @@ historical identifiers are `pio-package/0.1`, `pio-package/0.2`,
 `pio-ir/<release>/schema.json` under that same root. The documentation site
 serves the archive paths and published identifiers.
 
+IR 0.12.8 clarifies the units of AC power flow specifications on
+normalized networks. The layout and accepted versions stay unchanged.
+
 ## Regenerating the current schema
 
 ```text
@@ -159,11 +162,12 @@ cargo run -p powerio --example generate_schemas --features schema -- docs/schema
 ```
 
 The generator writes the path named by `powerio::IR_SCHEMA_ID`,
-`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.7/schema.json`. It
+`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.8/schema.json`. It
 leaves every other file untouched.
 
 `IR_VERSION` runs ahead of the workspace version between releases, and a
 release's version bump sets it to the release. Set `IR_VERSION` and
 `IR_SCHEMA_ID` to the new release, regenerate, and point `CURRENT_SCHEMA` in
 `powerio/tests/frozen_schemas.rs` and the schema path in
-`powerio/tests/ir_reference.rs` at the new file.
+`powerio/tests/ir_reference.rs` at the new file. Pin its SHA-256 digest in
+`scripts/check-release-versions.sh` with the other snapshots.

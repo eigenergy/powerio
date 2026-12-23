@@ -2,127 +2,145 @@
 
 ## Unreleased
 
-- The `dc_contingency` example prepares independent line outages from a DC
-  power flow instance and PSS/E selections without a solver.
+## 0.12.8
 
-- Offline pandapower generators and external grids no longer set a bus to PV
-  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
-  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
-
-- The multiconductor OPF preparation caps each half winding of a BMOPF
-  `center_tap` transformer at half the unit's `s_rating`, as BMOPFTools does.
-
-- CGMES reads and writes angle references per AC island. Missing and
-  competing references produce diagnostics (#1036).
-
-- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
-  `REF`. Source replay preserves the spelling. Fresh output writes `REF`
-  for an available reference bus (#713).
-
-- A BMOPF regulator's series impedance is the sum of its two stated sides and no
-  longer moves with the tap, as the BMOPF regulator specification states. Results
-  change for regulators off the neutral tap.
-
-- Fresh exchange reports unsupported storage currents and Sienna branch
-  currents. Clearing a storage current removes the original Surge value
-  on a fresh write (#1086).
-
-- Fresh UCTE output avoids the ambiguous country prefix `4` for unnamed
-  areas when a spare code exists. Stated codes stay intact (#1059).
-
-- CLI conversion of an unchanged PyPSA CSV directory preserves every source
-  file. Generator cost options still invoke the modeled writer (#1027).
-
-- Fresh exchange writes of normalized networks restore physical powers and
-  angles. Repeated normalization keeps the units unchanged (#1046).
-
-- PowerModels writes convert branch, switch and storage currents to the
-  output base. Unsupported current projections now report a diagnostic
-  instead of reusing a number in different units (#1040).
-
-- An unavailable PowerModels switch cannot join its buses. Fresh writes
-  include both availability and contact position (#1085).
-
-- OpenDSS parsing preserves a normally open switch when either terminal is
-  fully open and the switch uses the default electrical parameters (#991,
-  Burhan Abdullah in #1017).
-
-- Split-phase service transformers keep both coil directions and the shared
-  neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
-  separate from emergency limits (#835).
-
-- BMOPF export keeps separately named shunt rows when an OpenDSS
-  capacitor and reactor share a name. Generated wye-wye coils also
-  avoid explicit transformer names (#1069).
-
-- OpenDSS export writes a balanced, grounded CIM source with its sequence
-  impedance and folds a generated RAVENS impedance branch exactly once (#797).
-
-- The OpenDSS snapshot honors the final enabled state of devices and
-  controls. Disabled equipment no longer contributes demand, injection,
-  shunt admittance or transformer windings to BMOPF (#1066).
-
-- The multiconductor OPF preparation refuses a BMOPF `n_winding` unit whose
-  windings have different phase counts, as BMOPFTools does.
-
-- `build_mc_ac_opf_preparation_with_unbalance` returns selected voltage
-  unbalance limits alongside the IVR preparation. The existing builder still
-  refuses active caps (#1019, Frederik Geth in #1023).
-
-- A cached balanced index now rebuilds its bus order, load, shunt and HVDC
-  totals after the network changes (#1038).
-
-- C and Julia network views report physical units on normalized inputs.
-  Julia now assembles the same admittance matrix from either unit basis (#1057).
-
-- DC power flow and C bus specifications report MW and degrees for normalized
-  inputs. Typed edits convert powers and phase shifts to the destination
-  units. Rust AC instances expose `physical_specification` (#1048).
-
-- Serializing a DC power flow refuses explicit specifications the stored
-  network cannot reproduce. Retain the AC instance for those cases (#1049).
-
-- XIIDM and JIIDM export add voltage levels for buses missing from a partial
-  substation hierarchy, keeping their generators and branches connected (#837).
-
-- XIIDM and JIIDM element maps identify the emitted bus, line, transformer
-  and generator rows and report missing or ambiguous matches (#954).
-
-- IIDM export preserves PSS/E two-terminal DC losses at the stated transfer,
-  uses LCC stations and reports control approximations or missing data (#1054).
+### Network identity and units
 
 - AC Jacobian refresh rejects a changed bus order, admittance inputs or
   incompatible power injection before changing the cached matrix (#1026).
+- A cached balanced index now rebuilds its bus order, load, shunt and HVDC
+  totals after the network changes (#1038).
+- Scenario lookup follows whole-entry edits and reordering. Construction and
+  IR writing check nested time-series types. IR writing also checks ID
+  uniqueness and probabilities (#1025).
+- IR writing keeps initial-point values with their bus, device or terminal IDs
+  when orders differ. It rejects incompatible identities before writing
+  (#1045).
+- DC power flow serialization refuses explicit specifications that the network
+  cannot reproduce. Store the AC instance to retain its boundary conditions
+  (#1049).
+- Fresh exchange writes of normalized networks restore physical powers and
+  angles. Repeated normalization keeps the units unchanged (#1046).
+- PowerModels converts branch, switch and storage current limits to the output
+  base. Typed fields retain the source units. Unsupported conversions emit a
+  diagnostic (#1040).
+- A shared format check tracks which writers lose a zero thermal limit. Zero
+  still means a zero bound and infinity means unbounded, independently of
+  equipment status (#1106).
+- DC power flow and C bus specifications report MW and degrees for normalized
+  inputs. Typed edits convert powers and phase shifts to the destination
+  units. Rust AC instances expose `physical_specification` (#1048).
+- The editing guide shows how to invalidate retained bytes with `value_mut` or
+  `stage_edit`. Use `map_value` only when the original source still represents
+  the result (#1028).
 
+### Transmission and interchange
+
+- Pandapower reverse and zero DC transfers preserve the power flow losses, bus
+  order and directional limits. Lossy links report the distinct native OPF
+  constraint (#843).
+- Offline pandapower generators and external grids no longer set a bus to PV
+  or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
+  PowerWorld export keeps the AVR setting of disconnected machines (#1039).
+- An unavailable PowerModels switch cannot join its buses. Fresh writes
+  include both availability and contact position (#1085).
+- Fresh exports report unsupported storage current limits and Sienna branch
+  current limits. Surge output respects edits that clear a storage limit
+  (#1086).
+- CGMES reads and writes angle references per AC island. Missing and competing
+  references produce diagnostics (#1036).
+- PowerSystems and Sienna report when `SLACK` maps to the same bus role as
+  `REF`. Source replay preserves the spelling. Fresh output writes `REF` for
+  an available reference bus (#713, Burhan Abdullah in #1065).
+- PowerSystems writes edited native curves with optional inputs and absent
+  import or export offers. A stated zero stays zero (#1101).
+- An explicit PowerSystems `nothing` leaves a source's reactive power
+  unbounded. The omitted field still defaults to zero. Sienna export diagnoses
+  reactive limits that `Source` and `RenewableNonDispatch` cannot represent
+  (#1099).
+- XIIDM and JIIDM export add voltage levels for buses missing from a partial
+  substation hierarchy, keeping their generators and branches connected
+  (#837).
+- XIIDM and JIIDM element maps identify the emitted bus, line, transformer and
+  generator rows and report missing or ambiguous matches (#954).
+- Generator and battery controls in XIIDM and JIIDM share the same target
+  check and retain their signed power limits. Missing targets report one
+  warning per control (#1109).
+- IIDM export preserves PSS/E two-terminal DC losses at the stated transfer,
+  uses LCC stations and reports control approximations or missing data
+  (#1054).
+- Fresh UCTE output avoids the ambiguous country prefix `4` for unnamed areas
+  when a spare code exists. Stated codes stay intact (#1059).
 - PowerModels, pandapower, PSLF, PowerWorld, Surge and PyPSA writers report
-  how many static var compensators they omit (#741). The same writers
-  except PowerModels also report omitted balanced switches (#1083).
+  how many static var compensators they omit (#741). The same writers except
+  PowerModels also report omitted balanced switches (#1083).
+- CLI conversion of an unchanged PyPSA CSV directory preserves every source
+  file. Generator cost options still invoke the modeled writer (#1027).
+- Three-winding star expansion treats roundoff from a cancelling pairwise sum
+  as zero, so AC and DC operators diagnose a zero winding impedance (#1053).
 
+### Distribution and transformer preparation
+
+- A BMOPF regulator uses the sum of its two leakage impedances at fixed and
+  variable taps. This changes results away from the neutral tap (#1018,
+  Frederik Geth in #1020).
+- Each BMOPF `center_tap` secondary is limited to half the unit's `s_rating`,
+  including applicable magnetizing current (#1018, Frederik Geth in #1021).
+- Multiconductor OPF preparation refuses a BMOPF `n_winding` unit with unequal
+  winding phase counts. Parsing remains available (#1018, Frederik Geth in
+  #1022).
+- `build_mc_ac_opf_preparation_with_unbalance` returns selected voltage
+  unbalance limits alongside the IVR preparation. The existing builder still
+  refuses active caps (#1019, Frederik Geth in #1023).
+- The OpenDSS snapshot honors the final enabled state of devices and controls.
+  Disabled equipment no longer contributes demand, injection, shunt admittance
+  or transformer windings to BMOPF (#1066).
+- OpenDSS parsing preserves a normally open switch when either terminal is
+  fully open and the switch uses the default electrical parameters (#991,
+  Burhan Abdullah in #1017).
+- Split-phase service transformers keep both coil directions and the shared
+  neutral through CIM and MG-RAVENS. PMD Math keeps winding nameplates
+  separate from emergency limits (#835).
 - BMOPF export splits a two-phase OpenDSS delta load into its two adjacent
   coils. It reports the split and refuses an incomplete equivalent (#778).
-
-- OpenDSS export writes exponential load exponents from BMOPF as model 4
-  and reports the voltage band limits (#1062).
-
+- OpenDSS export writes a balanced, grounded CIM source with its sequence
+  impedance and folds a generated RAVENS impedance branch exactly once (#797).
+- OpenDSS export writes exponential load exponents from BMOPF as model 4 and
+  reports the voltage band limits (#1062, jay23606 in #1064).
 - OpenDSS output preserves edits to both active and reactive demand when a
   retained power factor disagrees with the new load (#1063).
+- BMOPF export keeps separately named shunt rows when an OpenDSS capacitor and
+  reactor share a name. Generated wye-wye coils also avoid explicit
+  transformer names (#1069).
 
+### Bindings, documentation and validation
+
+- C and Julia network views convert powers and angles back to physical units
+  on normalized inputs. Julia now assembles the same admittance matrix from
+  either unit basis (#1057).
 - `pio_balanced_network_expand_transformers_3w` exposes the analysis network
   with star buses and per-winding states for AC matrix assembly (#1051).
-
-- Three-winding star expansion treats roundoff from a cancelling pairwise
-  sum as zero, so AC and DC operators diagnose a zero winding impedance (#1053).
-
-- Scenario lookup follows whole-entry edits and reordering. Construction and
-  IR writing check nested time series types. IR writing also checks ID
-  uniqueness and probabilities (#1025).
-
-- Pandapower reverse and zero DC transfers preserve the power flow losses,
-  bus order and directional limits. Lossy links report the distinct native
-  OPF constraint (#843).
-
-- IR writing keeps initial-point values with their bus, device or terminal IDs
-  when orders differ. It rejects incompatible identities before writing (#1045).
+- The conversion scorecard distinguishes source replay, fresh writes,
+  independent electrical checks and known losses. It checks the new IIDM
+  comparisons, isolates slack participation in Surge and pairs the IEEE 13-bus
+  PMD solve with the 0.12.7 write (#957, #1073).
+- The getting-started guide runs the same case in Rust, Python and Julia. The
+  format catalog matches the public API and the architecture guide checks
+  required and optional dependencies against Cargo (#958). Standalone GridFM
+  GraphKit datasets use consecutive scenario IDs starting at zero. The CLI
+  help and matrix guide explain the requirement (#1077, #1112).
+- The web converter classifies the legacy BMOPF diagnostic in opt-in
+  statistics and waits for ZIP discovery before testing queued exports (#1035,
+  #1041).
+- PowerSystems and Sienna fresh writes use less memory by copying only the
+  retained fields and moving native records into the output (#848, #1110,
+  #1111, #1113). Measure parse, retention, IR and fresh writes with
+  `--sienna-retention` (#824, #1107).
+- The `dc_contingency` example prepares independent DC line outages from one
+  case and PSS/E selections. It retains duplicate names by position,
+  distinguishes unresolved actions and keeps solving downstream (#1105).
+- The matrix benchmarks compare AC Jacobian assembly with checked network,
+  voltage and injection updates on the same operating point (#1076, #1114).
 
 ## 0.12.7
 
