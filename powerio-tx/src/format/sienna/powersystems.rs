@@ -156,6 +156,11 @@ fn decode_curve(v: &mut Value) {
     }
     if let Some(o) = v.as_object_mut() {
         o.remove("__metadata__");
+        // Native value curves default input_at_zero to nothing.
+        // Keep an explicit zero or other stated value.
+        if key == "curve_type" && o.get("input_at_zero").is_some_and(Value::is_null) {
+            o.remove("input_at_zero");
+        }
         for value in o.values_mut() {
             decode_curve(value);
         }
@@ -205,6 +210,10 @@ fn encode_curve(v: &mut Value) {
         metadata(v, kind, "InfrastructureSystems");
     }
 }
+// PowerSystems serializes missing import and export offers as nothing.
+// Omit the optional fields while the shared writer checks all numbers.
+const OFFERS: [&str; 2] = ["import_offer_curves", "export_offer_curves"];
+
 fn decode_cost(v: &mut Value) -> Result<()> {
     let kind = type_name(v)?.to_owned();
     let tag = match kind.as_str() {
@@ -212,7 +221,15 @@ fn decode_cost(v: &mut Value) -> Result<()> {
         "HydroGenerationCost" => "HYDRO_GEN",
         "RenewableGenerationCost" => "RENEWABLE",
         "StorageCost" => "STORAGE",
-        "ImportExportCost" => "IMPORT_EXPORT",
+        "ImportExportCost" => {
+            let cost = v.as_object_mut().expect("tagged cost");
+            for key in OFFERS {
+                if cost.get(key).is_some_and(Value::is_null) {
+                    cost.remove(key);
+                }
+            }
+            "IMPORT_EXPORT"
+        }
         _ => "UNMAPPED",
     };
     rename(v, "variable", "variable_operation_cost");
@@ -226,7 +243,13 @@ fn encode_cost(v: &mut Value) -> Result<()> {
         Some("HYDRO_GEN") => "HydroGenerationCost",
         Some("RENEWABLE") => "RenewableGenerationCost",
         Some("STORAGE") => "StorageCost",
-        Some("IMPORT_EXPORT") => "ImportExportCost",
+        Some("IMPORT_EXPORT") => {
+            let cost = v.as_object_mut().expect("tagged cost");
+            for key in OFFERS {
+                cost.entry(key).or_insert(Value::Null);
+            }
+            "ImportExportCost"
+        }
         _ => return Err(error("unsupported PowerSystems cost type")),
     };
     v.as_object_mut().expect("cost object").remove("cost_type");
@@ -977,6 +1000,59 @@ pub(super) fn clock_angle(row: &Value, field: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_native_curve_keeps_zero_distinct_from_nothing() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case9.m");
+        let net = crate::format::test_parse::parse_file(path, None)
+            .unwrap()
+            .network;
+        let mut doc: Value = serde_json::from_str(&write(&net, None).unwrap().text).unwrap();
+        let mut expected = BTreeMap::new();
+        for (row, value) in doc["data"]["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|r| r["__metadata__"]["type"] == "ThermalStandard")
+            .zip([Value::Null, json!(0.0), json!(2.5)])
+        {
+            expected.insert(row["name"].as_str().unwrap().to_owned(), value.clone());
+            let cost = &mut row["operation_cost"]["variable"];
+            cost["value_curve"]["input_at_zero"] = value;
+            cost["vom_cost"]["input_at_zero"] = Value::Null;
+        }
+        assert_eq!(expected.len(), 3);
+        let mut net = read(&doc, None, &mut Diagnostics::new()).unwrap();
+        let output: Value = serde_json::from_str(&write(&net, Some(&doc)).unwrap().text).unwrap();
+        for row in output["data"]["components"].as_array().unwrap() {
+            if row["__metadata__"]["type"] == "ThermalStandard" {
+                let value = expected.remove(row["name"].as_str().unwrap()).unwrap();
+                let cost = &row["operation_cost"]["variable"];
+                assert_eq!(cost["value_curve"]["input_at_zero"], value);
+                assert!(cost["vom_cost"]["input_at_zero"].is_null());
+            }
+        }
+        assert!(expected.is_empty());
+        // Freshly computed numeric fields must still reject NaN.
+        net.generators_mut()[0].cost.as_mut().unwrap().coeffs[0] = f64::NAN;
+        let err = write(&net, Some(&doc)).unwrap_err().to_string();
+        assert!(
+            err.contains("nonfinite numeric output") && err.contains("quadratic_term"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn absent_native_source_offers_round_trip_as_nothing() {
+        let mut cost = json!({"__metadata__":{"type":"ImportExportCost","module":"PowerSystems"},
+            "import_offer_curves":null, "export_offer_curves":null,
+            "energy_import_weekly_limit":0.0,"energy_export_weekly_limit":1e6});
+        let original = cost.clone();
+        decode_cost(&mut cost).unwrap();
+        assert!(!super::super::has_null(&cost));
+        encode_cost(&mut cost).unwrap();
+        assert_eq!(cost, original);
+    }
 
     /// Two buses that share a name are mapped by position alone: a key would
     /// name two rows, and the writer does not rename them.
