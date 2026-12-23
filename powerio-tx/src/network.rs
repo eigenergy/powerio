@@ -3412,13 +3412,13 @@ fn default_caps() -> GenCaps {
 /// (deserializes to `None`), and an unknown key from a newer document is ignored.
 /// In memory `caps` stays a fixed array, so the per-generator allocation cost the
 /// array avoids is unchanged; only the serialized form is named.
-mod caps_serde {
+pub(crate) mod caps_serde {
     use super::{GEN_EXTRA_KEYS, GenCaps};
     use serde::de::{Deserialize, Deserializer};
     use serde::ser::{SerializeMap, Serializer};
     use std::collections::BTreeMap;
 
-    pub(super) fn serialize<S: Serializer>(caps: &GenCaps, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(caps: &GenCaps, s: S) -> Result<S::Ok, S::Error> {
         let present = caps.iter().filter(|v| v.is_some()).count();
         let mut map = s.serialize_map(Some(present))?;
         for (key, slot) in GEN_EXTRA_KEYS.iter().zip(caps.iter()) {
@@ -3429,7 +3429,7 @@ mod caps_serde {
         map.end()
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GenCaps, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GenCaps, D::Error> {
         // Accept an explicit `null` as the empty set (treated like an omitted
         // field), so a producer that encodes "no caps" as `null` round-trips the
         // same way `cost: Option<_>` does. `#[serde(default)]` only covers an
