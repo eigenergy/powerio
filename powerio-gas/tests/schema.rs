@@ -60,9 +60,22 @@ fn rejects(code: &str, edit: impl FnOnce(&mut Schedule)) {
 #[test]
 fn external_construction_and_schedule_round_trip() {
     let gas = scheduled();
-    let parsed = read_json(write_json(&gas).unwrap()).unwrap();
+    let encoded = write_json(&gas).unwrap();
+    let parsed = read_json(encoded.clone()).unwrap();
+    assert_eq!(
+        parsed
+            .source()
+            .unwrap()
+            .primary_buffer()
+            .unwrap()
+            .content_bytes(),
+        encoded.as_slice()
+    );
     assert_eq!(parsed.value(), &gas);
-    assert!(powerio_core::check_registry(diagnostics::registry()).is_empty());
+    assert_eq!(
+        powerio_core::check_registry(diagnostics::registry()),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -79,9 +92,11 @@ fn reverse_flow_obeys_equipment_and_signed_bound() {
     assert!(link.allows_reverse());
     link.equipment = Equipment::EqualPressure;
     assert!(link.allows_reverse());
-    link.min_flow = 0.;
+    link.min_flow = None;
+    assert!(link.allows_reverse());
+    link.min_flow = Some(0.);
     assert!(!link.allows_reverse());
-    link.min_flow = -1.;
+    link.min_flow = None;
     link.equipment = Equipment::Regulator {
         min_ratio: 0.8,
         max_ratio: 1.,

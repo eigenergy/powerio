@@ -23,6 +23,12 @@ pub struct GasCase {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub receipts: Vec<Receipt>,
+    /// Explicit withdrawals additional to each node's base withdrawal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<Withdrawal>,
+    /// Signed exchanges: positive withdraws, negative injects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<Withdrawal>,
     /// Optional interval data for a sequence of operating points.
     pub schedule: Option<Schedule>,
 }
@@ -52,15 +58,17 @@ pub struct Link {
     pub id: String,
     pub from: String,
     pub to: String,
-    pub min_flow: f64,
-    pub max_flow: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_flow: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_flow: Option<f64>,
     pub equipment: Equipment,
 }
 
 impl Link {
-    /// Whether reverse flow is permitted.
+    /// With no lower bound, the equipment determines whether reverse flow is permitted.
     pub fn allows_reverse(&self) -> bool {
-        self.min_flow < 0.0 && self.equipment.allows_reverse()
+        self.min_flow.is_none_or(|lo| lo < 0.0) && self.equipment.allows_reverse()
     }
 }
 
@@ -145,11 +153,30 @@ pub struct Receipt {
     pub min_flow: f64,
     pub max_flow: f64,
     pub nomination: f64,
+    /// False when the source fixes the injection at its nomination.
+    #[serde(default = "default_dispatchable")]
+    pub dispatchable: bool,
     /// Whether this receipt can balance a prescribed flow study.
     #[serde(default)]
     pub balancing: bool,
     /// Injection price in case currency per kg of gas.
     pub cost_per_kg: Option<f64>,
+}
+
+/// A delivery or signed transfer in kg/s. Positive withdrawal earns the bid;
+/// negative transfer flow buys gas at the offer. Both prices are currency/kg.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Withdrawal {
+    pub id: String,
+    pub node: String,
+    pub min_flow: f64,
+    pub max_flow: f64,
+    pub nomination: f64,
+    pub dispatchable: bool,
+    pub bid_per_kg: Option<f64>,
+    pub offer_per_kg: Option<f64>,
 }
 
 /// Ordered intervals and opening inventory for a gas replay.
@@ -247,6 +274,8 @@ impl GasCase {
             nodes,
             links: Vec::new(),
             receipts: Vec::new(),
+            deliveries: Vec::new(),
+            transfers: Vec::new(),
             schedule: None,
         }
     }
@@ -272,19 +301,23 @@ impl Link {
         id: impl Into<String>,
         from: impl Into<String>,
         to: impl Into<String>,
-        min_flow: f64,
-        max_flow: f64,
+        min_flow: impl Into<Option<f64>>,
+        max_flow: impl Into<Option<f64>>,
         equipment: Equipment,
     ) -> Self {
         Self {
             id: id.into(),
             from: from.into(),
             to: to.into(),
-            min_flow,
-            max_flow,
+            min_flow: min_flow.into(),
+            max_flow: max_flow.into(),
             equipment,
         }
     }
+}
+
+fn default_dispatchable() -> bool {
+    true
 }
 
 impl Receipt {
@@ -302,6 +335,7 @@ impl Receipt {
             min_flow,
             max_flow,
             nomination,
+            dispatchable: true,
             balancing: false,
             cost_per_kg: None,
         }
@@ -365,35 +399,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preserves_signed_orientation_and_source() {
-        let json = br#"{
-          "format":"powerio-gas-v1",
-          "nodes":[{"id":"a","min_pressure":20,"max_pressure":60},{"id":"b","min_pressure":20,"max_pressure":60}],
-          "links":[{"id":"p","from":"b","to":"a","min_flow":-5,"max_flow":6,"equipment":{"kind":"pipe","resistance":0.1}}],
-          "receipts":[]
-        }"#;
-        let parsed = read_json(json.to_vec()).unwrap();
-        assert_eq!(parsed.sources().len(), 1);
-        let bytes = write_json(parsed.value()).unwrap();
-        let result = read_json(bytes).unwrap();
-        assert_eq!(result.value(), parsed.value());
-        assert_eq!(result.value().links[0].from, "b");
-    }
-
-    #[test]
     fn diagnoses_unknown_endpoint() {
         let json = br#"{
           "format":"powerio-gas-v1","nodes":[{"id":"a","min_pressure":20,"max_pressure":60}],
           "links":[{"id":"p","from":"a","to":"missing","min_flow":0,"max_flow":5,"equipment":{"kind":"equal_pressure"}}],
           "receipts":[]
         }"#;
-        let result = read_json(json.to_vec());
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("VALIDATE.GAS.UNKNOWN_NODE")
-        );
+        let error = read_json(json.to_vec()).unwrap_err();
+        assert_eq!(error.diagnostics()[0].code(), "VALIDATE.GAS.UNKNOWN_NODE");
     }
 }

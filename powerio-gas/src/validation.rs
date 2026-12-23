@@ -73,7 +73,11 @@ fn lookup<'a, T>(
 
 fn check_link(link: &Link) -> Result<(), Error> {
     let id = &link.id;
-    bounds(link.min_flow, link.max_flow, id, "flow")?;
+    value(link.min_flow.is_none_or(f64::is_finite), id, "min_flow")?;
+    value(link.max_flow.is_none_or(f64::is_finite), id, "max_flow")?;
+    if let (Some(lo), Some(hi)) = (link.min_flow, link.max_flow) {
+        bounds(lo, hi, id, "flow")?;
+    }
     match link.equipment {
         Equipment::Pipe { resistance } => value(positive(resistance), id, "pipe resistance"),
         Equipment::EqualPressure => Ok(()),
@@ -91,7 +95,7 @@ fn check_link(link: &Link) -> Result<(), Error> {
             value(cost_per_kg.is_finite(), id, "cost_per_kg")?;
             value(max_fuel_kg_s.is_none_or(nonnegative), id, "max_fuel_kg_s")?;
             require(
-                link.min_flow >= 0.0
+                link.min_flow.is_none_or(|lo| lo >= 0.0)
                     || reverse == CompressorReverse::Boost
                     || (reverse == CompressorReverse::Bypass && min_ratio <= 1.0),
                 &DIRECTION,
@@ -112,7 +116,7 @@ fn check_link(link: &Link) -> Result<(), Error> {
             )?;
             value(outlet_pressure.is_none_or(positive), id, "outlet_pressure")?;
             require(
-                link.min_flow >= 0.0 || (reverse_bypass && max_ratio >= 1.0),
+                link.min_flow.is_none_or(|lo| lo >= 0.0) || (reverse_bypass && max_ratio >= 1.0),
                 &DIRECTION,
                 || format!("{id}: reverse flow requires a unity-ratio regulator bypass"),
             )
@@ -169,6 +173,32 @@ impl GasCase {
                 &r.id,
                 "cost_per_kg",
             )?;
+        }
+        for (kind, rows) in [
+            ("delivery", &self.deliveries),
+            ("transfer", &self.transfers),
+        ] {
+            index(rows, kind, |r| &r.id)?;
+            for r in rows {
+                lookup(&nodes, &r.node, &UNKNOWN_NODE, &r.id)?;
+                bounds(r.min_flow, r.max_flow, &r.id, "terminal flow")?;
+                value(
+                    kind == "transfer" || r.min_flow >= 0.0,
+                    &r.id,
+                    "minimum delivery flow",
+                )?;
+                value(
+                    (r.min_flow..=r.max_flow).contains(&r.nomination),
+                    &r.id,
+                    "nomination",
+                )?;
+                value(
+                    r.bid_per_kg.is_none_or(f64::is_finite)
+                        && r.offer_per_kg.is_none_or(f64::is_finite),
+                    &r.id,
+                    "terminal price",
+                )?;
+            }
         }
         if let Some(s) = &self.schedule {
             s.check(&nodes, &links, &receipts)?;
@@ -278,7 +308,7 @@ impl Period {
             )?;
             require(
                 match dir {
-                    Direction::Forward => l.max_flow >= 0.0,
+                    Direction::Forward => l.max_flow.is_none_or(|hi| hi >= 0.0),
                     Direction::Reverse => l.allows_reverse(),
                 },
                 &DIRECTION,
