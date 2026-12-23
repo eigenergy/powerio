@@ -57,6 +57,12 @@ exact bytes, archive path, and `$id`.
 | `pio-ir/2/0.11.8/schema.json` | v0.11.8 | `pio-ir`, version `2` | yes |
 | `pio-ir/0.12.0/schema.json` | v0.12.0 | `pio-ir`, version `"0.12.0"` | yes |
 
+The 0.1 and 0.2 entries preserve the snapshots shipped in v0.9.0. Their
+schema definitions evolved before the archive was frozen. For the first
+published variants, use the [v0.6.1 file](https://github.com/eigenergy/powerio/blob/v0.6.1/docs/schema/pio-package/0.1/schema.json)
+and the [v0.8.0 file](https://github.com/eigenergy/powerio/blob/v0.8.0/docs/schema/pio-package/0.2/schema.json).
+The release version check pins the bytes of each archived file.
+
 The 0.11 releases wrote the integer 2 in every document and published their
 schema files beneath `pio-ir/2/`; 0.11.2 reused the 0.11.1 file, and 0.11.9
 and 0.11.10 reused the 0.11.8 file. A 0.11

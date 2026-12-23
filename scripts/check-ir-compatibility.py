@@ -8,6 +8,9 @@ misreading it, and writes one document per structural type that release
 writes. The installed build then reads every document: it accepts the
 integer version 2, and the value it writes back is the one the 0.11 release
 wrote.
+
+Each --series-package runs a published 0.12 wheel on shared electrical
+fixtures. Both readers must preserve the complete value the other wrote.
 """
 
 import argparse
@@ -78,6 +81,9 @@ def write_with_legacy(directory: Path) -> None:
         if legacy >= release(first):
             text = powerio.serialize(build()).text
             (directory / f"{index:02}.json").write_text(text)
+    for case in ("case14", "t_case9_dcline"):
+        module = powerio.parse(ROOT / f"tests/data/{case}.m")
+        (directory / f"{case}.json").write_text(powerio.serialize(module).text)
 
 
 def numeric_ratings(value: dict) -> dict:
@@ -151,6 +157,44 @@ def read_legacy_documents(legacy_package: Path) -> None:
     )
 
 
+CASES = ("case9", "case14", "t_case9_dcline")
+
+
+def write_cases(directory: Path, writer: str) -> None:
+    for case in CASES:
+        module = powerio.parse(ROOT / f"tests/data/{case}.m")
+        text = powerio.serialize(module).text
+        (directory / f"{writer}-{case}.json").write_text(text)
+
+
+def compare_cases(directory: Path, writer: str) -> None:
+    for case in CASES:
+        original = directory / f"{writer}-{case}.json"
+        document = json.loads(original.read_text())
+        if writer != "candidate":
+            assert document["version"] == writer, case
+        restored = powerio.deserialize(original)
+        actual = json.loads(powerio.serialize(restored).text)["value"]
+        if actual != document["value"]:
+            raise AssertionError(f"{powerio.__version__} changed {case} from {writer}")
+
+
+def check_published_series(version: str, package: Path) -> None:
+    """Check demand, bus identities, generator costs, HVDC and numeric ratings."""
+    assert release(version)[:2] == (0, 12), version
+    with tempfile.TemporaryDirectory(prefix="powerio-ir-series-") as tmp:
+        directory = Path(tmp)
+        write_cases(directory, "candidate")
+        subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--exchange", str(directory), version],
+            env=dict(os.environ, PYTHONPATH=str(package.resolve())),
+            cwd=directory,
+            check=True,
+        )
+        compare_cases(directory, version)
+    print(f"IR {version} preserved all {len(CASES)} electrical cases in both directions")
+
+
 def check_release_series() -> None:
     """This build writes its release and reads its own release series."""
     stated = powerio.versions()["powerio_ir"]
@@ -179,14 +223,30 @@ def check_release_series() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--legacy-package", type=Path, action="append")
+    parser.add_argument("--legacy-package", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--series-package", nargs=2, metavar=("VERSION", "DIRECTORY"), action="append", default=[]
+    )
+    modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--write", type=Path, help=argparse.SUPPRESS)
+    modes.add_argument("--exchange", nargs=2, help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.write is not None:
         write_with_legacy(arguments.write)
         return
+    if arguments.exchange is not None:
+        directory, version = arguments.exchange
+        assert powerio.__version__ == version, (powerio.__version__, version)
+        package = Path(os.environ["PYTHONPATH"]).resolve()
+        assert Path(powerio.__file__).resolve().is_relative_to(package), powerio.__file__
+        compare_cases(Path(directory), "candidate")
+        write_cases(Path(directory), version)
+        return
+    if not (arguments.legacy_package or arguments.series_package):
+        parser.error("supply a published --legacy-package or --series-package")
     check_release_series()
+    for version, package in arguments.series_package:
+        check_published_series(version, Path(package))
     for legacy_package in arguments.legacy_package:
         read_legacy_documents(legacy_package)
 
