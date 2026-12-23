@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The `dc_contingency` example prepares independent line outages from a DC
+  power flow instance and PSS/E selections without a solver.
+
 - Offline pandapower generators and external grids no longer set a bus to PV
   or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
   PowerWorld export keeps the AVR setting of disconnected machines (#1039).
