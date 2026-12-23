@@ -46,8 +46,9 @@ pub enum DcBusSpecification {
 }
 
 /// One bus of an AC power flow problem, the standard partial specification.
-/// Powers are MW and MVAr, voltage magnitudes per unit, angles degrees, as
-/// the network states them.
+/// A raw network uses MW, MVAr and degrees. A normalized network uses
+/// per unit and radians. Voltage magnitudes are always per unit.
+/// Use [`AcPfInstance::physical_specification`] for MW, MVAr and degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -61,6 +62,26 @@ pub enum AcBusSpecification {
     Reference { vm: f64, va: f64 },
     /// No equation.
     Isolated,
+}
+
+impl AcBusSpecification {
+    fn physical(self, network: &BalancedNetwork) -> Self {
+        match self {
+            Self::Pq { p, q } => Self::Pq {
+                p: network.physical_power(p),
+                q: network.physical_power(q),
+            },
+            Self::Pv { p, vm } => Self::Pv {
+                p: network.physical_power(p),
+                vm,
+            },
+            Self::Reference { vm, va } => Self::Reference {
+                vm,
+                va: network.angle_degrees(va),
+            },
+            Self::Isolated => Self::Isolated,
+        }
+    }
 }
 
 /// The DC power flow instance: the shared network plus per bus boundary
@@ -108,11 +129,13 @@ impl DcPfInstance {
             .buses()
             .iter()
             .map(|bus| match bus.kind {
-                BusType::Ref => DcBusSpecification::Reference { va_degrees: bus.va },
+                BusType::Ref => DcBusSpecification::Reference {
+                    va_degrees: network.angle_degrees(bus.va),
+                },
                 BusType::Isolated => DcBusSpecification::Isolated,
                 // Every other declared kind states a net injection.
                 _ => DcBusSpecification::NetActivePower {
-                    p_mw: net_active_power(&totals, bus.id),
+                    p_mw: network.physical_power(net_active_power(&totals, bus.id)),
                 },
             })
             .collect();
@@ -370,10 +393,23 @@ impl AcPfInstance {
         &self.network
     }
 
-    /// The per bus specifications, in bus table order.
+    /// The per bus specifications in bus table order. Raw networks use MW,
+    /// MVAr and degrees. Normalized networks use per unit and radians. For
+    /// MW, MVAr and degrees on either basis use [`Self::physical_specification`].
     #[must_use]
     pub fn specifications(&self) -> &[AcBusSpecification] {
         &self.specifications
+    }
+
+    /// The specification at a zero based bus row, with active power in MW,
+    /// reactive power in MVAr, voltage magnitude in per unit and angle in
+    /// degrees. This also converts explicit overrides on normalized networks.
+    /// Returns `None` for an absent row.
+    #[must_use]
+    pub fn physical_specification(&self, row: usize) -> Option<AcBusSpecification> {
+        self.specifications
+            .get(row)
+            .map(|spec| spec.physical(&self.network))
     }
 
     /// How [`from_network_with_hvdc`](Self::from_network_with_hvdc) and
@@ -432,15 +468,17 @@ impl AcPfInstance {
             specifications: self
                 .specifications
                 .iter()
-                .map(|specification| match *specification {
-                    AcBusSpecification::Pq { p, .. } | AcBusSpecification::Pv { p, .. } => {
-                        DcBusSpecification::NetActivePower { p_mw: p }
-                    }
-                    AcBusSpecification::Reference { va, .. } => {
-                        DcBusSpecification::Reference { va_degrees: va }
-                    }
-                    AcBusSpecification::Isolated => DcBusSpecification::Isolated,
-                })
+                .map(
+                    |specification| match specification.physical(&self.network) {
+                        AcBusSpecification::Pq { p, .. } | AcBusSpecification::Pv { p, .. } => {
+                            DcBusSpecification::NetActivePower { p_mw: p }
+                        }
+                        AcBusSpecification::Reference { va, .. } => {
+                            DcBusSpecification::Reference { va_degrees: va }
+                        }
+                        AcBusSpecification::Isolated => DcBusSpecification::Isolated,
+                    },
+                )
                 .collect(),
             branch_susceptance_formula: BranchSusceptanceFormula::default(),
             hvdc_treatment: self.hvdc_treatment,

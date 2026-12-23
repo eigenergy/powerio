@@ -28,8 +28,10 @@ on:
       - '.github/workflows/semver.yml'
   workflow_dispatch:
 
+# An unrelated label must neither cancel the PR run nor report a skipped
+# job under the name of a failing check on the same commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ (!github.event.label || github.event.label.name == 'semver-major') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -40,7 +42,8 @@ env:
 
 jobs:
   semver:
-    name: Public Rust API (cargo-semver-checks)
+    if: &api-change ${{ !github.event.label || github.event.label.name == 'semver-major' }}
+    name: ${{ (!github.event.label || github.event.label.name == 'semver-major') && 'Public Rust API (cargo-semver-checks)' || 'Unrelated label (Rust)' }}
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,7 +76,8 @@ jobs:
         exit "$status"
 
   capi-header:
-    name: C header (latest release)
+    if: *api-change
+    name: ${{ (!github.event.label || github.event.label.name == 'semver-major') && 'C header (latest release)' || 'Unrelated label (C)' }}
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

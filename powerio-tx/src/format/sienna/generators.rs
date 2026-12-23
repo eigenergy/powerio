@@ -157,6 +157,45 @@ pub(super) fn energy_source(kind: &str, row: &Value) -> GeneratorEnergySource {
     }
 }
 
+/// A missing Source field takes the schema default of zero. PowerSystems.jl
+/// serializes `nothing` as an explicit null when no limit applies.
+pub(super) fn implicit_reactive_bounds(kind: &str, explicit_null: bool) -> (f64, f64) {
+    if kind == "Source" && !explicit_null {
+        (0.0, 0.0)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+/// Only the final component kind determines which limits it can express.
+pub(super) fn put_reactive_bounds(
+    row: &mut Value,
+    kind: &str,
+    id: i64,
+    g: &Generator,
+    powersystems: bool,
+    warnings: &mut Diagnostics,
+) -> crate::Result<()> {
+    let (lo, hi) = (g.qmin, g.qmax);
+    if lo.is_nan() || hi.is_nan() || lo == f64::INFINITY || hi == f64::NEG_INFINITY || lo > hi {
+        return Err(super::error("invalid generator reactive bounds"));
+    }
+    if kind != "RenewableNonDispatch" && lo.is_finite() && hi.is_finite() {
+        row["reactive_power_limits"] = super::minmax(lo, hi);
+    } else {
+        // The native writer adds an explicit null after the numerical checks.
+        // The strict SiennaSchemas 0.1–0.4 bundles reject a literal null.
+        let (min, max) = implicit_reactive_bounds(kind, powersystems);
+        if (lo, hi) != (min, max) {
+            warnings.push(
+                &codes::EMIT_SIENNA.field_dropped,
+                format!("{kind} generator {id} cannot represent reactive bounds [{lo}, {hi}] MVAr. Readback gives [{min}, {max}] MVAr"),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Shape the generator row for its schema component. `previous` is the
 /// retained source row from [`by_id`]. Returns the component kind and whether
 /// a retained source cost curve replaced the row's cost.
@@ -255,9 +294,7 @@ pub(super) fn prepare(
             object.remove("operation_cost");
             object.remove("status");
             object.remove("active_power_limits");
-            if kind == "RenewableNonDispatch" {
-                object.remove("reactive_power_limits");
-            } else {
+            if kind == "SynchronousCondenser" {
                 object.remove("active_power");
                 object.insert("active_power_losses".into(), json!(-g.pg));
             }

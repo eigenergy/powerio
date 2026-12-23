@@ -1,50 +1,53 @@
 # Crate graph and architecture map
 
-The workspace is layered. Shared infrastructure sits below every parser and a
-thin facade sits on top; no lower crate depends on the facade, and the two
-network crates do not depend on each other.
+The balanced, multiconductor and water models share source handling,
+diagnostics and provenance in `powerio-core`. Each has its own types and
+readers. `powerio-tnd` connects the two electrical models. `powerio-prob`
+defines calculation instances and solutions without a sparse matrix
+dependency. `powerio-matrix` builds operators for solvers downstream.
 
-```text
-powerio-core          Source, FormatId, Diagnostic, Error, PioModule<T>,
-                      TimePoint, TimeSeries<T>, ScenarioSet<T>, Destination
-├── powerio-archive   bounded ZIP indexing and verified reads; no case discovery
-├── powerio-tx        BalancedNetwork and the balanced readers and writers
-├── powerio-dist      MulticonductorNetwork and the OpenDSS, PMD, BMOPF, and CIM converters
-└── powerio-water     WaterNetwork, the EPANET .inp reader and writer, and
-                      hydraulic snapshots; no electrical dependency
+## Workspace dependencies
 
-powerio-tnd          IntegratedNetwork, cross-model transformations, and
-                      optional SINCAL adapters; depends on core, tx, and dist
+Read each row from the crate to its direct workspace dependencies.
+The table includes optional edges even when a feature is disabled.
+It excludes build and test dependencies. `facade-only` is the consumer
+test that imports just `powerio`.
 
-powerio-prob          operating points, updates, the nine instances, the ten
-                      solutions, and GO Challenge 3, OPFData, and BMOPF assembly;
-                      depends on core, tx, and dist; matrix free
-powerio-synth        deterministic topology-only network generators;
-                      depends on tx
-powerio-matrix        sparse matrices and graph data for both network families;
-                      depends on core, tx, dist, prob, and synth
-powerio               PioValue, parse, emit, serialize, deserialize, and the
-                      re-exports; depends on core, tx, dist, prob, tnd, water, and on matrix
-                      behind the `matrix` feature
-powerio-cli, powerio-capi, powerio-py, powerio-wasm    over the facade
+<!-- crate-graph:start -->
+
+| Crate | Required dependencies | Optional dependencies |
+| --- | --- | --- |
+| `facade-only` | `powerio` | — |
+| `powerio` | `powerio-archive`, `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` | `powerio-matrix` |
+| `powerio-archive` | `powerio-core` | — |
+| `powerio-capi` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-tnd`, `powerio-tx` | — |
+| `powerio-cli` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tx` | — |
+| `powerio-core` | — | — |
+| `powerio-dist` | `powerio-core` | — |
+| `powerio-matrix` | `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-synth`, `powerio-tx` | — |
+| `powerio-prob` | `powerio-core`, `powerio-dist`, `powerio-tx` | — |
+| `powerio-py` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-tnd`, `powerio-tx` | — |
+| `powerio-synth` | `powerio-tx` | — |
+| `powerio-tnd` | `powerio-core`, `powerio-dist`, `powerio-tx` | `powerio-archive` |
+| `powerio-tx` | `powerio-archive`, `powerio-core` | — |
+| `powerio-wasm` | `powerio` | — |
+| `powerio-water` | `powerio-core` | — |
+
+<!-- crate-graph:end -->
+
+The `matrix` feature adds sparse operators to the facade. The `sincal`
+feature adds the archive transport and SQLite adapter to `powerio-tnd`.
+The facade enables `sincal` by default. Consumers can disable it without
+losing the models or their composition interfaces. See [Integrated
+transmission/distribution modeling](tnd.md) for the cross-model rules.
+
+The [architecture tests](https://github.com/eigenergy/powerio/blob/main/powerio/tests/crate_graph.rs)
+check the model boundaries and compare the table with `cargo metadata`.
+After reviewing a manifest change, refresh the table with
+
+```sh
+POWERIO_UPDATE_CRATE_GRAPH=1 cargo test -p powerio --test crate_graph
 ```
-
-A change has to keep that shape. `powerio-core` owns no electrical type,
-parser, matrix, instance, or IR record layout. `powerio-tx` and `powerio-dist`
-stay usable on their own, so a distribution consumer pulls in neither the
-balanced model nor the matrix stack. `powerio-prob` does not depend on
-`powerio-matrix`. The facade re-exports the component crates, which is why
-`cargo add powerio` gets you everything, and its `matrix` feature adds the
-matrix crate without creating a cycle. CI checks these edges against
-`cargo metadata`, so the map below and the manifests cannot drift apart.
-
-The `powerio-tnd` crate composes the independent network models through checked
-interfaces and owns cross-model transformations. SINCAL is its first optional
-format module. The facade enables `powerio-tnd/sincal` by default; disabling
-that feature keeps SQLite out of the dependency graph. The architecture gate
-requires the model crates to remain independent of tnd and each other.
-See [Integrated transmission/distribution modeling](tnd.md) for the interface
-rules and planned extensions.
 
 ## Components
 
@@ -54,6 +57,25 @@ The facade does not force a consumer to depend on every component crate, and
 the two network crates are siblings with no edge between them. Solvers consume
 instances but sit outside PowerIO, and their workspaces and numerical caches
 stay outside with them.
+
+## Preparing independent line outages
+
+The [DC contingency example](https://github.com/eigenergy/powerio/blob/main/powerio/examples/dc_contingency.rs)
+prepares one input per opening at fixed dispatch. Run it from the workspace
+with `cargo run -p powerio --example dc_contingency`.
+
+Set equipment powers before building the DC instance. Use one
+[PSS/E equipment index](https://github.com/eigenergy/powerio/blob/main/powerio-tx/src/contingency/resolve.rs)
+for expansion, outage resolution and monitor resolution on that network.
+Apply each opening to a fresh clone. A
+[calculation update](https://github.com/eigenergy/powerio/blob/main/powerio-prob/src/update.rs)
+rebuilds bus specifications from equipment. The example checks that DC IR
+can represent the specifications before applying updates.
+
+The application keeps the original selections and diagnostics, including
+rules that expand to no cases. It associates each outcome with the effective
+input and expanded position because names can repeat. It also chooses how
+to handle islands and when to reuse numerical work.
 
 ## Data flow
 

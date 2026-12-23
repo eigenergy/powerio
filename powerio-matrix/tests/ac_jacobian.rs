@@ -25,28 +25,11 @@ fn case(name: &str) -> BalancedNetwork {
         .into_value()
 }
 
-/// A synthetic but complete operating point: every bus voltage stated, off
-/// flat so every derivative block is exercised.
+#[path = "common/jacobian.rs"]
+mod jacobian;
+
 fn operating_point(net: &BalancedNetwork) -> powerio_prob::OperatingPoint<BalancedNetwork> {
-    let n = net.buses().len();
-    let vm: Vec<f64> = (0..n)
-        .map(|k| 1.0 + 0.01 * (k as f64) / (n as f64))
-        .collect();
-    // Radians, per the operating point accessor's unit; off flat so every block fills,
-    // spelled exactly as the tests' independent references spell it.
-    let va: Vec<f64> = (0..n)
-        .map(|k| (2.0 * (k as f64) / (n as f64)).to_radians())
-        .collect();
-    let series = BalancedOperatingPointBuilder::new(
-        net.clone(),
-        vec![powerio_core::TimePoint::new("0", None).unwrap()],
-    )
-    .bus_voltage_magnitudes(vm)
-    .bus_voltage_angles(va)
-    .build()
-    .unwrap();
-    let point = series.get(0).unwrap();
-    point.clone()
+    jacobian::operating_point(net, "0")
 }
 
 /// The dense complex admittance matrix, built independently of the library's
@@ -519,4 +502,97 @@ fn an_update_over_a_different_axis_is_refused() {
         .update(&big_instance, &operating_point(&big))
         .unwrap_err();
     assert!(error.to_string().contains("bus axis"), "{error}");
+}
+
+#[test]
+fn refresh_checks_the_bus_axis_and_all_admittance_inputs_before_writing() {
+    let net = case("case9.m");
+    let instance = AcPfInstance::from_network(net.clone()).unwrap();
+    let point = operating_point(&net);
+    let edits: [fn(&mut BalancedNetwork); 10] = [
+        |n| n.buses_mut().swap(0, 1),
+        |n| n.branches_mut()[0].r += 0.01,
+        |n| n.branches_mut()[0].x *= 2.0,
+        |n| n.branches_mut()[0].tap = 1.1,
+        |n| n.branches_mut()[0].shift = 5.0,
+        |n| n.branches_mut()[1].in_service = false,
+        |n| n.branches_mut()[1].to = powerio_tx::BusId(6),
+        |n| {
+            n.branches_mut()[0].charging = Some(powerio_tx::network::BranchCharging::new(
+                0.0, 0.1, 0.02, 0.3,
+            ));
+        },
+        |n| {
+            n.shunts_mut().push(powerio_tx::network::Shunt::new(
+                powerio_tx::BusId(1),
+                0.0,
+                0.5,
+            ));
+        },
+        |n| *n.base_mva_mut() = 50.0,
+    ];
+    for coordinates in [VoltageCoordinates::Polar, VoltageCoordinates::Cartesian] {
+        let mut jac = calc_power_flow_jacobian(&instance, &point, coordinates).unwrap();
+        // A rejected update would visibly change these values even if it
+        // used the original admittance with the new point.
+        jac.update_from_voltages(&[1.0; 9], &[0.0; 9]).unwrap();
+        let before = jac.matrix().clone();
+        for edit in edits {
+            let mut changed = net.clone();
+            edit(&mut changed);
+            let other = AcPfInstance::from_network(changed.clone()).unwrap();
+            let foreign = operating_point(&changed);
+            jac.update(&other, &foreign).unwrap_err();
+            assert_eq!(jac.matrix(), &before);
+            if changed.buses()[0].id != net.buses()[0].id {
+                jac.update(&instance, &foreign).unwrap_err();
+                assert_eq!(jac.matrix(), &before);
+            }
+        }
+        let mut changed = net.clone();
+        changed.loads_mut()[0].p += 17.0;
+        changed.branches_mut()[0].tap = 1.0;
+        let other = AcPfInstance::from_network(changed.clone()).unwrap();
+        let fresh = calc_power_flow_jacobian(&other, &point, coordinates).unwrap();
+        jac.update(&other, &point).unwrap();
+        assert_eq!(jac.matrix(), fresh.matrix());
+    }
+}
+
+#[test]
+fn reused_power_injections_match_the_axis_admittance_and_cached_currents() {
+    let net = case("case9.m");
+    let build = |n: &BalancedNetwork| {
+        calc_power_flow_jacobian(
+            &AcPfInstance::from_network(n.clone()).unwrap(),
+            &operating_point(n),
+            VoltageCoordinates::Polar,
+        )
+        .unwrap()
+    };
+    let mut jac = build(&net);
+    let before = jac.matrix().clone();
+    let injection = |n: &BalancedNetwork| {
+        build(n)
+            .calc_bus_power_injection(&[1.0; 9], &[0.0; 9])
+            .unwrap()
+    };
+    let mut other = net.clone();
+    other.branches_mut()[0].x *= 2.0;
+    jac.update_from_injection(&injection(&other)).unwrap_err();
+    let mut reordered = net.clone();
+    reordered.buses_mut().swap(0, 1);
+    jac.update_from_injection(&injection(&reordered))
+        .unwrap_err();
+    let mut edited = injection(&net);
+    edited.p[0] += 1.0;
+    jac.update_from_injection(&edited).unwrap_err();
+    edited.q.pop();
+    jac.update_from_injection(&edited).unwrap_err();
+    assert_eq!(jac.matrix(), &before);
+
+    jac.update_from_injection(&injection(&net)).unwrap();
+    let mut fresh = build(&net);
+    fresh.update_from_voltages(&[1.0; 9], &[0.0; 9]).unwrap();
+    assert_eq!(jac.matrix(), fresh.matrix());
 }

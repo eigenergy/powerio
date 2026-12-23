@@ -20,6 +20,8 @@ pub(super) struct ResolvedSource {
     pub bus1: String,
     pub bus2: String,
     pub emf: Vec<Complex64>,
+    /// Source frequency in Hz when OpenDSS suppresses a nonzero EMF at this snapshot.
+    pub suppressed_frequency: Option<f64>,
     pub impedance: Vec<Vec<Complex64>>,
     pub nominal_phase_kv: f64,
     pub base_mva: f64,
@@ -412,7 +414,10 @@ impl State {
         if self.phases > 1 {
             magnitude /= crate::sequence::calc_polygon_chord(self.phases);
         }
-        if (frequency - self.frequency).abs() > 1e-3 {
+        // Native VSource.GetVterminalForSource uses EPSILON2 (0.001 Hz).
+        let off_frequency = (frequency - self.frequency).abs() > 1e-3;
+        let suppressed_frequency = (off_frequency && magnitude != 0.0).then_some(self.frequency);
+        if off_frequency {
             magnitude = 0.0;
         }
         let emf: Vec<_> = (0..self.phases)
@@ -437,6 +442,7 @@ impl State {
             bus1: self.bus1,
             bus2: self.bus2,
             emf,
+            suppressed_frequency,
             impedance,
             nominal_phase_kv,
             base_mva: self.base_mva,

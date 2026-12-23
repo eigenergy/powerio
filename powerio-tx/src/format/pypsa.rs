@@ -713,7 +713,8 @@ pub(crate) fn pypsa_csv_artifacts(
     Vec<(&'static str, String)>,
     Vec<crate::diagnostics::Diagnostic>,
 ) {
-    let (files, diagnostics, _) = pypsa_csv_artifacts_with_map(net);
+    let (files, diagnostics, _) =
+        pypsa_csv_artifacts_with_map(net, super::normalized_tap_warning(net));
     (files, diagnostics)
 }
 
@@ -725,6 +726,7 @@ pub(crate) fn pypsa_csv_artifacts(
 #[allow(clippy::too_many_lines)]
 pub(crate) fn pypsa_csv_artifacts_with_map(
     net: &BalancedNetwork,
+    tap_warning: Option<String>,
 ) -> (
     Vec<(&'static str, String)>,
     Vec<crate::diagnostics::Diagnostic>,
@@ -784,6 +786,12 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             "buses.csv: bus names {} collide with another bus name or id; those buses are keyed by their numeric id instead",
             displaced.join(", ")
         ));
+    }
+    if let Some(message) = super::static_var_compensator_loss(net) {
+        warnings.push(&F.record_dropped, message);
+    }
+    if let Some(message) = super::switch_loss(net) {
+        warnings.push(&F.record_dropped, message);
     }
     if !net.hvdc().is_empty() {
         warnings.push(
@@ -860,6 +868,9 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             "{rate_bc} branch rate_b/rate_c value set(s) dropped: PyPSA carries one s_nom rating"
         ));
     }
+    if let Some(message) = super::current::storage_loss(net) {
+        warnings.push(&F.field_dropped, message);
+    }
     let current_ratings = net
         .branches()
         .iter()
@@ -895,7 +906,7 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
     if let Some(message) = super::missing_reference_warning(net) {
         warnings.push(&F.reference_missing, message);
     }
-    if let Some(message) = super::normalized_tap_warning(net) {
+    if let Some(message) = tap_warning {
         warnings.push(&F.element_relabeled, message);
     }
     // Exact compares are the point: any deviation from the symmetric, no-loss
@@ -2539,6 +2550,23 @@ mod tests {
         assert_eq!(net.buses()[0].kind, BusType::Ref);
         assert_eq!(net.buses()[1].kind, BusType::Pv);
         assert_eq!(net.buses()[2].kind, BusType::Pq);
+    }
+
+    #[test]
+    fn slack_and_pv_on_the_same_bus_preserve_the_slack_in_both_orders() {
+        let dir = folder(
+            "control-order",
+            &[
+                ("buses.csv", "name,v_nom\n1,110\n2,110\n"),
+                (
+                    "generators.csv",
+                    "name,bus,control,p_set\na,1,Slack,1\nb,1,PV,1\nc,2,PV,1\nd,2,Slack,1\n",
+                ),
+            ],
+        );
+        let net = read_pypsa_csv_folder(&dir).unwrap().network;
+        assert_eq!(net.buses()[0].kind, BusType::Ref);
+        assert_eq!(net.buses()[1].kind, BusType::Ref);
     }
 
     #[test]

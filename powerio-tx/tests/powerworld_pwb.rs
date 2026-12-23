@@ -129,6 +129,11 @@ fn activsg200_pwb_matches_its_aux_sibling() {
     }
     for (p, a) in pwb.generators().iter().zip(aux.generators()) {
         assert_eq!(p.bus, a.bus);
+        assert_eq!(
+            p.regulated_bus, a.regulated_bus,
+            "gen at {} regulated bus",
+            p.bus
+        );
         for (x, y, what) in [
             (p.pg, a.pg, "pg"),
             (p.qg, a.qg, "qg"),
@@ -283,7 +288,7 @@ fn texas2000_june2016_pwb_matches_its_aux_sibling() {
         fetched("Texas2000_June2016.pwb"),
         fetched("Texas2000_June2016.AUX"),
     ) else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwb = read_pwb(&pwb_path);
@@ -337,6 +342,11 @@ fn texas2000_june2016_pwb_matches_its_aux_sibling() {
     }
     for (p, a) in pwb.generators().iter().zip(aux.generators()) {
         assert_eq!(p.bus, a.bus);
+        assert_eq!(
+            p.regulated_bus, a.regulated_bus,
+            "gen at {} regulated bus",
+            p.bus
+        );
         for (x, y, what) in [
             (p.pg, a.pg, "pg"),
             (p.qg, a.qg, "qg"),
@@ -423,7 +433,7 @@ fn activsg2000_v19_pwb_matches_the_published_case() {
         fetched("ACTIV_SG_2000_v19.pwb"),
         fetched("case_ACTIVSg2000.m"),
     ) else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwb = read_pwb(&pwb_path);
@@ -670,7 +680,7 @@ fn rts_gmlc_pwb_matches_its_matpower_and_raw_siblings() {
     let (Some(pwb_path), Some(m_path), Some(raw_path)) =
         (rts("RTS-GMLC.PWB"), rts("RTS_GMLC.m"), rts("RTS-GMLC.RAW"))
     else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwb = read_pwb(&pwb_path);
@@ -777,6 +787,35 @@ fn rts_gmlc_pwb_matches_its_matpower_and_raw_siblings() {
     assert_eq!(p_gen_buses, m_gen_buses);
 }
 
+/// The case14 saves' three remote regulators survive a write as aux and a
+/// read back: the aux writer states `GenRegNum` and the aux reader keeps it
+/// by the rule the binary reader uses.
+#[test]
+fn case14_remote_regulators_survive_pwb_to_aux() {
+    let bytes = std::fs::read(vendored("case14_v577.pwb")).unwrap();
+    let pwb = parse_bytes(&bytes, "pwb").unwrap().network;
+    let aux = emit_value(&pwb, powerio_tx::TargetFormat::PowerWorld).unwrap();
+    assert!(aux.text.contains("GenRegNum"), "{}", aux.text);
+    let back = parse_str(&aux.text, "powerworld").unwrap().network;
+    let regulated = |net: &BalancedNetwork| -> Vec<(usize, Option<usize>)> {
+        net.generators()
+            .iter()
+            .map(|g| (g.bus.0, g.regulated_bus.map(|b| b.0)))
+            .collect()
+    };
+    assert_eq!(
+        regulated(&pwb),
+        [
+            (1, None),
+            (2, Some(4)),
+            (3, None),
+            (6, Some(13)),
+            (8, Some(7))
+        ]
+    );
+    assert_eq!(regulated(&back), regulated(&pwb));
+}
+
 /// The hub surface: `parse_file` dispatches `.pwb` by extension and by the
 /// explicit `pwb` source name, and the network converts onward (the CLI's
 /// `powerio convert ACTIVSg200.pwb out.m` path).
@@ -805,10 +844,10 @@ fn parse_file_dispatches_pwb_and_converts() {
 /// record that lists the saving installation's licensed add-ons
 /// (`tests/data/powerworld/README.md`). The aux Simulator loaded states three
 /// remote regulators (the machines at 2, 6, and 8 regulate 4, 13, and 7), so
-/// the generator bus check also pins the terminal bus against the regulated
-/// one, through the older generator record reader as well as the regulated
-/// record ones. Every save decodes to the MATPOWER case at its print quantum,
-/// with every machine's status located.
+/// the generator checks pin the terminal bus and the regulated bus apart,
+/// through the older generator record reader as well as the regulated record
+/// ones. Every save decodes to the MATPOWER case at its print quantum, with
+/// every machine's status located.
 #[test]
 fn simulator24_saves_of_case14_match_the_matpower_case() {
     let mut case14 = parse_file(
@@ -865,7 +904,24 @@ fn simulator24_saves_of_case14_match_the_matpower_case() {
             [1, 2, 3, 6, 8],
             "{file} generator terminal buses"
         );
+        let regulated: Vec<Option<usize>> = pwb
+            .generators()
+            .iter()
+            .map(|g| g.regulated_bus.map(|b| b.0))
+            .collect();
+        assert_eq!(
+            regulated,
+            [None, Some(4), None, Some(13), Some(7)],
+            "{file} generator regulated buses"
+        );
         assert_pwb_matches_text(&pwb, &case14, Quanta::MATPOWER, file);
+        // The aux stated every bus's VMIN/VMAX as its limit set A, which the
+        // bus record tail stores as the first entry of its limit lists.
+        for (p, t) in pwb.buses().iter().zip(case14.buses()) {
+            assert_eq!(p.id, t.id, "{file}: bus order");
+            close(p.vmin, t.vmin, 0.0, file, &format!("bus {} vmin", p.id));
+            close(p.vmax, t.vmax, 0.0, file, &format!("bus {} vmax", p.id));
+        }
         decodes.push((file, pwb));
     }
     // Every layout stores the same records.
@@ -876,6 +932,112 @@ fn simulator24_saves_of_case14_match_the_matpower_case() {
         assert_eq!(v577.loads(), other.loads(), "{file} loads");
         assert_eq!(v577.shunts(), other.shunts(), "{file} shunts");
         assert_eq!(v577.branches(), other.branches(), "{file} branches");
+    }
+}
+
+/// PowerWorld Simulator 24 saves of an edited case14 in its own layout
+/// (header 577) and the `PWB19` (425) and `PWB17` (338) layouts, cut like
+/// the case14 saves above (`tests/data/powerworld/README.md`). The aux
+/// Simulator loaded edits case14.m to state the three fields the reader
+/// decodes from these saves and every older corpus file stores as zero or
+/// absent:
+///
+/// - per bus voltage limits: bus 1 gives limit sets A to D distinct values,
+///   bus 2 keeps its lists with `BusVoltLim` NO, bus 13 never had limits
+///   (no lists), bus 14 had `BusVoltLim` set to YES without values (lists
+///   of Simulator's 0.9/1.1 defaults), and the rest keep case14's 0.94/1.06;
+/// - the bus 9 shunt's nominal MW (`SSNMW`) 12.5;
+/// - the 5-6 transformer's phase shift (`LinePhase`) -3.5 degrees;
+///
+/// plus bus shunts (`BusG:1`/`BusB:1`) on buses 1, 3, and 13, which move the
+/// voltage limit lists 8 bytes down their record tails. Simulator's own
+/// `GetParametersMultipleElement` values for the loaded case are the
+/// expectations below.
+#[test]
+fn simulator24_saves_of_edited_case14_decode_limits_shunt_mw_and_phase() {
+    let mut case14 = parse_file(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case14.m"),
+        None,
+    )
+    .unwrap()
+    .network;
+    for bus in case14.buses_mut().iter_mut() {
+        bus.base_kv = 138.0;
+    }
+    let pattern = case14.shunts()[0].clone();
+    assert_eq!((pattern.bus.0, pattern.g, pattern.b), (9, 0.0, 19.0));
+    case14.shunts_mut()[0].g = 12.5;
+    for (bus, g, b) in [(1, 2.5, 10.0), (3, 0.0, -5.0), (13, 1.5, 0.0)] {
+        let mut shunt = pattern.clone();
+        shunt.bus = powerio_tx::BusId(bus);
+        shunt.g = g;
+        shunt.b = b;
+        case14.shunts_mut().push(shunt);
+    }
+    let phase_shifter = case14
+        .branches_mut()
+        .iter_mut()
+        .find(|br| (br.from.0, br.to.0) == (5, 6))
+        .unwrap();
+    phase_shifter.shift = -3.5;
+    let limits = |bus: usize| match bus {
+        1 => (0.91, 1.01),
+        2 => (0.95, 1.05),
+        13 | 14 => (0.9, 1.1),
+        _ => (0.94, 1.06),
+    };
+
+    let mut decodes = Vec::new();
+    for (file, header) in [
+        ("case14_edits_v577.pwb", 577u64),
+        ("case14_edits_v425.pwb", 425),
+        ("case14_edits_v338.pwb", 338),
+    ] {
+        let path = vendored(file);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            header,
+            "{file} header constant"
+        );
+        let pwb = parse_bytes(&bytes, "pwb").unwrap().network;
+        assert_eq!(
+            (
+                pwb.buses().len(),
+                pwb.generators().len(),
+                pwb.loads().len(),
+                pwb.shunts().len(),
+                pwb.branches().len()
+            ),
+            (14, 5, 11, 4, 20),
+            "{file} counts"
+        );
+        assert_decoded_shape(&pwb, &path);
+        assert_pwb_matches_text(&pwb, &case14, Quanta::MATPOWER, file);
+        for bus in pwb.buses() {
+            let (vmin, vmax) = limits(bus.id.0);
+            // f32 storage: 0.91 reads 0.9100000262260437.
+            close(bus.vmin, vmin, 0.0, file, &format!("bus {} vmin", bus.id));
+            close(bus.vmax, vmax, 0.0, file, &format!("bus {} vmax", bus.id));
+        }
+        let shunt9 = pwb.shunts().iter().find(|s| s.bus.0 == 9).unwrap();
+        assert_eq!(shunt9.g, 12.5, "{file}: 0.125 per unit is exact in f32");
+        close(shunt9.b, 19.0, 0.0, file, "bus 9 shunt B");
+        for br in pwb.branches() {
+            let shift = if (br.from.0, br.to.0) == (5, 6) {
+                -3.5
+            } else {
+                0.0
+            };
+            assert_eq!(br.shift, shift, "{file}: {}-{} shift", br.from, br.to);
+        }
+        decodes.push(pwb);
+    }
+    // The three layouts store the same records.
+    for other in &decodes[1..] {
+        assert_eq!(decodes[0].buses(), other.buses());
+        assert_eq!(decodes[0].shunts(), other.shunts());
+        assert_eq!(decodes[0].branches(), other.branches());
     }
 }
 
@@ -947,6 +1109,11 @@ fn activsg2000_current_era_pwb_matches_its_aux_sibling() {
     }
     for (p, a) in pwb.generators().iter().zip(aux.generators()) {
         assert_eq!(p.bus, a.bus);
+        assert_eq!(
+            p.regulated_bus, a.regulated_bus,
+            "gen at {} regulated bus",
+            p.bus
+        );
         for (x, y, what) in [
             (p.pg, a.pg, "pg"),
             (p.qg, a.qg, "qg"),
@@ -1076,6 +1243,11 @@ fn activsg500_pwb_matches_its_aux_sibling() {
     }
     for (p, a) in pwb.generators().iter().zip(aux.generators()) {
         assert_eq!(p.bus, a.bus);
+        assert_eq!(
+            p.regulated_bus, a.regulated_bus,
+            "gen at {} regulated bus",
+            p.bus
+        );
         for (x, y, what) in [
             (p.pg, a.pg, "pg"),
             (p.qg, a.qg, "qg"),
@@ -1202,6 +1374,11 @@ fn hawaii40_pwb_matches_its_aux_sibling() {
     }
     for (p, a) in pwb.generators().iter().zip(aux.generators()) {
         assert_eq!(p.bus, a.bus);
+        assert_eq!(
+            p.regulated_bus, a.regulated_bus,
+            "gen at {} regulated bus",
+            p.bus
+        );
         for (x, y, what) in [
             (p.pg, a.pg, "pg"),
             (p.qg, a.qg, "qg"),
@@ -1380,9 +1557,22 @@ fn texas7k_pwb_matches_its_aux_and_matpower_siblings() {
 
     // Generators against the aux, including the in service bit: this case
     // is the first with open machines, and the binary's status byte is
-    // validated here on all 637 + 94 of them.
+    // validated here on all 637 + 94 of them. The aux's GenRegNum states 184
+    // remote regulators, and the regulated bus is checked on every machine.
+    assert_eq!(
+        aux.generators()
+            .iter()
+            .filter(|g| g.regulated_bus.is_some())
+            .count(),
+        184
+    );
     for (p, a) in pwb.generators().iter().zip(aux.generators()) {
         assert_eq!(p.bus, a.bus);
+        assert_eq!(
+            p.regulated_bus, a.regulated_bus,
+            "gen at {} regulated bus",
+            p.bus
+        );
         assert_eq!(p.in_service, a.in_service, "gen at {} status", p.bus);
         for (x, y, what) in [
             (p.pg, a.pg, "pg"),
@@ -1633,6 +1823,11 @@ fn texas7k_resaves_match_the_2022_aux() {
         }
         for (p, a) in pwb.generators().iter().zip(aux.generators()) {
             assert_eq!(p.bus, a.bus, "{label}");
+            assert_eq!(
+                p.regulated_bus, a.regulated_bus,
+                "{label} gen at {} regulated bus",
+                p.bus
+            );
             assert_eq!(p.in_service, a.in_service, "{label} gen at {}", p.bus);
             assert!(
                 (p.pg - a.pg).abs() < 1e-3 * a.pg.abs().max(1.0),
@@ -1649,6 +1844,14 @@ fn texas7k_resaves_match_the_2022_aux() {
             pwb.generators().iter().filter(|g| !g.in_service).count(),
             94,
             "{label}"
+        );
+        assert_eq!(
+            pwb.generators()
+                .iter()
+                .filter(|g| g.regulated_bus.is_some())
+                .count(),
+            184,
+            "{label} remote regulators"
         );
         let mut aux_by_id: BTreeMap<(usize, usize, String), &powerio_tx::Branch> =
             BTreeMap::default();
@@ -1755,6 +1958,10 @@ struct Quanta {
     /// Whether the format keeps the case's own reactive limits, voltage
     /// setpoint, and line/transformer split (see the test's own docs).
     faithful_machine_and_device: bool,
+    /// Whether the format names the bus a machine regulates (PSS/E `IREG`);
+    /// MATPOWER has no such column, so its machines all read as regulating
+    /// their own bus whatever the case says.
+    states_regulated_bus: bool,
     vm: f64,
     va: f64,
     base_kv: f64,
@@ -1769,6 +1976,7 @@ struct Quanta {
 impl Quanta {
     const PSSE: Self = Self {
         faithful_machine_and_device: false,
+        states_regulated_bus: true,
         vm: 5.1e-6,
         va: 5.1e-5,
         base_kv: 5.1e-4,
@@ -1781,6 +1989,7 @@ impl Quanta {
     };
     const MATPOWER: Self = Self {
         faithful_machine_and_device: true,
+        states_regulated_bus: false,
         vm: 5.1e-8,
         va: 5.1e-6,
         base_kv: 5.1e-3,
@@ -1932,6 +2141,15 @@ fn assert_pwb_matches_text(pwb: &BalancedNetwork, text: &BalancedNetwork, q: Qua
         close(p.pmin, t.pmin, q.power, label, &format!("{at} pmin"));
         close(p.mbase, t.mbase, q.power, label, &format!("{at} mbase"));
         assert_eq!(p.in_service, t.in_service, "{label}: {at} status");
+        // PSS/E keeps an IREG that names the machine's own bus, which the
+        // binary does not state apart from a machine regulating its own bus.
+        if q.states_regulated_bus {
+            assert_eq!(
+                p.regulated_bus.unwrap_or(p.bus),
+                t.regulated_bus.unwrap_or(t.bus),
+                "{label}: {at} regulated bus"
+            );
+        }
         // A format may zero the dispatch of an open machine rather than keep
         // the last one, so only a running machine's output is comparable.
         if p.in_service {
@@ -2045,5 +2263,29 @@ fn close_thermal(a: f64, b: f64, quantum: f64, label: &str, at: &str) {
         close(a, b, quantum, label, at);
     } else {
         assert_eq!(a, b, "{label}: {at}");
+    }
+}
+
+/// The edited 577 fixture stores bus 1's flags at 0x6d8 and its limit
+/// marker at 0x722. A malformed optional list must neither borrow another
+/// bus's limits nor leave an inverted voltage interval on the first bus.
+#[test]
+fn malformed_voltage_limits_stay_local_to_the_bus_record() {
+    let bytes = std::fs::read(vendored("case14_edits_v577.pwb")).unwrap();
+    let original = parse_bytes(&bytes, "pwb").unwrap().network;
+    assert_eq!(bytes[0x6d8], 0x06);
+    assert_eq!(&bytes[0x722..0x726], &[0x40, 0, 1, 4]);
+    let mut overrun = bytes.clone();
+    overrun[0x6d8] |= 0x10;
+    overrun[0x722] = 0;
+    // Skipping 187 nine-byte entries lands exactly on bus 9's valid marker.
+    overrun[0x723..0x727].copy_from_slice(&187u32.to_le_bytes());
+    let mut inverted = bytes;
+    inverted[0x726..0x72a].copy_from_slice(&1.3f32.to_le_bytes());
+    for (problem, damaged) in [("overrun", overrun), ("inverted", inverted)] {
+        let net = parse_bytes(&damaged, "pwb").unwrap().network;
+        let bus = &net.buses()[0];
+        assert_eq!((bus.vmin, bus.vmax), (0.9, 1.1), "{problem}");
+        assert_eq!(&net.buses()[1..], &original.buses()[1..], "{problem}");
     }
 }

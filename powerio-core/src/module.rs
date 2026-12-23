@@ -358,8 +358,8 @@ impl<T> PioModule<T> {
     /// into the old value no longer identify anything. Every diagnostic
     /// keeps its code, message, severity, and spans but loses its target,
     /// and the source map (whose entries are keyed by such targets) is
-    /// cleared. Pair this with [`PioModule::map_value`] in a kind changing
-    /// transform so the module still serializes.
+    /// cleared. This does not invalidate retained bytes. For an edit that
+    /// changes the encoded value, use [`Self::derive_value`].
     pub fn sever_value_targets(&mut self) {
         for diagnostic in &mut self.diagnostics {
             diagnostic.clear_target();
@@ -518,7 +518,13 @@ impl<T> PioModule<T> {
         Ok(derived)
     }
 
-    /// Move the value and every module record into another typed module.
+    /// Change the representation of a value without changing its meaning.
+    ///
+    /// All records and retained source bytes survive. Use this to wrap an
+    /// unchanged network in an enum. If the closure edits a load or changes
+    /// the meaning of a field, same-format output can still return the old
+    /// bytes. Use [`Self::value_mut`] for in-place edits, [`Self::stage_edit`]
+    /// for atomic edits, or [`Self::derive_value`] for semantic transforms.
     #[must_use]
     pub fn map_value<U>(self, convert: impl FnOnce(T) -> U) -> PioModule<U> {
         PioModule {
@@ -528,12 +534,13 @@ impl<T> PioModule<T> {
         }
     }
 
-    /// Move the value through a fallible conversion, keeping every module
-    /// record on success. On failure the conversion's error is returned and
-    /// the records are dropped with the consumed value; a caller that must
-    /// keep the source or findings on the failure route takes them off the
-    /// module first with [`PioModule::take_source`] and the public
-    /// `diagnostics` field.
+    /// Change representation with a fallible conversion.
+    ///
+    /// Success keeps the original source bytes, just like [`Self::map_value`].
+    /// Use [`Self::try_derive_value`] when the result has different meaning.
+    /// Failure returns the error and drops the consumed value and its records.
+    /// To keep the source or findings in that case, first call
+    /// [`Self::take_source`] or copy [`Self::diagnostics`].
     pub fn try_map_value<U, E>(
         self,
         convert: impl FnOnce(T) -> Result<U, E>,

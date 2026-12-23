@@ -156,6 +156,24 @@ fn canonical_warnings(net: &BalancedNetwork) -> Diagnostics {
              with no status"
         ));
     }
+    for (index, svc) in net.static_var_compensators().iter().enumerate() {
+        let identity = svc
+            .extras
+            .get("psse_name")
+            .and_then(serde_json::Value::as_str)
+            .or(svc.uid.as_deref())
+            .map_or_else(
+                || format!("record {}", index + 1),
+                |name| format!("{name:?}"),
+            );
+        warnings.push(
+            &F.record_dropped,
+            format!(
+                "Dropped static var compensator at bus {} ({identity}). A MATPOWER bus shunt cannot represent its voltage control or reactive limits.",
+                svc.bus
+            ),
+        );
+    }
     let mut shunts_per_bus = BTreeMap::<BusId, usize>::new();
     let switched_shunts = net
         .shunts()

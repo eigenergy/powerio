@@ -1888,7 +1888,7 @@ impl DssWriter {
                 part.terminal_map = map;
                 part.p_nom = vec![l.p_nom[i]];
                 part.q_nom = vec![l.q_nom[i]];
-                part.voltage_model = loads::phase_model(&l.voltage_model, i);
+                part.voltage_model = crate::load_branch::phase_model(&l.voltage_model, i);
                 // Whole-bank voltage and power-factor spellings must not override
                 // the selected branch's typed values.
                 for key in ["conn", "kv", "pf"] {
@@ -1966,11 +1966,11 @@ impl DssWriter {
         });
         let mut extras = l.extras.clone();
         strip_emitted_extras(&mut extras, &["kv", "phases", "conn"]);
-        // q that came from a power factor goes back as pf=, so the
-        // engine recomputes its own kvar bit for bit.
+        // Keep the native spelling only while it gives the typed dispatch.
+        // A source hint can survive an edit to either power, even through IR.
         let reactive = match extras.remove("pf").and_then(|v| v.as_f64()) {
-            Some(pf) => format!("pf={}", num(pf)),
-            None => format!("kvar={}", num(kvar)),
+            Some(pf) if loads::factor_matches(kw, kvar, pf) => format!("pf={}", num(pf)),
+            _ => format!("kvar={}", num(kvar)),
         };
         let mut s = format!(
             "New Load.{} bus1={} phases={phases} conn={conn} kv={} kw={} {reactive}",
@@ -2044,11 +2044,10 @@ impl DssWriter {
             }
             DistLoadVoltageModel::Exponential {
                 gamma_p, gamma_q, ..
-            } if matches!(
-                l.voltage_model,
-                DistLoadVoltageModel::BoundedExponential { .. }
-            ) =>
-            {
+            } => {
+                // Nominal and bounded exponentials share OpenDSS model 4. The
+                // per-phase exponents were split onto their own loads above, so
+                // the first entry is this element's exponent.
                 extras.remove("cvrwatts");
                 extras.remove("cvrvars");
                 let _ = write!(
@@ -2057,12 +2056,15 @@ impl DssWriter {
                     num(gamma_p[0]),
                     num(gamma_q[0])
                 );
-            }
-            DistLoadVoltageModel::Exponential { .. } => {
-                self.warn(&C::EMIT_DSS_VALUE_SUBSTITUTED, format!(
-                    "load {}: exponential voltage model has no OpenDSS load model code; emitted constant power",
-                    l.name
-                ));
+                if !matches!(
+                    l.voltage_model,
+                    DistLoadVoltageModel::BoundedExponential { .. }
+                ) {
+                    self.warn(&C::EMIT_DSS_VALUE_SUBSTITUTED, format!(
+                        "load {}: nominal exponential voltage model emitted as OpenDSS model=4; OpenDSS applies its native voltage-band fallback outside the nominal voltage interval",
+                        l.name
+                    ));
+                }
             }
         }
     }

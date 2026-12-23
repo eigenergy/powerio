@@ -50,6 +50,7 @@ use crate::{Error, Result};
 use routing::{Detection, JsonClass, SourceFormat as DetectedFormat, TransmissionFormat};
 
 mod cgmes;
+mod current;
 mod decode;
 mod egret;
 pub(crate) mod element_map;
@@ -155,6 +156,32 @@ pub enum TargetFormat {
 }
 
 impl TargetFormat {
+    /// Whether the balanced writer loses a numeric zero MVA bound to the
+    /// target's unbounded convention. Make the decision for every new target.
+    const fn zero_means_unlimited(self) -> bool {
+        match self {
+            Self::Matpower
+            | Self::MatpowerAcDc
+            | Self::PowerModelsJson
+            | Self::Psse { .. }
+            | Self::PsseRawx
+            | Self::PowerWorld
+            | Self::Pslf
+            | Self::PandapowerJson
+            | Self::SurgeJson
+            | Self::RavensJson
+            | Self::Ucte => true,
+            Self::EgretJson
+            | Self::SiennaJson { .. }
+            | Self::PowerSystemsJson
+            | Self::Xiidm
+            | Self::Jiidm
+            | Self::Cgmes
+            | Self::Goc3Json
+            | Self::DeepMindOpfDataJson => false,
+        }
+    }
+
     /// Conventional file extension for this format (no leading dot).
     #[must_use]
     pub fn extension(self) -> &'static str {
@@ -1173,36 +1200,11 @@ fn emit_text(
     if let Some(text) = echo_text(module, format) {
         return Ok(TextEmission::faithful(text));
     }
-    let mut conv = match emit_sienna_text(module.value(), module, format) {
-        Some(emission) => emission?,
-        None => emit_value_text(module.value(), format).map_err(core_error)?,
-    };
+    let working = module.value().physical_for_emission().map_err(core_error)?;
+    let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
+    warn_normalized_tap(module.value(), format, &mut conv);
     warn_psse_downgrade(module, format, &mut conv);
     Ok(conv)
-}
-
-/// Emit `net` to a Sienna-family target with the source document `module`
-/// retained for that target, or `None` when `format` is another target.
-fn emit_sienna_text(
-    net: &BalancedNetwork,
-    module: &PioModule<BalancedNetwork>,
-    format: TargetFormat,
-) -> Option<std::result::Result<TextEmission, powerio_core::Error>> {
-    // Both writers validate the thermal limits in `write_document`.
-    let written = match format {
-        TargetFormat::PowerSystemsJson => sienna::powersystems::write(
-            net,
-            module.extensions().get(sienna::powersystems::EXTENSION),
-        ),
-        TargetFormat::SiennaJson { version } => {
-            sienna::write(net, version, module.extensions().get(sienna::EXTENSION))
-        }
-        _ => return None,
-    };
-    Some(written.map_err(core_error).map(|mut emission| {
-        append_emit_warnings(net, format, &mut emission);
-        emission
-    }))
 }
 
 /// Project a crate failure onto the common operation failure type.
@@ -1290,10 +1292,44 @@ fn check_acdc_target(net: &BalancedNetwork, format: TargetFormat) -> Result<()> 
     Ok(())
 }
 
+/// Project fields shared by the text and multi-document writers. Borrow
+/// the source tables unless a target needs different current units or
+/// stripped unit metadata.
+fn project_fields(
+    net: &BalancedNetwork,
+    format: TargetFormat,
+    warnings: &mut Diagnostics,
+) -> Option<BalancedNetwork> {
+    powermodels::warn_switch_projection(net, format, warnings);
+    current::project(net, format, warnings)
+}
+
 /// Serialize a typed network to `format` with no source echo.
+#[cfg(test)]
 pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Result<TextEmission> {
-    net.check_thermal_limits()?;
+    emit_model_text(net, format, &std::collections::BTreeMap::new())
+}
+
+/// One modeled write path for both the stated network and a cost-policy copy.
+/// Retained documents belong to the source module and can supply metadata for
+/// the chosen writer, even after an edit has disabled source replay.
+fn emit_model_text(
+    net: &BalancedNetwork,
+    format: TargetFormat,
+    extensions: &std::collections::BTreeMap<String, Value>,
+) -> Result<TextEmission> {
+    // The Sienna writers check references, including every thermal limit,
+    // inside write_document. Avoid rescanning large rating tables there.
+    if !matches!(
+        format,
+        TargetFormat::SiennaJson { .. } | TargetFormat::PowerSystemsJson
+    ) {
+        net.check_thermal_limits()?;
+    }
     check_acdc_target(net, format)?;
+    let mut projection = Diagnostics::new();
+    let projected = project_fields(net, format, &mut projection);
+    let net = projected.as_ref().unwrap_or(net);
     let mut conv = match format {
         TargetFormat::PowerModelsJson => write_powermodels_json(net),
         TargetFormat::EgretJson => write_egret_json(net),
@@ -1322,8 +1358,12 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
         TargetFormat::MatpowerAcDc => matpower::acdc::write(net)?,
         TargetFormat::Pslf => write_pslf(net),
         TargetFormat::SurgeJson => write_surge_json(net),
-        TargetFormat::SiennaJson { version } => sienna::write(net, version, None)?,
-        TargetFormat::PowerSystemsJson => sienna::powersystems::write(net, None)?,
+        TargetFormat::SiennaJson { version } => {
+            sienna::write(net, version, extensions.get(sienna::EXTENSION))?
+        }
+        TargetFormat::PowerSystemsJson => {
+            sienna::powersystems::write(net, extensions.get(sienna::powersystems::EXTENSION))?
+        }
         TargetFormat::RavensJson => write_ravens_json(net),
         TargetFormat::Goc3Json => {
             return Err(Error::WriteUnsupported {
@@ -1342,25 +1382,48 @@ pub(crate) fn emit_value_text(net: &BalancedNetwork, format: TargetFormat) -> Re
         }
         TargetFormat::Ucte => ucte::write_ucte(net)?,
     };
+    conv.diagnostics.extend(projection.into_records());
     append_emit_warnings(net, format, &mut conv);
     Ok(conv)
 }
 
+/// Count disconnected devices too. Their parameters and their switching state are lost.
+fn static_var_compensator_loss(net: &BalancedNetwork) -> Option<String> {
+    let count = net.static_var_compensators().len();
+    (count != 0).then(|| {
+        format!("{count} static var compensator(s) dropped because this writer does not model them")
+    })
+}
+
+fn switch_loss(net: &BalancedNetwork) -> Option<String> {
+    let count = net.switches().len();
+    (count != 0).then(|| {
+        format!("{count} switch(es) dropped along with their states and limits. Check the resulting connectivity.")
+    })
+}
+
 /// Shared post-writer checks for scalar and time-series canonical emission.
 fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut TextEmission) {
-    let legacy_family = match format {
-        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
-        TargetFormat::PowerModelsJson => Some(&codes::EMIT_POWERMODELS),
-        TargetFormat::Psse { .. } | TargetFormat::PsseRawx => Some(&codes::EMIT_PSSE),
-        TargetFormat::PowerWorld => Some(&codes::EMIT_POWERWORLD),
-        TargetFormat::Pslf => Some(&codes::EMIT_PSLF),
-        TargetFormat::PandapowerJson => Some(&codes::EMIT_PANDAPOWER),
-        TargetFormat::SurgeJson => Some(&codes::EMIT_SURGE),
-        TargetFormat::RavensJson => Some(&codes::EMIT_RAVENS),
-        TargetFormat::Ucte => Some(&codes::EMIT_UCTE),
-        _ => None,
-    };
-    if let Some(family) = legacy_family {
+    if matches!(
+        format,
+        TargetFormat::PowerModelsJson
+            | TargetFormat::PandapowerJson
+            | TargetFormat::Pslf
+            | TargetFormat::PowerWorld
+            | TargetFormat::SurgeJson
+    ) {
+        let dropped = &format.emit_family().record_dropped;
+        if let Some(message) = static_var_compensator_loss(net) {
+            conv.push(dropped, message);
+        }
+        if format != TargetFormat::PowerModelsJson
+            && let Some(message) = switch_loss(net)
+        {
+            conv.push(dropped, message);
+        }
+    }
+    if format.zero_means_unlimited() {
+        let family = format.emit_family();
         // Name the element only for a zero limit, so an emission without one
         // allocates nothing per branch.
         let mut warn = |identity: &dyn Fn() -> String, field: &str, limit: f64| {
@@ -1385,6 +1448,7 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
             }
         }
         for (row, transformer) in net.transformers_3w().iter().enumerate() {
+            let ratings = transformer.stored_winding_rating_sets();
             for (side, winding) in transformer.windings.iter().enumerate() {
                 let identity = || {
                     format!(
@@ -1401,14 +1465,13 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
                 ] {
                     warn(&identity, field, limit);
                 }
-                for rating in transformer.winding_rating_sets(side) {
+                for rating in &ratings[side] {
                     warn(&identity, &rating.name, rating.rate_mva);
                 }
             }
         }
     }
     conv.diagnostics.extend(sincal_source_omitted(net));
-    warn_normalized_tap(net, format, conv);
     warn_missing_reference(net, format, conv);
     warn_dropped_frequency(net, format, conv);
     warn_dropped_locations(net, format, conv);
@@ -1515,11 +1578,8 @@ pub fn emit_with_options(
         );
     }
     if format == TargetFormat::Cgmes {
-        let (working, mut diagnostics) = if options.is_default() {
-            (module.value().clone(), Vec::new())
-        } else {
-            apply_emit_cost_policy(module.value(), options).map_err(core_error)?
-        };
+        let (working, mut diagnostics) =
+            prepare_for_emission(module.value(), options).map_err(core_error)?;
         let (artifacts, format_diagnostics) = cgmes::artifacts(&working).map_err(core_error)?;
         diagnostics.extend(format_diagnostics.into_records());
         diagnostics.extend(sincal_source_omitted(&working));
@@ -1581,15 +1641,10 @@ pub fn __emit_pypsa_csv_with_options(
     if module.value().ac_dc_equivalent().is_some() {
         return Err(core_error(Error::UnsupportedAcDc));
     }
-    let (working, mut diagnostics) = if options.is_default() {
-        (None, Vec::new())
-    } else {
-        let (network, diagnostics) =
-            apply_emit_cost_policy(module.value(), options).map_err(core_error)?;
-        (Some(network), diagnostics)
-    };
+    let (working, mut diagnostics) =
+        prepare_for_emission(module.value(), options).map_err(core_error)?;
     let (artifacts, format_diagnostics, map) =
-        pypsa::pypsa_csv_artifacts_with_map(working.as_ref().unwrap_or(module.value()));
+        pypsa::pypsa_csv_artifacts_with_map(&working, normalized_tap_warning(module.value()));
     diagnostics.extend(format_diagnostics);
     diagnostics.extend(sincal_source_omitted(module.value()));
     powerio_core::attach_retention_details(
@@ -1630,24 +1685,24 @@ fn emit_text_with_options(
         return emit_text(module, format);
     }
     let (working, policy_warnings) =
-        apply_emit_cost_policy(module.value(), options).map_err(core_error)?;
-    let mut conv = match emit_sienna_text(&working, module, format) {
-        Some(emission) => emission?,
-        None => emit_value_text(&working, format).map_err(core_error)?,
-    };
+        prepare_for_emission(module.value(), options).map_err(core_error)?;
+    let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
+    warn_normalized_tap(module.value(), format, &mut conv);
     conv.prepend(policy_warnings);
     Ok(conv)
 }
 
-/// Apply the emission cost policy to a copy of `net` and report what it did.
-///
-/// Shared by the text and directory writers so both surfaces run one policy and
-/// describe it with the same findings. The caller's network is never mutated.
-pub(crate) fn apply_emit_cost_policy(
-    net: &BalancedNetwork,
+/// Fresh writers and cost patches both expect physical units. Borrow
+/// ordinary networks unless the caller asked for a policy edit.
+fn prepare_for_emission<'a>(
+    net: &'a BalancedNetwork,
     options: &EmitOptions,
-) -> Result<(BalancedNetwork, Vec<Diagnostic>)> {
-    let mut working = net.clone();
+) -> Result<(std::borrow::Cow<'a, BalancedNetwork>, Vec<Diagnostic>)> {
+    let working = net.physical_for_emission()?;
+    if options.is_default() {
+        return Ok((working, Vec::new()));
+    }
+    let mut working = working.into_owned();
     let report =
         working.apply_gen_cost_policy(&options.gen_cost_patches, options.missing_gen_cost)?;
     let mut policy_warnings = Diagnostics::new();
@@ -1679,7 +1734,10 @@ pub(crate) fn apply_emit_cost_policy(
             },
         );
     }
-    Ok((working, policy_warnings.into_records()))
+    Ok((
+        std::borrow::Cow::Owned(working),
+        policy_warnings.into_records(),
+    ))
 }
 
 /// Allocate a circuit id for an element keyed by `key` — a bus for loads/shunts,
@@ -2280,8 +2338,12 @@ pub(super) fn warn_winding_rating_sets(
 ) {
     for transformer in net.transformers_3w() {
         let [i, j, k] = transformer.windings.each_ref().map(|winding| winding.bus);
-        for index in 0..3 {
-            for rating in transformer.winding_rating_sets(index) {
+        for (index, sets) in transformer
+            .stored_winding_rating_sets()
+            .into_iter()
+            .enumerate()
+        {
+            for rating in sets {
                 warnings.push(
                     &family.rating_set_dropped,
                     format!(
@@ -2420,8 +2482,9 @@ pub(super) fn thermal_limit_differs(value: f64, reference: f64) -> bool {
     value.is_finite() && value != reference
 }
 
-/// Set a bus's kind through the `bus_pos` index, leaving Isolated buses alone.
-/// Shared by the readers that derive bus kinds from generator/slack tables.
+/// Callers choose which controllers participate in their format. A PV controller
+/// sharing a bus with a slack cannot demote that reference. An isolated
+/// bus stays isolated, regardless of the generator row order.
 pub(crate) fn set_bus_kind(
     buses: &mut [Bus],
     bus_pos: &HashMap<BusId, usize>,
@@ -2429,7 +2492,7 @@ pub(crate) fn set_bus_kind(
     kind: BusType,
 ) {
     if let Some(&idx) = bus_pos.get(&bus)
-        && buses[idx].kind != BusType::Isolated
+        && !matches!(buses[idx].kind, BusType::Isolated | BusType::Ref)
     {
         buses[idx].kind = kind;
     }

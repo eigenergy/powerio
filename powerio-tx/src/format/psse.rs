@@ -154,11 +154,11 @@ fn psse_extra_rating_values(
 fn psse_winding_extra_rating_values(
     transformer: &Transformer3W,
     winding: usize,
+    rating_sets: &[BranchRatingSet],
     warnings: &mut Diagnostics,
 ) -> [f64; PSSE_EXTRA_BRANCH_RATINGS] {
     let label = three_winding_label(transformer, winding);
-    let rating_sets = transformer.winding_rating_sets(winding);
-    psse_extra_rating_slots(&rating_sets, |rating, slot| {
+    psse_extra_rating_slots(rating_sets, |rating, slot| {
         let set = format!("{label} rating set {}={} MVA", rating.name, rating.rate_mva);
         let Some(slot) = slot else {
             let message = format!("{set} dropped: PSS/E v34/v35 has twelve ratings per winding");
@@ -1832,6 +1832,8 @@ fn write_psse_rev_inner(
             num(t.star_vm),
             num(t.star_va)
         );
+        // Revision 33 has already reported these sets as unsupported.
+        let ratings = modern.then(|| t.stored_winding_rating_sets());
         for (winding_index, w) in t.windings.iter().enumerate() {
             let control = w.control.as_ref();
             if control.is_some_and(|control| control.mode == TransformerControlMode::DcLineQuantity)
@@ -1904,11 +1906,15 @@ fn write_psse_rev_inner(
                 rev,
                 node,
             );
-            if modern {
+            if let Some(ratings) = &ratings {
                 // Twelve winding ratings followed by revision-specific control
                 // columns, including the winding node in its stated position.
-                let extra_ratings =
-                    psse_winding_extra_rating_values(t, winding_index, &mut warnings);
+                let extra_ratings = psse_winding_extra_rating_values(
+                    t,
+                    winding_index,
+                    &ratings[winding_index],
+                    &mut warnings,
+                );
                 let _ = writeln!(
                     s,
                     "{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {control}",
@@ -3679,13 +3685,18 @@ fn parse_psse_source_inner(
     let mut impedance_tables: BTreeMap<u32, Vec<ImpedanceCorrectionPoint>> = BTreeMap::new();
     let mut impedance_references = Vec::new();
     let mut static_var_compensators = Vec::new();
-    let mut series_facts = 0usize;
 
     // Sections appear in fixed order, each ended by a record whose first field is
     // `0`. We read the ones we model and treat the rest as skipped.
     let mut section = Section::Bus;
     let mut saw_bus_marker = false;
-    let mut skipped_section_name: Option<String> = None;
+    let mut section_name = String::from("BUS");
+    // The substation pass needs the original equipment records. Remember
+    // the boundaries identified here, including bare zeros, so it need not
+    // guess them a second time or treat a continuation as a section break.
+    let mut section_start = lines.offset;
+    let mut equipment = Vec::new();
+    let mut substations = None;
     while let Some((start, raw)) = lines.next_line() {
         let line = raw.trim();
         if line.is_empty() {
@@ -3699,14 +3710,30 @@ fn parse_psse_source_inner(
         }
         if is_terminator(line) {
             warnings.leave_record();
-            // The terminator names the section that begins next ("…, BEGIN
-            // SWITCHED SHUNT DATA"); read that rather than counting, so the many
-            // unmodeled sections between transformers and switched shunts don't
-            // throw off the position.
-            let next_section = section_after_marker(line, raw_rev);
-            skipped_section_name =
-                introduced_section_name(line).filter(|_| matches!(next_section, Section::Skip));
-            section = next_section;
+            if raw_rev >= 34
+                && start > section_start
+                && let Some(name) = section.equipment_table()
+            {
+                equipment.push((name, &source[section_start..start]));
+            }
+            section_start = lines.offset;
+            // Labels can jump over empty sections. An unlabelled zero
+            // advances by one section, including sections we do not model.
+            section_name = introduced_section_name(line).unwrap_or_else(|| {
+                let ended = ended_section_name(line);
+                // An empty system-wide block can precede the first bus.
+                let current = if raw_rev >= 34
+                    && buses.is_empty()
+                    && !saw_bus_marker
+                    && matches!(section, Section::Bus)
+                {
+                    "SYSTEM-WIDE"
+                } else {
+                    &section_name
+                };
+                following_section(ended.as_deref().unwrap_or(current), raw_rev).to_owned()
+            });
+            section = section_from_name(&section_name);
             saw_bus_marker |= matches!(section, Section::Bus);
             continue;
         }
@@ -3728,6 +3755,7 @@ fn parse_psse_source_inner(
                 // The v34+ system-wide block precedes the bus data; capture its
                 // solver keyword lines (this is the first one that triggered).
                 section = Section::SystemWide;
+                "SYSTEM-WIDE".clone_into(&mut section_name);
                 parse_solver_line(&f, &mut solver, warnings);
             }
             Section::Bus => {
@@ -3975,25 +4003,45 @@ fn parse_psse_source_inner(
                 }
             }
             Section::Facts => {
+                let name = f.first().map_or("", |value| value.trim());
+                let terminals = facts_terminals(
+                    f.get(1).map_or("", Cow::as_ref),
+                    f.get(2).map_or("", Cow::as_ref),
+                )
+                .map_err(|problem| Error::FormatRead {
+                    format: FMT,
+                    message: format!(
+                        "PSS/E FACTS device {name:?} {problem} at line {} (use 0 for a shunt)",
+                        source[..start].lines().count() + 1
+                    ),
+                })?;
                 let index = static_var_compensators.len();
-                match read_shunt_facts(&f, raw_rev, &bus_base_kv, warnings)? {
-                    Some((svc, node)) => {
-                        static_var_compensators.push(svc);
-                        if node != 0 {
-                            regulating_nodes.push(PendingRegulatingNode {
-                                target: RegulatingNodeTarget::StaticVarCompensator(index),
-                                node,
-                            });
-                        }
+                if let Some((svc, node)) =
+                    read_shunt_facts(&f, terminals, raw_rev, &bus_base_kv, warnings)?
+                {
+                    static_var_compensators.push(svc);
+                    if node != 0 {
+                        regulating_nodes.push(PendingRegulatingNode {
+                            target: RegulatingNodeTarget::StaticVarCompensator(index),
+                            node,
+                        });
                     }
-                    None => series_facts += 1,
                 }
             }
             Section::SystemWide => parse_solver_line(&f, &mut solver, warnings),
+            Section::Skip if raw_rev >= 34 && section_name == "SUBSTATION" => {
+                // Each header opens a nested block of nodes, switches and terminals.
+                substations.get_or_insert(&source[start..]);
+                "SUBSTATION NODE".clone_into(&mut section_name);
+            }
             Section::Skip => {
-                if let Some(name) = skipped_section_name.as_ref() {
-                    *unmodeled_sections.entry(name.clone()).or_default() += 1;
+                if section_name.is_empty() {
+                    return Err(Error::FormatRead {
+                        format: FMT,
+                        message: "cannot determine the section of a populated PSS/E record".into(),
+                    });
                 }
+                *unmodeled_sections.entry(section_name.clone()).or_default() += 1;
             }
         }
     }
@@ -4011,15 +4059,6 @@ fn parse_psse_source_inner(
         &mut transformers_3w,
         warnings,
     );
-    if series_facts > 0 {
-        warnings.push(
-            &codes::READ_PSSE_SECTION_UNSUPPORTED,
-            format!(
-                "PSS/E FACTS DEVICE section: {series_facts} series device record(s) (J nonzero) are not modeled: {}",
-                unmodeled_retention(raw_rev)
-            ),
-        );
-    }
 
     let mut net = BalancedNetwork::from_tables(BalancedNetworkTables {
         name,
@@ -4045,8 +4084,8 @@ fn parse_psse_source_inner(
         source_format: SourceFormat::Psse,
     });
     attach_generator_source_metadata(&mut net, generator_source_metadata)?;
-    if raw_rev >= 34 {
-        super::rawx::read_raw_detailed_connectivity(source, &mut net, warnings)?;
+    if let Some(records) = substations {
+        super::rawx::read_raw_detailed_connectivity(records, &equipment, &mut net, warnings)?;
     }
     if !defer_regulating_nodes {
         apply_pending_regulating_nodes(&mut net, &regulating_nodes, warnings);
@@ -4075,39 +4114,61 @@ enum Section {
     Skip,
 }
 
-/// The section a terminator introduces. Sections we don't model map to
-/// [`Section::Skip`]. Case-insensitive on the marker text, so the number of
-/// skipped sections between the modeled ones doesn't matter.
-fn section_after_marker(line: &str, rev: u32) -> Section {
-    if let Some(name) = introduced_section_name(line) {
-        return section_from_name(&name);
+impl Section {
+    /// Canonical RAW section keys used to resolve substation terminals.
+    fn equipment_table(self) -> Option<&'static str> {
+        match self {
+            Self::Bus => Some("BUS"),
+            Self::Load => Some("LOAD"),
+            Self::FixedShunt => Some("FIXED SHUNT"),
+            Self::SwitchedShunt => Some("SWITCHED SHUNT"),
+            Self::Generator => Some("GENERATOR"),
+            Self::Branch => Some("BRANCH"),
+            Self::Transformer => Some("TRANSFORMER"),
+            Self::TwoTerminalDc => Some("TWO-TERMINAL DC"),
+            Self::Facts => Some("FACTS DEVICE"),
+            _ => None,
+        }
     }
+}
 
-    // Older RAW writers commonly label only the section that ended. Follow
-    // the published record order instead of discarding every later section.
-    match ended_section_name(line).as_deref() {
-        Some("SYSTEM-WIDE") => Section::Bus,
-        Some("BUS") => Section::Load,
-        Some("LOAD") => Section::FixedShunt,
-        Some("FIXED SHUNT" | "FIXED BUS SHUNT") => Section::Generator,
-        Some("GENERATOR" | "GEN") => Section::Branch,
-        Some("BRANCH" | "NON TRANSFORMER BRANCH" | "NON-TRANSFORMER BRANCH") => {
+/// The successor of a section in the revision's record order. Keep names
+/// for skipped sections too. An unknown predecessor needs a new label
+/// before any more data can be interpreted safely.
+fn following_section(name: &str, rev: u32) -> &'static str {
+    match name {
+        "SYSTEM-WIDE" => "BUS",
+        "BUS" => "LOAD",
+        "LOAD" => "FIXED SHUNT",
+        "FIXED SHUNT" | "FIXED BUS SHUNT" => "GENERATOR",
+        "GENERATOR" | "GEN" => "BRANCH",
+        "BRANCH" | "NON TRANSFORMER BRANCH" | "NON-TRANSFORMER BRANCH" => {
             if rev >= 34 {
-                Section::SystemSwitch
+                "SYSTEM SWITCHING DEVICE"
             } else {
-                Section::Transformer
+                "TRANSFORMER"
             }
         }
-        Some("SYSTEM SWITCHING DEVICE") => Section::Transformer,
-        Some("TRANSFORMER" | "TRANSFORMER BRANCH") => Section::Area,
-        Some("AREA" | "AREA INTERCHANGE") => Section::TwoTerminalDc,
-        Some("TWO-TERMINAL DC" | "TWO TERMINAL DC" | "2-TERMINAL DC" | "2 TERMINAL DC") => {
-            Section::VscDc
-        }
-        Some("VSC DC LINE" | "VOLTAGE SOURCE CONVERTER") => Section::ImpedanceCorrection,
-        Some("OWNER") => Section::Facts,
-        Some("FACTS DEVICE" | "FACTS CONTROL DEVICE") => Section::SwitchedShunt,
-        _ => Section::Skip,
+        "SYSTEM SWITCHING DEVICE" => "TRANSFORMER",
+        "TRANSFORMER" | "TRANSFORMER BRANCH" => "AREA",
+        "AREA" | "AREA INTERCHANGE" => "TWO-TERMINAL DC",
+        "TWO-TERMINAL DC" | "TWO TERMINAL DC" | "2-TERMINAL DC" | "2 TERMINAL DC" => "VSC DC LINE",
+        "VSC DC LINE" | "VSC DC" | "VOLTAGE SOURCE CONVERTER" => "IMPEDANCE CORRECTION",
+        "IMPEDANCE CORRECTION" | "TRANSFORMER IMPEDANCE CORRECTION" => "MULTI-TERMINAL DC",
+        "MULTI-TERMINAL DC" | "MULTI TERMINAL DC" => "MULTI-SECTION LINE",
+        "MULTI-SECTION LINE" | "MULTI SECTION LINE" => "ZONE",
+        "ZONE" => "INTER-AREA TRANSFER",
+        "INTER-AREA TRANSFER" | "INTER AREA TRANSFER" => "OWNER",
+        "OWNER" => "FACTS DEVICE",
+        "FACTS DEVICE" | "FACTS CONTROL DEVICE" | "FACTS" => "SWITCHED SHUNT",
+        "SWITCHED SHUNT" => "GNE DEVICE",
+        "GNE DEVICE" | "GNE" => "INDUCTION MACHINE",
+        "INDUCTION MACHINE" if rev >= 34 => "SUBSTATION",
+        // Nested substation records are decoded in the connectivity pass.
+        "SUBSTATION NODE" => "SUBSTATION SWITCHING DEVICE",
+        "SUBSTATION SWITCHING DEVICE" => "SUBSTATION EQUIPMENT TERMINAL",
+        "SUBSTATION EQUIPMENT TERMINAL" | "SUBSTATION TERMINAL" => "SUBSTATION",
+        _ => "",
     }
 }
 
@@ -4115,12 +4176,12 @@ fn section_from_name(name: &str) -> Section {
     match name {
         "BUS" => Section::Bus,
         "LOAD" => Section::Load,
-        "FIXED SHUNT" => Section::FixedShunt,
+        "FIXED SHUNT" | "FIXED BUS SHUNT" => Section::FixedShunt,
         "SWITCHED SHUNT" => Section::SwitchedShunt,
         "GENERATOR" | "GEN" => Section::Generator,
-        "BRANCH" => Section::Branch,
+        "BRANCH" | "NON TRANSFORMER BRANCH" | "NON-TRANSFORMER BRANCH" => Section::Branch,
         "SYSTEM SWITCHING DEVICE" => Section::SystemSwitch,
-        "TRANSFORMER" => Section::Transformer,
+        "TRANSFORMER" | "TRANSFORMER BRANCH" => Section::Transformer,
         "TWO-TERMINAL DC" | "TWO TERMINAL DC" | "2-TERMINAL DC" | "2 TERMINAL DC" => {
             Section::TwoTerminalDc
         }
@@ -4132,9 +4193,10 @@ fn section_from_name(name: &str) -> Section {
     }
 }
 
-/// A record line's first field is `0` (the section terminator).
-fn is_terminator(line: &str) -> bool {
-    fields(line).first().map(Cow::as_ref) == Some("0")
+/// A section terminator starts with an unquoted zero. A quoted '0'
+/// can be a device name, which the field decoder would also return as 0.
+pub(super) fn is_terminator(line: &str) -> bool {
+    line.trim_start().starts_with('0') && fields(line).first().map(Cow::as_ref) == Some("0")
 }
 
 /// The lines of the RAW text, each with the byte offset of its first
@@ -4538,7 +4600,7 @@ fn ended_section_name(line: &str) -> Option<String> {
 
 /// Warn about non-empty PSS/E sections the reader does not model
 /// (multi-terminal DC, substation/node, multi-section line, induction machine,
-/// series FACTS, GNE, owner/zone, ...). Counts come from the parser
+/// GNE, owner/zone, ...). Counts come from the parser
 /// pass itself, so bare `0` terminators and malformed continuation boundaries are
 /// classified the same way as the records that get skipped. No emission target
 /// names revision 32, so a revision 32 source is never written back as its own
@@ -5480,6 +5542,55 @@ fn facts_regulated_bus(extras: &Extras) -> Option<BusId> {
         .map(BusId)
 }
 
+/// Both terminals must be stated, even for devices the reader will omit.
+/// Accept integer-valued decimals, but never truncate a series bus to zero.
+pub(super) fn facts_terminals(i: &str, j: &str) -> std::result::Result<(usize, usize), String> {
+    let terminal = |label: &str, value: &str| {
+        if value.trim().is_empty() {
+            return Err(format!("is missing {label}"));
+        }
+        let number = value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.fract() == 0.0)
+            .ok_or_else(|| format!("has invalid {label} {value:?}"))?;
+        crate::format::id_from_f64(number, label)
+    };
+    let ibus = terminal("I", i)?;
+    if ibus == 0 {
+        return Err("has zero bus I".into());
+    }
+    Ok((ibus, terminal("J", j)?))
+}
+
+/// Series devices have no typed element. Keep each source key in its
+/// own diagnostic. RAW has a byte span, RAWX has a zero-based table row.
+pub(super) fn series_facts_diagnostic(
+    name: &str,
+    i: usize,
+    j: usize,
+    rev: u32,
+    rawx_row: Option<usize>,
+) -> crate::Diagnostic {
+    let mut details = serde_json::Map::new();
+    details.insert("name".into(), Value::from(name));
+    details.insert("ibus".into(), Value::from(i));
+    details.insert("jbus".into(), Value::from(j));
+    let retention = if let Some(row) = rawx_row {
+        details.insert("row".into(), Value::from(row));
+        "preserved only in a same-format RAWX echo, dropped on any other write"
+    } else {
+        unmodeled_retention(rev)
+    };
+    crate::Diagnostic::of(
+        &codes::READ_PSSE_SECTION_UNSUPPORTED,
+        format!("PSS/E FACTS DEVICE section: series device {name:?} (I={i}, J={j}) is not modeled: {retention}"),
+    )
+    .with_details(details)
+    .expect("four fixed FACTS detail keys fit the diagnostic bounds")
+}
+
 /// Read a FACTS device record. A shunt device (`J = 0`) becomes a
 /// [`StaticVarCompensator`] with its regulating node, or `None` for a series
 /// device, which the model has no element for.
@@ -5493,6 +5604,7 @@ fn facts_regulated_bus(extras: &Extras) -> Option<BusId> {
 #[allow(clippy::float_cmp)] // exact: a retained field is restated only when it maps to the typed value
 fn read_shunt_facts(
     f: &[Cow<'_, str>],
+    (i, j): (usize, usize),
     raw_rev: u32,
     bus_base_kv: &BTreeMap<BusId, f64>,
     warnings: &mut Diagnostics,
@@ -5500,11 +5612,12 @@ fn read_shunt_facts(
     // NAME, I, J, MODE, PDES, QDES, VSET, SHMX, TRMX, VTMN, VTMX, VSMX, IMX,
     // LINX, RMPCT, OWNER, SET1, SET2, VSREF, then REMOT and MNAME before
     // revision 34 (which appends NREG), then FCREG, NREG, MNAME in 35.
-    if id_at(f, 2, 0)? != 0 {
+    let name = f.first().map_or("", |name| name.trim());
+    let bus = BusId(i);
+    if j != 0 {
+        warnings.record(series_facts_diagnostic(name, i, j, raw_rev, None));
         return Ok(None);
     }
-    let bus = BusId(id_at(f, 1, 0)?);
-    let name = f.first().map_or("", |name| name.trim());
     let kv = bus_base_kv.get(&bus).copied().unwrap_or(0.0);
     let kv = if kv.is_finite() && kv > 0.0 {
         kv
@@ -6442,10 +6555,8 @@ fn read_transformer_3w(
         extras,
     };
     transformer.set_winding_in_service(windings_in_service);
-    for (winding, line) in [l3, l4, l5].into_iter().enumerate() {
-        transformer
-            .set_winding_rating_sets(winding, read_extra_branch_ratings(line, 3, raw_rev >= 34)?);
-    }
+    let ratings = |line| read_extra_branch_ratings(line, 3, raw_rev >= 34);
+    transformer.store_winding_rating_sets(&[ratings(l3)?, ratings(l4)?, ratings(l5)?]);
     Ok((transformer, control_nodes))
 }
 
@@ -11477,9 +11588,7 @@ Q
         close_to(terminal.calc_active_loss(), 4.441_378_558_509, 1e-9);
     }
 
-    #[test]
-    fn reads_and_writes_a_two_terminal_dc_line() {
-        let raw = r"0, 100.00, 33, 0, 0, 60.00 / x
+    const TWO_TERMINAL_LINE: &str = r"0, 100.00, 33, 0, 0, 60.00 / x
 CASE
 COMMENT
 1,'B1          ', 230.0,3,1,1,1,1.0,0.0,1.1,0.9,1.1,0.9
@@ -11498,7 +11607,127 @@ COMMENT
 0 / END OF TWO-TERMINAL DC DATA, BEGIN VSC DC LINE DATA
 Q
 ";
-        let net = parse_psse(raw).unwrap();
+
+    fn iidm_projection(
+        net: &BalancedNetwork,
+        target: TargetFormat,
+    ) -> (BalancedNetwork, Vec<Diagnostic>) {
+        let out = crate::format::emit_value_text(net, target).unwrap();
+        let read = match target {
+            TargetFormat::Xiidm => crate::format::xiidm::parse_xiidm_source,
+            TargetFormat::Jiidm => crate::format::xiidm::parse_jiidm_source,
+            _ => unreachable!(),
+        };
+        (
+            read(&out.text, &mut Diagnostics::new()).unwrap(),
+            out.diagnostics,
+        )
+    }
+
+    #[test]
+    fn iidm_preserves_psse_lcc_losses_and_reports_the_control_projection() {
+        use crate::network::HvdcConverterKind;
+        for (mode, demand) in [(1, 350.0), (2, 700.0), (0, 350.0)] {
+            let raw =
+                TWO_TERMINAL_LINE.replace("1, 2.5, 350.0,", &format!("{mode}, 2.5, {demand},"));
+            let net = parse_psse(&raw).unwrap();
+            for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+                let (back, diagnostics) = iidm_projection(&net, target);
+                let line = &back.hvdc()[0];
+                for station in [&line.converter1, &line.converter2] {
+                    let station = station.as_ref().unwrap();
+                    assert_eq!(station.kind, HvdcConverterKind::Lcc);
+                    assert_eq!(station.voltage_regulator_on, None);
+                    close(station.power_factor.unwrap(), 1.0);
+                }
+                close(line.resistance_ohm.unwrap(), 2.5);
+                close(line.nominal_voltage_kv.unwrap(), 500.0);
+                close(line.pf, 350.0);
+                close(line.pt, 348.775);
+                assert_eq!(line.in_service, mode != 0);
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.code().ends_with(".FIELD_DROPPED")
+                            && d.message().contains("LCC")
+                            && d.message().contains("power factor"))
+                );
+                assert!(
+                    !diagnostics
+                        .iter()
+                        .any(|d| d.message().contains("its own loss model"))
+                );
+                let (twice, _) = iidm_projection(&back, target);
+                assert_eq!(line.converter1, twice.hvdc()[0].converter1);
+            }
+            assert_eq!(net.hvdc()[0].resistance_ohm, None);
+        }
+    }
+
+    #[test]
+    fn iidm_lcc_does_not_restore_stale_psse_parameters() {
+        use crate::network::HvdcConverterKind;
+        let mut net = parse_psse(TWO_TERMINAL_LINE).unwrap();
+        let edited = &mut net.hvdc_mut()[0];
+        edited.pt = 345.0;
+        edited.qf = -35.0;
+        edited.qt = -69.0;
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let (back, diagnostics) = iidm_projection(&net, target);
+            let line = &back.hvdc()[0];
+            close(line.pt, 345.0);
+            close(line.resistance_ohm.unwrap(), 5.0 / 0.49);
+            let rectifier = line.converter1.as_ref().unwrap();
+            assert_eq!(rectifier.kind, HvdcConverterKind::Lcc);
+            close(rectifier.power_factor.unwrap(), 1.0 / 1.01_f64.sqrt());
+            close(
+                line.converter2.as_ref().unwrap().power_factor.unwrap(),
+                1.0 / 1.04_f64.sqrt(),
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("RDC") && d.message().contains("setpoint"))
+            );
+        }
+    }
+
+    #[test]
+    fn iidm_diagnoses_a_psse_schedule_without_a_dc_voltage() {
+        let raw = TWO_TERMINAL_LINE.replace(", 500.0,", ", 0.0,");
+        let net = parse_psse(&raw).unwrap();
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let (_, diagnostics) = iidm_projection(&net, target);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.code().ends_with(".FIELD_DROPPED")
+                        && d.message().contains("PSS/E LCC")
+                        && d.message().contains("VSC"))
+            );
+        }
+    }
+
+    #[test]
+    fn iidm_keeps_the_inverter_schedule_at_the_stated_terminal_powers() {
+        let raw = TWO_TERMINAL_LINE.replace(", 350.0,", ", -350.0,");
+        let net = parse_psse(&raw).unwrap();
+        for target in [TargetFormat::Xiidm, TargetFormat::Jiidm] {
+            let (back, diagnostics) = iidm_projection(&net, target);
+            let line = &back.hvdc()[0];
+            close(line.pf, 351.225);
+            close(line.pt, 350.0);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("RDC") && d.message().contains("setpoint"))
+            );
+        }
+    }
+
+    #[test]
+    fn reads_and_writes_a_two_terminal_dc_line() {
+        let net = parse_psse(TWO_TERMINAL_LINE).unwrap();
         assert_eq!(net.hvdc().len(), 1, "the two-terminal DC line was read");
         let dc = &net.hvdc()[0];
         assert_eq!(dc.from, BusId(4), "rectifier bus is the from end");
@@ -12498,7 +12727,7 @@ Q
             lines
                 .iter()
                 .any(|line| line.contains("READ.PSSE.SECTION_UNSUPPORTED")
-                    && line.contains("1 series device record(s)")),
+                    && line.contains("series device \"SERIES 1\" (I=2, J=3)")),
             "{lines:?}"
         );
 

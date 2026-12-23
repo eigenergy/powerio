@@ -35,6 +35,7 @@ vi.mock('./artifacts', () => ({ download: vi.fn(), ArtifactStore: class {
   dispose() {}
 } }));
 import { ConverterController } from './controller';
+import { ArtifactStore } from './artifacts';
 import { BlobReader, BlobWriter, ZipWriter } from '@zip.js/zip.js';
 
 async function archive(name: string, path: string) {
@@ -67,6 +68,21 @@ beforeEach(() => {
   vi.stubGlobal('location', { hash: '' });
 });
 const file = (name: string) => new File(['mpc.version = 2;'], name);
+
+test('a file selected while Clear all is removing artifacts stays in the new batch', async () => {
+  const controller = new ConverterController();
+  await controller.addFiles([file('old.m')]);
+  const store = vi.spyOn(ArtifactStore.prototype, 'clear').mockImplementationOnce(
+    () => new Promise<void>(resolve => setImmediate(resolve)),
+  );
+  try {
+    await Promise.all([controller.clear(), controller.addFiles([file('next.m')])]);
+    expect(controller.state.jobs.map(job => job.name)).toEqual(['next.m']);
+  } finally {
+    store.mockRestore();
+    controller.dispose();
+  }
+});
 
 test('unavailable acquisitions cannot bypass rejection through retry or interpretation controls', async () => {
   const controller = new ConverterController();

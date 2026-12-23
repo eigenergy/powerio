@@ -211,10 +211,13 @@ fn rich_writer_warnings_cover_simple_formats() {
         &pm.render_diagnostics(),
         "voltage dependent load model"
     ));
-    assert!(!has_warning(
+    // A hand-built rating carries no source current base.
+    assert!(has_warning(
         &pm.render_diagnostics(),
         "branch current rating"
     ));
+    let json: Value = serde_json::from_str(&pm.text).unwrap();
+    assert!(json["branch"]["1"].get("c_rating_a").is_none());
     // PowerModels carries the named rating sets as the PowerIO `rating_sets`
     // extension key.
     assert!(!has_warning(&pm.render_diagnostics(), "rating set"));
@@ -434,6 +437,32 @@ fn pandapower_json_round_trips_core_and_echoes_source() {
     std::fs::write(&inferred_path, &conv.text).unwrap();
     let inferred = parse_file(&inferred_path, None).unwrap().network;
     assert_eq!(inferred.source_format(), SourceFormat::PandapowerJson);
+}
+
+/// A PyPSA `PQ` generator and a pandapower static generator sit on PQ buses,
+/// which PowerModels.jl's `correct_bus_types!` makes PV on `parse_file`. The
+/// PowerModels writer keeps the stated type and names the bus.
+#[test]
+fn powermodels_reports_pq_buses_powermodels_jl_makes_pv() {
+    for (fixture, bus) in [("pypsa/example", "3"), ("pandapower/example.json", "7")] {
+        let net = parse_file(data(fixture), None).unwrap().network;
+        let pm = emit_value(&net, TargetFormat::PowerModelsJson).unwrap();
+        let retyped: Vec<_> = pm
+            .diagnostics
+            .iter()
+            .filter(|d| d.code() == "EMIT.POWERMODELS.BUS_RETYPED")
+            .map(powerio_tx::Diagnostic::message)
+            .collect();
+        assert_eq!(retyped.len(), 1, "{fixture}: {:?}", pm.render_diagnostics());
+        assert!(
+            retyped[0].starts_with(&format!(
+                "1 PQ bus(es) with an in-service generator (bus {bus})"
+            )),
+            "{fixture}: {retyped:?}"
+        );
+        let doc: Value = serde_json::from_str(&pm.text).unwrap();
+        assert_eq!(doc["bus"][bus]["bus_type"], 1, "{fixture}");
+    }
 }
 
 #[test]
@@ -902,8 +931,11 @@ fn rich_powermodels_typed_fields_survive_round_trip() {
     let back = parse_powermodels_json(&out.text).unwrap();
     assert_eq!(back.loads().len(), 2);
     assert_eq!(back.branches()[0].calc_terminal_charging(), charging);
-    assert_eq!(back.switches()[0].current_rating, Some(9.0));
-    assert_eq!(back.storage()[0].current_rating, Some(4.2));
+    // A fresh PowerModels document is per-unit. The mixed source numbers
+    // checked above must be divided by the 100 MVA system base exactly once.
+    close(back.branches()[0].current_ratings.unwrap().c_rating_c, 7.0);
+    close(back.switches()[0].current_rating.unwrap(), 0.09);
+    close(back.storage()[0].current_rating.unwrap(), 0.042);
     assert_eq!(
         back.hvdc()[0].cost.as_ref().unwrap().coeffs,
         vec![0.02, 3.0, 10.0]
@@ -1891,13 +1923,20 @@ fn pandapower_genuine_fixture_reads() {
     assert_eq!(dc.vf, 1.01);
     assert!(dc.pmax.is_infinite());
 
-    // The 8-row switch table still warns; ZIP, line conductance, and transformer
-    // magnetizing admittance are typed.
+    // Keep the unsupported switch notice distinct from the loss model remark.
+    // ZIP, line conductance, and transformer magnetizing admittance are typed.
+    let mut codes: Vec<_> = parsed
+        .diagnostics
+        .iter()
+        .map(powerio_core::Diagnostic::code)
+        .collect();
+    codes.sort_unstable();
     assert_eq!(
-        parsed.render_diagnostics().len(),
-        1,
-        "{:?}",
-        parsed.render_diagnostics()
+        codes,
+        [
+            "READ.PANDAPOWER.DCLINE_PF_ONLY",
+            "READ.PANDAPOWER.TABLE_UNSUPPORTED"
+        ]
     );
     assert!(
         parsed.diagnostics.iter().any(|d| d.message()
@@ -2820,6 +2859,23 @@ fn surge_storage_generator_is_not_duplicated_after_canonical_write() {
 }
 
 #[test]
+fn surge_storage_current_uses_the_edited_value_even_when_cleared() {
+    let mut net = parse_str(SURGE_TINY, "surge-json").unwrap().network;
+    assert_eq!(net.storage()[0].current_rating, Some(300.0));
+    for rating in [None, Some(24.0), Some(0.0), Some(300.0)] {
+        net.storage_mut()[0].current_rating = rating;
+        let out = emit_value(&net, TargetFormat::SurgeJson).unwrap();
+        let restored = parse_str(&out.text, "surge-json").unwrap().network;
+        assert_eq!(restored.storage()[0].current_rating, rating);
+        let warned = out.diagnostics.iter().any(|d| {
+            d.message().contains("storage current rating")
+                && d.message().contains("No current unit")
+        });
+        assert_eq!(warned, rating.is_some());
+    }
+}
+
+#[test]
 fn surge_storage_generator_states_output_positive_power() {
     // Surge states a storage unit as a generator: p and q are output and
     // pmin = -charge limit. PowerIO's Storage.ps and qs are withdrawal.
@@ -2867,6 +2923,10 @@ fn surge_storage_generator_states_output_positive_power() {
 fn surge_writer_round_trips_supported_core_fields() {
     let net = rich_audit_network();
     let conv = emit_value(&net, TargetFormat::SurgeJson).unwrap();
+    assert!(has_warning(
+        &conv.render_diagnostics(),
+        "No current unit was specified"
+    ));
     let back = parse_str(&conv.text, "surge-json").unwrap().network;
 
     assert_eq!(back.source_format(), SourceFormat::SurgeJson);
@@ -3422,4 +3482,78 @@ fn pypsa_emission_options_run_the_cost_policy_and_report_it() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&filled_dir);
+}
+
+#[test]
+fn missing_static_var_compensators_are_reported_once_per_target() {
+    use powerio_core::{Destination, PioModule};
+    use powerio_tx::StaticVarCompensator;
+
+    let mut net = parse_matpower_file(data("case9.m")).unwrap();
+    let missing = [
+        TargetFormat::PowerModelsJson,
+        TargetFormat::PandapowerJson,
+        TargetFormat::Pslf,
+        TargetFormat::PowerWorld,
+        TargetFormat::SurgeJson,
+    ];
+    let warnings = |diagnostics: &[powerio_tx::Diagnostic]| {
+        diagnostics
+            .iter()
+            .filter(|d| {
+                d.code().ends_with(".RECORD_DROPPED")
+                    && d.message().contains("static var compensator")
+            })
+            .count()
+    };
+    for target in missing {
+        assert_eq!(warnings(&emit_value(&net, target).unwrap().diagnostics), 0);
+    }
+    for (id, limit) in [(2, 0.002), (3, 0.003)] {
+        let mut svc = StaticVarCompensator::new(BusId(id), -limit, limit);
+        svc.voltage_setpoint_kv = 345.0;
+        svc.in_service = id == 2;
+        net.static_var_compensators_mut().push(svc);
+    }
+    for target in missing {
+        let out = emit_value(&net, target).unwrap();
+        let back = parse_str(&out.text, target.token()).unwrap().network;
+        assert!(back.static_var_compensators().is_empty(), "{target}");
+        assert_eq!(warnings(&out.diagnostics), 1, "{target}");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message().contains("2 static var compensator")),
+            "{target}"
+        );
+    }
+    let pypsa = powerio_tx::__emit_pypsa_csv_with_options(
+        &PioModule::new(net.clone()),
+        &EmitOptions::default(),
+        Destination::memory("out").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(warnings(pypsa.diagnostics()), 1);
+    for target in [
+        TargetFormat::Psse { rev: 35 },
+        TargetFormat::PsseRawx,
+        TargetFormat::Xiidm,
+        TargetFormat::Jiidm,
+    ] {
+        let out = emit_value(&net, target).unwrap();
+        assert_eq!(warnings(&out.diagnostics), 0, "{target}");
+        let back = parse_str(&out.text, target.token()).unwrap().network;
+        let devices = back.static_var_compensators();
+        assert_eq!(devices.len(), 2, "{target}");
+        for expected in net.static_var_compensators() {
+            assert!(
+                devices.iter().any(|svc| {
+                    svc.in_service == expected.in_service
+                        && (svc.b_max_siemens - expected.b_max_siemens).abs() < 1e-12
+                        && (svc.b_min_siemens - expected.b_min_siemens).abs() < 1e-12
+                }),
+                "{target}: {devices:?}"
+            );
+        }
+    }
 }

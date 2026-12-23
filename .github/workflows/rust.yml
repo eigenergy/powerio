@@ -114,18 +114,24 @@ jobs:
     - name: Check the publishable crates on the minimum toolchain
       run: cargo +${{ steps.msrv.outputs.version }} check --locked --workspace --exclude powerio-py --exclude powerio-capi
 
-  # A RUSTSEC advisory against the dependency graph must fail its own job
-  # rather than hide inside a build. deny.toml records the one accepted
-  # finding. The action ships a prebuilt binary, so this needs no toolchain
-  # and no cache.
+  # Run the RustSec check independently. Fetch the pinned upstream binary
+  # directly so an unavailable Docker Hub image cannot prevent the audit.
   advisories:
     name: Advisories (cargo-deny)
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-      with:
-        command: check advisories
+    - name: Check advisories
+      env:
+        VERSION: "0.22.2"
+        SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+      run: |
+        archive="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+        curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$archive.tar.gz" \
+          -o "$RUNNER_TEMP/$archive.tar.gz"
+        echo "$SHA256  $RUNNER_TEMP/$archive.tar.gz" | sha256sum --check
+        tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP" "$archive/cargo-deny"
+        "$RUNNER_TEMP/$archive/cargo-deny" --all-features check advisories
 
   # Own job so a stale schema fails in parallel with clippy and the tests
   # instead of masking them (the #255 merge failure hid both).
@@ -191,11 +197,9 @@ jobs:
       run: bash scripts/terminology-gate.sh
     - name: Documentation symbols
       run: python3 scripts/check-doc-symbols.py
+    # Only --render needs Graphviz. CI compares the committed nodes and edges.
     - name: Architecture map
-      run: |
-        sudo apt-get update -q
-        sudo apt-get install -y -q --no-install-recommends graphviz
-        python3 scripts/check-architecture-map.py
+      run: python3 scripts/check-architecture-map.py
     - name: No deprecated items
       run: bash scripts/deprecated-inventory.sh --assert-empty
     # The release decision paths a tag event would run, exercised on every
@@ -219,7 +223,8 @@ jobs:
     - name: Check problem dependency boundaries
       run: |
         cargo check -p powerio-prob --no-default-features
-        if cargo tree -p powerio-prob --no-default-features --edges normal | grep -q powerio-matrix; then
+        tree=$(cargo tree -p powerio-prob --no-default-features --edges normal)
+        if grep -q powerio-matrix <<<"$tree"; then
           echo "powerio-prob reaches powerio-matrix" >&2; exit 1
         fi
     # The gridfm Parquet export is behind a cargo feature; exercise it (and its

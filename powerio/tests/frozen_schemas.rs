@@ -4,7 +4,7 @@
 use std::path::Path;
 
 const SCHEMA_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/schema");
-const CURRENT_SCHEMA: &str = "pio-ir/0.12.6/schema.json";
+const CURRENT_SCHEMA: &str = "pio-ir/0.12.8/schema.json";
 
 /// The schema files 0.11 releases published, all for documents stating the
 /// integer version 2. This build reads those documents.
@@ -636,6 +636,27 @@ fn assert_reads_documents_of(earlier: &str) {
                     "{earlier}: type {type_name} changed"
                 );
             }
+        } else if name == "AcBusSpecification" {
+            // #1048 clarifies the units of normalized AC inputs. Pin the
+            // corrected description and every published alternative.
+            assert_eq!(
+                definition["description"],
+                concat!(
+                    "One bus of an AC power flow problem, the standard partial specification.\n",
+                    "Powers are MW and MVAr, voltage magnitudes per unit, angles degrees, as\n",
+                    "the network states them."
+                ),
+                "{earlier}: unexpected AC specification units"
+            );
+            let mut expected = definition.clone();
+            expected["description"] = concat!(
+                "One bus of an AC power flow problem, the standard partial specification.\n",
+                "A raw network uses MW, MVAr and degrees. A normalized network uses\n",
+                "per unit and radians. Voltage magnitudes are always per unit.\n",
+                "Use [`AcPfInstance::physical_specification`] for MW, MVAr and degrees."
+            )
+            .into();
+            assert_eq!(current_defs[name], expected, "{earlier}: {name} changed");
         } else if matches!(name.as_str(), "Branch" | "Winding" | "BranchRatingSet") {
             // 0.12 keeps the numeric layout and documents zero/+Infinity.
             // The version-aware reader translates 0.11 zeros; thermal_limit_ir

@@ -14,7 +14,7 @@
 #   (passed when a tag is built or published) requires it to equal it. In a
 #   GitHub Actions run for a `v*` tag, `--release` also requires the tag to be
 #   v<workspace version>.
-# - The published 0.11 schema files keep their exact bytes.
+# - The archived schema files keep their exact bytes.
 # - Every publishable crate carries the one workspace version, and so does
 #   powerio-wasm, whose wasm-pack build npm.yml publishes to npm.
 # - `--release` requires `## Unreleased` in CHANGELOG.md to be empty.
@@ -87,9 +87,27 @@ if schema_id != expected_id:
 
 # Published schema files are served at their URLs forever; their bytes stay.
 for snapshot, expected_hash in {
-    "2/schema.json": "8700329706173edb90924460464673310dabb5f4c5264b96fc0ff03eea42c812",
+    "0.1/schema.json": "1e3a6c3300a5afd82798436fcf79a82c3c21fbcb52bc3459d553607242239f23",
+    "0.12.0/schema.json": "bfee86bbd776dfb4e53c7397b0368534cc0339485ae7dda93dc746caf8e4d327",
+    "0.12.1/schema.json": "b898814bd903b34d15c4e474882f35df3f1ba247eaec2a59db2e6915d2e461f8",
+    "0.12.2/schema.json": "b842b567ce44be44a27a4e867f6b65af48e0bdab39a101d8e0ee203b07159a21",
+    "0.12.3/schema.json": "7351748f3deed75b6305e39fc97fea9f33599ec12dde533672b5cbb44174d7d4",
+    "0.12.4/schema.json": "fe7e6b900bc0cd1a42a637d4dddaf2b2754bb09bfbba4e0ff9895d5922608cf2",
+    "0.12.5/schema.json": "6f27d17033fcda59241652fef52be4bd8565ee809fbca41dc4d22c22ffc4573e",
+    "0.12.6/schema.json": "af061fcc69aef3595a79275951f7996499121d9651bc307fd4abac32c019e99c",
+    "0.12.7/schema.json": "1335b167eb5e803db90bb9fa687b99f51bef607ad60f02310cff9470214604d8",
+    "0.12.8/schema.json": "457cf7e3d69a5af6631ed90f66ee8ad8bfe7c33cfc40460aca285bafda5e4394",
+    "0.2/schema.json": "39f463f408064fe5e316a6ba57b13d89668949750bbf7691753b2a04f9230aff",
+    "0.9/schema.json": "abc3f4bfba169d1fbab7d3cdb12921fa2e0861a5a2de67e9c497b6c67c0ffcdf",
+    "1/schema.json": "052d99b03b17afdb0c87999723e6d9fdd783378c1bd28d4a53969b83c578581a",
+    "2/0.11.1/schema.json": "515a91baebf283c0bf3758d22ff36a91e9366605a5a01715d9aca5207b9c7589",
+    "2/0.11.3/schema.json": "9aecb4d5e90b45e39e7fd2d03fae2dd5dc3c6b27101e19b0003e1e37e0711879",
+    "2/0.11.4/schema.json": "41eab300ba5bd10cc82fd4334ccc805c9a43c29368d77d67d58a2e071c8a1504",
+    "2/0.11.5/schema.json": "4120c3bfe4f7b6922b399177e06391e0081b219c568376e8edd35c82b94acbbd",
+    "2/0.11.6/schema.json": "d8fd8aca23c940f0e6fa09de1bbbf0834108f7ec1a9068ab587d0b665888d977",
     "2/0.11.7/schema.json": "b74ba4faff286efcb07981de515a9787a242280fd6edda966daea7de6ba16cde",
     "2/0.11.8/schema.json": "1f60c37db2acba917779af92fa21239067457ead8d4607529c70f7203382dd54",
+    "2/schema.json": "8700329706173edb90924460464673310dabb5f4c5264b96fc0ff03eea42c812",
 }.items():
     published = Path("docs/schema/pio-ir", snapshot).read_bytes()
     if hashlib.sha256(published).hexdigest() != expected_hash:

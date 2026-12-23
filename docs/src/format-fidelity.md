@@ -1,10 +1,9 @@
 # Formats and fidelity
 
-The [format table](https://github.com/eigenergy/powerio#formats) in the
-repository README lists each format with its token and its read and write
-support. This page covers the numeric conventions, the independent checks each
-reader and writer passes, and, format by format, what a reader keeps and what a
-writer reports.
+The [format catalog](format-catalog.md) lists each format token and its read
+and write support. Use the conventions below to interpret units, signs,
+source retention and conversion diagnostics. The
+[conversion evidence](conversion-evidence.md) lists the independent checks.
 
 ## Conventions
 
@@ -35,6 +34,66 @@ egret's own MATPOWER parser uses the same reductions (bus type as
 `matpower_bustype`, polynomial coefficients reversed to a `{degree: coefficient}`
 map, piecewise to `[[mw, cost], ...]`, impedances left per unit), which is why a
 MATPOWER case taken through powerio to egret JSON matches egret's direct import.
+
+PowerModels branch currents `c_rating_a`, `c_rating_b` and `c_rating_c`
+and switch and storage `current_rating` use the document's unit system.
+With `per_unit=false` a value of 50 denotes 50 MVA at nominal voltage.
+The same current is 0.5 per unit on a 100 MVA base. Fresh PowerModels
+output uses per-unit values. A zero branch current in this format
+means no current limit. The neutral model's numeric `rate_a`, `rate_b`
+and `rate_c` are separate MVA limits. A numeric zero binds in the model.
+PowerModels validation removes zero ratings, so PowerIO reports a loss
+when projecting a binding zero.
+
+The 0.12 typed current fields keep the source numbers in Rust, C, Python
+and Julia. The suffix in a field such as `current_rating_a` does not
+guarantee amperes. Keep the source unit system with these values.
+
+For a newly read PowerModels row, its `extras` carry the current base under
+`org.eigenergy.powerio.powermodels.current` through IR. A writer uses
+this base without changing the source numbers. A subset or normalized
+network also records native ampere units when the new network loses the
+source format. These markers survive IR and stay out of PowerModels
+output. An older IR row can lack that information. PowerIO reports the
+loss and omits a rating that cannot be converted safely. Reparse the
+original PowerModels file when the older IR lacks the base.
+
+Folding line sections through a passthrough bus keeps the current base
+of the rated section. If both PowerModels sections state currents,
+reduction requires a common known base before comparing their limits.
+
+For interchange with ampere limits, one compact rating can be converted
+when both nominal line-to-line voltages are known, positive and equal.
+At voltage `V` kV, `I` A corresponds to `√3 × V × I / 1000` MVA at
+nominal voltage. Unequal voltage levels need separate terminal limits.
+PowerIO keeps an independent apparent-power bound if present and
+diagnoses an unrepresentable current limit.
+
+PowerIO can retain unqualified branch and storage currents in Surge
+JSON. Surge 0.1.9 drops the branch fields `current_rating_a` and
+`c_rating_a` and the storage field `current_rating` on native readback.
+A fresh write warns about these extensions. When converting
+between Surge and an ampere or PowerModels limit, PowerIO omits the
+unverified current with a diagnostic and keeps the separate branch MVA
+rating. Clearing a storage current also removes its retained Surge
+extension from fresh output.
+
+The MATPOWER, PyPSA, XIIDM, JIIDM and Sienna writers report omitted
+storage current limits. Both Sienna JSON and PowerSystems JSON also
+report omitted branch current limits. An apparent power rating only
+bounds current at a specified voltage.
+
+PowerModels uses `status` for switch availability and `state` for
+contact position. PowerIO joins the buses only when both are 1. An
+unavailable switch stays electrically open even if its contacts are
+closed. PowerIO keeps the original pair in the switch extras for IR
+and fresh PowerModels output. Setting the typed switch to closed
+explicitly enables it. Writers that can keep only the electrical
+position report the loss of availability.
+
+If `status` is missing, PowerIO assumes the switch is available.
+If `state` is missing, PowerIO uses `status`, or closed if both are
+missing. A fresh PowerModels write supplies both fields.
 
 The PowerIO PowerModels JSON profile accepts an optional top-level
 `base_frequency` in Hz as a PowerIO metadata extension, not a standard
@@ -73,12 +132,37 @@ PowerModels and egret compute with their own fields only: a transformer or
 switched shunt control, a remote regulated bus, and an HVDC converter's detail
 ride along for PowerIO and do not change what either tool solves.
 
+PowerModels.jl also checks a document as `parse_file` reads it, and its
+`correct_bus_types!` sets bus types from the in-service generators. A PQ bus
+with one becomes PV, where MATPOWER keeps the generator as a fixed injection,
+and a reference bus with none becomes PQ. The writer keeps the stated types and
+reports each such bus as `EMIT.POWERMODELS.BUS_RETYPED`. A PyPSA `PQ`
+generator or a pandapower static generator on a PQ bus is the common case: its
+`voltage_regulation_on = false` rides along, and PowerModels still holds the
+bus voltage.
+
+### Pandapower DC line direction
+
+PowerIO keeps the original buses, voltage setpoints and reactive limits. The
+signed transfer selects the sending terminal. With a 1 MW fixed loss and a 2%
+proportional loss, the powers **into** the link at the from and to buses are
+100 and −97 MW for a +100 MW transfer, −97 and 100 MW for −100 MW, and
+1 and 0 MW for zero. In the stored convention these powers are `pf` and `-pt`.
+
+For a nonpositive setpoint, `pt` is the signed transfer and
+`pf = (1 - rate) * pt + fixed`, with the rate expressed as a fraction.
+Solving for `pt` preserves the stored affine law. A reverse rate of 100%
+or higher falls back to the stated point with a diagnostic. The native
+`max_p_mw` limits the selected sending end. The power flow mapping preserves
+neither the native OPF equation nor two independent directional caps.
+
 ## Element maps
 
-An emission to one of seven balanced targets returns an element map: for each
+An emission to one of nine balanced targets returns an element map: for each
 bus, branch, and generator `uid`, in module order, the row the writer wrote
 for it. The writers that record one are `matpower`, `psse`, `pandapower-json`,
-`pypsa-csv`, `surge-json`, `egret-json`, and `powersystems-json`; `serialize`
+`pypsa-csv`, `surge-json`, `egret-json`, `powersystems-json`, `xiidm` and
+`jiidm`. The `serialize` function
 returns the identity map over the PowerIO IR network. Rust reads it with
 `EmitResult::element_map()` (its sections through `bus()`, `branch()`, and
 `generator()`), C with `pio_emit_result_element_map`, the CLI with
@@ -112,7 +196,12 @@ written for a storage unit) are absent. No two elements share a `(table, index)`
 | `surge-json` | `buses`, `branches`, `generators` | entries of the `network` array | bus: its number; generator: its `id`; branch: none |
 | `egret-json` | `bus`, `branch`, `generator` | position in the written key order, which sorts keys as strings (`"10"` before `"2"`) | the `elements` dictionary key: the bus number, or a 1-based ordinal for branches and generators |
 | `powersystems-json` | the component's `__metadata__.type` (`ACBus`, `Line`, `TapTransformer`, `ThermalStandard`, ...) | components of that type in `data.components` | the component `name`, omitted when another component of the type has the same name |
+| `xiidm` and `jiidm` | `bus`, `line` or `twoWindingsTransformer`, `generator` | elements of the same tag across all voltage levels and subnetworks in document order | the written `id`, absent on node-breaker buses |
 | PowerIO IR (`serialize`) | `buses`, `branches`, `generators` | the element's own position | none |
+
+In IIDM, a closed switch can join several configured buses into one
+calculation bus. That bus maps to `null` because it has no unique row.
+Each configured bus still counts toward the next index.
 
 Look an egret or pandapower row up by its key: an egret `index` follows the
 sorted key order, not the module order, and a pandapower bus row is addressed
@@ -134,9 +223,11 @@ oracle. The conversion matrix covers MATPOWER, PSS/E, and egret sources against
 all five legacy text targets, each PowerWorld output is read back and bridged
 to PowerModels JSON, and the PMread leg covers the PowerModels JSON read side.
 pandapower JSON and PyPSA CSV folders have dedicated import validators, because
-pandapower has its own JSON schema and PyPSA is a directory format; both
-validate the write direction only, since the balanced pandapower JSON and PyPSA
-readers have no external oracle. The three-phase pandapower reader has one.
+pandapower has its own JSON schema and PyPSA is a directory format. The
+general validators check the write direction. For balanced pandapower DC
+lines, `validate_pandapower_dcline.py` checks both directions against native
+`runpp`, including a fresh solve after IR restoration. The three-phase
+pandapower reader has a separate oracle.
 `validate_pandapower_3ph.py` solves each case with pandapower `runpp_3ph`. It
 compares the phase voltages with OpenDSS solving PowerIO's converted deck. It
 runs by hand with pandapower 3.5.6 from `requirements.txt`. DOE GO Challenge 3
@@ -223,6 +314,19 @@ PowSybl's JSON layout: plural array fields for repeated elements, typed
 scalars, and each element's attributes in the order PowSybl's sequential JSON
 reader consumes them.
 
+A PSS/E two-terminal DC record with a positive scheduled voltage can
+supply two LCC stations. The writer uses `VSCHD` as the DC nominal voltage,
+keeps `RDC` when the terminal powers agree with the IIDM circuit and keeps
+the resistance of a disconnected line. An inverter-side schedule or a power
+edit may require an equivalent resistance at the stated transfer. A diagnostic
+identifies that substitution. The fixed power factors describe the AC terminal
+powers, with unity for absent or zero reactive demand. The writer reports
+the loss of the control model. These factors do not predict the firing
+angles, commutation overlap or reactive demand at another operating point.
+A missing voltage or an incompatible schedule produces a diagnostic naming
+the VSC defaults used for missing stations. Explicit IIDM converter stations
+take precedence over PSS/E metadata.
+
 The mapping covers substations, voltage levels, bus breaker and node breaker
 topology, busbar sections, switches, lines, tie and boundary lines, loads,
 generators, batteries, shunts, static VAR compensators, two and three winding
@@ -299,6 +403,16 @@ TopologicalNode mRID is invented; the `bus_breaker_buses` table stays empty and
 counts and the identity rule; `READ.CGMES.CONNECTIVITY_INSUFFICIENT`, an error,
 says which data is missing when a set has neither TopologicalNode records nor
 calculable connectivity, such as a bus branch EQ without TP.
+
+CGMES angle references belong to individual AC islands. A fresh SV file
+states the buses and angle reference of each island. A closed AC tie joins
+components. A DC transfer does not. When an island has several references,
+the writer names the lowest bus ID and reports the others. With none, it
+omits that SV island record and reports the omission. The reader keeps
+stated references. On each component lacking one it considers only local
+in-service equipment in priority order, then external injections, then the
+largest synchronous machine. It reports the choice or the missing reference.
+This does not assign balancing participation.
 
 The calculated topology has limits. SvVoltage observations reference
 TopologicalNodes, so bus voltages keep their defaults and
@@ -557,15 +671,21 @@ system MVA base, so the balanced calculation view uses 100 MVA as its internal
 normalization and does not report a missing source value. Each finding points
 at its record through a source span.
 
-Fresh output writes nodes grouped by country in bus order. A bus keeps its name
-when it is a UCTE node code; otherwise it receives
-`<country><spot><level><busbar>`: the country letter of its area's ISO name,
-else the area number's entry in the UCTE country table in ISO order; the bus id
-in base 36 as the five character spot; the voltage level digit nearest its base
-kV (380 kV when the bus has none); and busbar `1`, bumped on a collision. Each
-derived code is reported with `EMIT.UCTE.VALUE_SUBSTITUTED`. A base kV that is
-not a UCTE level is written under the nearest level with a warning; ohm, kV,
-MW, and ampere values stay physical, so reading the file back expresses them
+Fresh output groups nodes by country in bus order. A bus keeps a valid UCTE
+node code. Otherwise PowerIO uses the country letter of the area's ISO name,
+the bus ID in base 36 as a five character spot, the nearest voltage level digit
+(380 kV when the bus has none) and busbar `1`, bumped on collision. Each
+derived code is reported with `EMIT.UCTE.VALUE_SUBSTITUTED`.
+
+Without an ISO name, the area number selects a country in ISO order.
+PyPowSyBl 1.16.1 accepts prefix `4` as RU. Version 1.17.0 reads it as IE
+and rejects the file. If the numeric fallback would select `4`, PowerIO
+uses the first unused country in ISO order when available. It preserves
+explicit node codes and ISO names, including RU. If all other prefixes
+are in use, PowerIO retains the numeric choice to keep areas distinct.
+
+PowerIO rounds an unsupported base kV to the nearest level with a warning.
+Ohm, kV, MW and ampere values stay physical, so reading the file back expresses them
 per unit on that level. A phase shift becomes a one step symmetrical angle
 regulation, its step solved against the phase regulation written beside it, and
 a voltage control with a tap range becomes a phase regulation; a line joining
@@ -920,10 +1040,11 @@ it does not equate schema acceptance with electrical equivalence.
 
 The writer reproduces PMD's `transform_data_model` (see
 [Distribution networks](distribution.md#powermodelsdistribution-mathematical-model)),
-and the tests hold it to PMD v0.16 exports of PMD's own cases. Findings
-state what the MATHEMATICAL model does not carry: the winding power rating
-(the reader restates impedances on the emergency rating), a load's voltage
-band transitions and dropout, regulator controls, a load without a nominal
+and the tests hold it to PMD v0.16 exports of PMD's own cases. PowerIO
+passes each winding's `sm_nom` through the corresponding virtual transformer.
+It reports a missing nameplate and the base used to recover the impedance.
+Other findings cover load voltage band transitions and dropout,
+regulator controls, a load without a nominal
 voltage (the bus base stands in), and an island no stated base reaches.
 Storage and objects no `map` entry claims are kept untyped.
 

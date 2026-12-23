@@ -162,7 +162,7 @@ fn texas2000_june2016_pwd_matches_its_aux_sibling() {
         common::activsg2000_fetched("Texas2000_June2016.pwd"),
         common::activsg2000_fetched("Texas2000_June2016.AUX"),
     ) else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwd = __parse_pwd(&fs::read(pwd_path).unwrap()).unwrap();
@@ -180,7 +180,7 @@ fn texas2000_june2016_pwd_matches_its_aux_sibling() {
 #[test]
 fn activsg2000_v19_pwd_decodes() {
     let Some(path) = common::activsg2000_fetched("ACTIV_SG_2000_v19.pwd") else {
-        eprintln!("skipped: run benchmarks/fetch_powerworld.sh");
+        eprintln!("skipped: run evals/validation/fetch_powerworld.sh");
         return;
     };
     let pwd = __parse_pwd(&fs::read(path).unwrap()).unwrap();

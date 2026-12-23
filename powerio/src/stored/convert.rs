@@ -467,7 +467,6 @@ fn encode_scenario_entries<T>(
     set: &PioScenarioSet,
     mut encode: impl FnMut(&PioValue) -> Result<T>,
 ) -> Result<dto::StoredScenarioSet<T>> {
-    check_collection_len("scenario entries", set.values().len())?;
     let scenarios = set
         .values()
         .iter()
@@ -483,6 +482,8 @@ fn encode_scenario_entries<T>(
 }
 
 fn encode_scenario_set(set: &PioScenarioSet) -> Result<dto::StoredValue> {
+    check_collection_len("scenario entries", set.len())?;
+    set.values().validate()?;
     Ok(match set.element_type() {
         BALANCED_NETWORK_TYPE => {
             dto::StoredValue::BalancedNetworkScenarioSet(encode_scenario_entries(set, |value| {
@@ -540,7 +541,7 @@ fn encode_scenario_set(set: &PioScenarioSet) -> Result<dto::StoredValue> {
 
 fn expect_series<'a>(value: &'a PioValue, declared: &str) -> Result<&'a PioTimeSeries> {
     match value {
-        PioValue::TimeSeries(series) => Ok(series),
+        PioValue::TimeSeries(series) if series.type_name() == declared => Ok(series),
         other => Err(collection_element_mismatch(declared, other)),
     }
 }
@@ -802,7 +803,6 @@ fn encode_multiconductor_operating_point_series(
 fn encode_balanced_point_scenarios(
     set: &PioScenarioSet,
 ) -> Result<dto::StoredOperatingPointScenarioSet<crate::BalancedNetwork>> {
-    check_collection_len("scenario entries", set.values().len())?;
     let first = set.values().iter().next().map(|scenario| {
         let PioValue::BalancedOperatingPoint(point) = scenario.value() else {
             return Err(collection_element_mismatch(
@@ -854,7 +854,6 @@ fn encode_balanced_point_scenarios(
 fn encode_multiconductor_point_scenarios(
     set: &PioScenarioSet,
 ) -> Result<dto::StoredOperatingPointScenarioSet<powerio_dist::MulticonductorNetwork>> {
-    check_collection_len("scenario entries", set.values().len())?;
     let first = set.values().iter().next().map(|scenario| {
         let PioValue::MulticonductorOperatingPoint(point) = scenario.value() else {
             return Err(collection_element_mismatch(
@@ -1143,21 +1142,102 @@ fn multiconductor_identity_order(
     Ok(identities)
 }
 
-fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::DcPfInstance> {
-    // The stored instance is its network; reading it back derives the
-    // specifications under the stated HVDC treatment.
-    let network = with_component_ids(instance.network().clone());
-    Ok(dto::DcPfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
+/// Unlike a standalone point, an initial point borrows its stored network
+/// from the instance. Its own table order may differ. Only the quantities
+/// supplied by the caller need to have the same identity sets.
+fn align_initial_point(
+    mut assignment: dto::StoredOperatingPointAssignment,
+    identity_order: impl Fn(&str) -> Result<Vec<String>>,
+) -> Result<dto::StoredOperatingPointAssignment> {
+    for (name, quantity) in &mut assignment.quantities {
+        let expected = identity_order(name)?;
+        let incompatible = || {
+            powerio_core::Error::new(
+                &codes::EMIT_MODULE_SERIALIZE_FAILED,
+                format!(
+                    "initial point quantity `{name}` does not match the instance's element identities"
+                ),
+            )
+        };
+        if expected.len() != quantity.identities.len() {
+            return Err(incompatible());
+        }
+        if quantity.identities.iter().map(|id| &id.0).eq(&expected) {
+            continue;
+        }
+        // Consume each source identity exactly once. A missing member or
+        // repeated destination cannot silently reuse another member's value.
+        let mut by_id: std::collections::HashMap<_, _> = quantity
+            .identities
+            .iter()
+            .map(|id| id.0.as_str())
+            .zip(quantity.values.iter().copied())
+            .collect();
+        for (value, id) in quantity.values.iter_mut().zip(&expected) {
+            *value = by_id.remove(id.as_str()).ok_or_else(incompatible)?;
+        }
+        quantity.identities = expected.into_iter().map(dto::StoredIdentity).collect();
+    }
+    Ok(assignment)
+}
+
+fn balanced_initial_point(
+    network: &crate::BalancedNetwork,
+    point: Option<&powerio_prob::OperatingPoint<crate::BalancedNetwork>>,
+) -> Result<Option<dto::StoredOperatingPointAssignment>> {
+    point
+        .map(|point| {
+            align_initial_point(encode_balanced_point_assignment(point)?, |name| {
+                balanced_identity_order(network, name)
             })
-            .transpose()?,
+        })
+        .transpose()
+}
+
+fn mc_initial_point(
+    network: &powerio_dist::MulticonductorNetwork,
+    point: Option<&powerio_prob::OperatingPoint<powerio_dist::MulticonductorNetwork>>,
+) -> Result<Option<dto::StoredOperatingPointAssignment>> {
+    point
+        .map(|point| {
+            align_initial_point(encode_mc_point_assignment(point)?, |name| {
+                multiconductor_identity_order(network, name)
+            })
+        })
+        .transpose()
+}
+
+fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::DcPfInstance> {
+    // Unlike the AC record, the DC record has no explicit specifications.
+    // A projection from an AC override is writable only if the reader
+    // can reconstruct exactly the same DC boundary conditions.
+    let network = with_component_ids(instance.network().clone());
+    let derived = powerio_prob::DcPfInstance::from_network_with_hvdc(
+        network.clone(),
+        instance.hvdc_treatment(),
+    )
+    .map_err(|error| {
+        powerio_core::Error::new(
+            &codes::EMIT_MODULE_SERIALIZE_FAILED,
+            format!("cannot reconstruct DC bus specifications from the stored network: {error}"),
+        )
+    })?;
+    if let Some(row) = instance
+        .specifications()
+        .iter()
+        .zip(derived.specifications())
+        .position(|(given, from_network)| given != from_network)
+    {
+        return Err(powerio_core::Error::new(
+            &codes::EMIT_MODULE_SERIALIZE_FAILED,
+            format!(
+                "the DC bus specification at bus {} differs from the one the stored network implies; serialize the AC instance to preserve explicit specifications",
+                network.buses()[row].id,
+            ),
+        ));
+    }
+    Ok(dto::DcPfInstance {
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         approximation: instance
             .branch_susceptance_formula()
@@ -1170,16 +1250,7 @@ fn encode_dc_pf_instance(instance: &powerio_prob::DcPfInstance) -> Result<dto::D
 fn encode_ac_pf_instance(instance: &powerio_prob::AcPfInstance) -> Result<dto::AcPfInstance> {
     let network = with_component_ids(instance.network().clone());
     Ok(dto::AcPfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         specifications: instance.specifications().to_vec(),
         hvdc_treatment: stated_hvdc_treatment(instance.hvdc_treatment()),
@@ -1189,16 +1260,7 @@ fn encode_ac_pf_instance(instance: &powerio_prob::AcPfInstance) -> Result<dto::A
 fn encode_dc_opf_instance(instance: &powerio_prob::DcOpfInstance) -> Result<dto::DcOpfInstance> {
     let network = with_component_ids(instance.network().clone());
     Ok(dto::DcOpfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         approximation: instance
             .branch_susceptance_formula()
@@ -1212,16 +1274,7 @@ fn encode_dc_opf_instance(instance: &powerio_prob::DcOpfInstance) -> Result<dto:
 fn encode_ac_opf_instance(instance: &powerio_prob::AcOpfInstance) -> Result<dto::AcOpfInstance> {
     let network = with_component_ids(instance.network().clone());
     Ok(dto::AcOpfInstance {
-        initial_point: instance
-            .initial_point()
-            .map(|point| {
-                align_balanced_quantity_identities(
-                    &network,
-                    encode_balanced_point_assignment(point)?.quantities,
-                )
-                .map(|quantities| dto::StoredOperatingPointAssignment { quantities })
-            })
-            .transpose()?,
+        initial_point: balanced_initial_point(&network, instance.initial_point())?,
         network: Box::new(network),
         objective: encode_objective(instance.objective())?,
         constraints: instance.constraints().clone(),
@@ -1233,10 +1286,7 @@ fn encode_mc_ac_pf_instance(
 ) -> Result<dto::McAcPfInstance> {
     Ok(dto::McAcPfInstance {
         network: Box::new(instance.network().clone()),
-        initial_point: instance
-            .initial_point()
-            .map(encode_mc_point_assignment)
-            .transpose()?,
+        initial_point: mc_initial_point(instance.network(), instance.initial_point())?,
     })
 }
 
@@ -1247,10 +1297,7 @@ fn encode_mc_ac_opf_instance(
         network: Box::new(instance.network().clone()),
         objective: encode_objective(instance.objective())?,
         constraints: instance.constraints().clone(),
-        initial_point: instance
-            .initial_point()
-            .map(encode_mc_point_assignment)
-            .transpose()?,
+        initial_point: mc_initial_point(instance.network(), instance.initial_point())?,
     })
 }
 
@@ -3678,6 +3725,70 @@ mod collection_ir_tests {
             value,
         )])
         .unwrap()
+    }
+
+    #[test]
+    fn reordered_entries_round_trip_with_their_own_probabilities() {
+        let mut set = PioScenarioSet::from_scenarios(vec![
+            Scenario::new(
+                ScenarioId::new("low").unwrap(),
+                Some(0.4),
+                PioValue::from(network()),
+            ),
+            Scenario::new(
+                ScenarioId::new("high").unwrap(),
+                Some(0.6),
+                PioValue::from(network()),
+            ),
+        ])
+        .unwrap();
+        {
+            let mut it = set.iter_mut();
+            std::mem::swap(it.next().unwrap(), it.next().unwrap());
+        }
+        let text = emit_module(&PioModule::new(PioValue::ScenarioSet(set))).unwrap();
+        let module = read_module(&text).unwrap();
+        let PioValue::ScenarioSet(back) = module.value() else {
+            unreachable!()
+        };
+        let entries = back.values();
+        assert_eq!(entries.entry_at(0).unwrap().id().as_str(), "high");
+        assert_eq!(entries.entry("low").unwrap().probability(), Some(0.4));
+        assert_eq!(entries.entry("high").unwrap().probability(), Some(0.6));
+    }
+
+    #[test]
+    fn scenario_edits_cannot_write_invalid_weights_or_change_a_nested_type() {
+        for value in [
+            PioValue::from(network()),
+            PioValue::from(balanced_point_series().get(0).unwrap().clone()),
+        ] {
+            let scenario =
+                |id: &str, p| Scenario::new(ScenarioId::new(id).unwrap(), p, value.clone());
+            for (id, p, code) in [
+                ("new", Some(0.8), "VALIDATE.SCENARIO.PROBABILITY_SUM"),
+                ("new", None, "VALIDATE.SCENARIO.MISSING_PROBABILITY"),
+                ("new", Some(-0.1), "VALIDATE.SCENARIO.INVALID_PROBABILITY"),
+                ("b", Some(0.5), "VALIDATE.SCENARIO.DUPLICATE_ID"),
+            ] {
+                let mut set = PioScenarioSet::from_scenarios(vec![
+                    scenario("a", Some(0.5)),
+                    scenario("b", Some(0.5)),
+                ])
+                .unwrap();
+                *set.iter_mut().next().unwrap() = scenario(id, p);
+                let error = emit_module(&PioModule::new(PioValue::ScenarioSet(set))).unwrap_err();
+                assert_eq!(error.diagnostics()[0].code(), code);
+            }
+        }
+        let PioValue::ScenarioSet(mut set) =
+            PioValue::from(one_scenario(balanced_network_series()))
+        else {
+            unreachable!()
+        };
+        let empty = TimeSeries::<powerio_dist::MulticonductorNetwork>::new(vec![], vec![]).unwrap();
+        *set.get_mut("base").unwrap() = PioValue::from(empty);
+        emit_module(&PioModule::new(PioValue::ScenarioSet(set))).unwrap_err();
     }
 
     fn assert_ir_round_trip(value: PioValue, expected_type: &str) {

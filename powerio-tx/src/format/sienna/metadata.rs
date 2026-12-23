@@ -1,7 +1,9 @@
 //! Only fields without a Sienna schema counterpart belong in `ext`.
 //! Electrical fields with a native counterpart always come from that field.
 use super::{Result, Value, error, integer};
-use crate::network::{Area, Branch, Bus, Generator, Hvdc, Load, Shunt, Storage, Transformer3W};
+use crate::network::{
+    Area, Branch, Bus, Generator, Hvdc, Load, Shunt, Storage, Transformer3W, caps_serde,
+};
 use powerio_core::__implementation::nonfinite::{NonFiniteDe, NonFiniteSer};
 use serde::{Deserialize, Serialize};
 
@@ -62,34 +64,25 @@ pub(super) const WRITTEN_FIELDS: &[&str] = &[
     "winding_rating_fields",
 ];
 
-pub(super) fn record<T: Serialize>(
+pub(super) fn record<T: Metadata>(
     doc: &mut Value,
     id: i64,
     value: &T,
     fields: &[&str],
 ) -> Result<()> {
-    let serialized = value
-        .serialize(NonFiniteSer(serde_json::value::Serializer))
-        .map_err(|e| error(e.to_string()))?;
-    // Durable fail-closed wrappers are not physical component fields.
-    let object = match serialized.get("type").and_then(Value::as_str) {
-        Some("powerio.PartialTransformer3W") => &serialized["value"],
-        _ => &serialized,
-    };
     let mut extra = serde_json::Map::new();
-    for key in fields {
-        if let Some(v) = object.get(key) {
-            // Required Sienna names are synthesized only when the source lacks
-            // one. A supplied name is carried by the native schema field. An
-            // empty collection restores the same default as an absent one.
-            let empty = v.as_object().is_some_and(serde_json::Map::is_empty)
-                || v.as_array().is_some_and(Vec::is_empty);
-            if (*key != "name" || v.is_null()) && !empty {
-                extra.insert((*key).into(), v.clone());
-            }
-        } else if matches!(*key, "uid" | "name") {
-            extra.insert((*key).into(), Value::Null);
+    for &key in fields {
+        let v = value.record_field(key).map_err(|e| error(e.to_string()))?;
+        // A native name takes precedence. Explicit null records an absent
+        // name or uid, including when Sienna requires a generated name.
+        if (key == "name" && !v.is_null())
+            || (matches!(key, "area_type" | "section_count") && v.is_null())
+            || v.as_object().is_some_and(serde_json::Map::is_empty)
+            || v.as_array().is_some_and(Vec::is_empty)
+        {
+            continue;
         }
+        extra.insert(key.into(), v);
     }
     if !extra.is_empty() {
         doc["ext"][id.to_string()][KEY] = Value::Object(extra);
@@ -97,7 +90,7 @@ pub(super) fn record<T: Serialize>(
     Ok(())
 }
 
-pub(super) fn restore<T: Restore>(
+pub(super) fn restore<T: Metadata>(
     root: &Value,
     row: &Value,
     value: &mut T,
@@ -120,14 +113,21 @@ pub(super) fn restore<T: Restore>(
     Ok(())
 }
 
-// Deserialize only extension fields. Serializing the complete electrical value
-// here would turn valid unbounded limits into JSON nulls.
-pub(super) trait Restore {
+// Project only the requested fields in both directions. Use the same
+// nonfinite codec as the network so unbounded ratings survive in ext.
+pub(super) trait Metadata {
+    fn record_field(&self, key: &str) -> serde_json::Result<Value>;
     fn restore_field(&mut self, key: &str, value: Value) -> serde_json::Result<()>;
 }
 macro_rules! fields {
     ($ty:ty, $($field:ident),+ $(,)?) => {
-        impl Restore for $ty {
+        impl Metadata for $ty {
+            fn record_field(&self, key: &str) -> serde_json::Result<Value> {
+                match key {
+                    $(stringify!($field) => self.$field.serialize(NonFiniteSer(serde_json::value::Serializer)),)+
+                    _ => unreachable!("extension field is not in the allowlist"),
+                }
+            }
             fn restore_field(&mut self, key: &str, value: Value) -> serde_json::Result<()> {
                 match key {
                     $(stringify!($field) => self.$field = Deserialize::deserialize(NonFiniteDe(value))?,)+
@@ -146,19 +146,24 @@ fields!(Storage, uid);
 fields!(Transformer3W, uid, name, extras);
 fields!(Area, number, uid, name, slack_bus, tolerance, area_type);
 fields!(Hvdc, uid, cost, vf, vt, qf, qt, pt);
-impl Restore for Generator {
+impl Metadata for Generator {
+    fn record_field(&self, key: &str) -> serde_json::Result<Value> {
+        let ser = NonFiniteSer(serde_json::value::Serializer);
+        match key {
+            "uid" => self.uid.serialize(ser),
+            "vg" => self.vg.serialize(ser),
+            "caps" => caps_serde::serialize(&self.caps, ser),
+            _ => unreachable!("extension field is not in the allowlist"),
+        }
+    }
+
     fn restore_field(&mut self, key: &str, value: Value) -> serde_json::Result<()> {
         match key {
             "uid" => self.uid = serde_json::from_value(value)?,
             "vg" => self.vg = serde_json::from_value(value)?,
             "voltage_regulation_on" => self.voltage_regulation_on = serde_json::from_value(value)?,
             "regulated_bus" => self.regulated_bus = serde_json::from_value(value)?,
-            "caps" => {
-                // GenCaps uses the network's named-column serde representation.
-                let mut shell = serde_json::to_value(Generator::new(self.bus))?;
-                shell["caps"] = value;
-                self.caps = serde_json::from_value::<Generator>(shell)?.caps;
-            }
+            "caps" => self.caps = caps_serde::deserialize(value)?,
             _ => unreachable!("extension field is not in the allowlist"),
         }
         Ok(())

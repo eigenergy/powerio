@@ -57,6 +57,12 @@ exact bytes, archive path, and `$id`.
 | `pio-ir/2/0.11.8/schema.json` | v0.11.8 | `pio-ir`, version `2` | yes |
 | `pio-ir/0.12.0/schema.json` | v0.12.0 | `pio-ir`, version `"0.12.0"` | yes |
 
+The 0.1 and 0.2 entries preserve the snapshots shipped in v0.9.0. Their
+schema definitions evolved before the archive was frozen. For the first
+published variants, use the [v0.6.1 file](https://github.com/eigenergy/powerio/blob/v0.6.1/docs/schema/pio-package/0.1/schema.json)
+and the [v0.8.0 file](https://github.com/eigenergy/powerio/blob/v0.8.0/docs/schema/pio-package/0.2/schema.json).
+The release version check pins the bytes of each archived file.
+
 The 0.11 releases wrote the integer 2 in every document and published their
 schema files beneath `pio-ir/2/`; 0.11.2 reused the 0.11.1 file, and 0.11.9
 and 0.11.10 reused the 0.11.8 file. A 0.11
@@ -146,6 +152,9 @@ historical identifiers are `pio-package/0.1`, `pio-package/0.2`,
 `pio-ir/<release>/schema.json` under that same root. The documentation site
 serves the archive paths and published identifiers.
 
+IR 0.12.8 clarifies the units of AC power flow specifications on
+normalized networks. The layout and accepted versions stay unchanged.
+
 ## Regenerating the current schema
 
 ```text
@@ -153,11 +162,12 @@ cargo run -p powerio --example generate_schemas --features schema -- docs/schema
 ```
 
 The generator writes the path named by `powerio::IR_SCHEMA_ID`,
-`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.6/schema.json`. It
+`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.8/schema.json`. It
 leaves every other file untouched.
 
 `IR_VERSION` runs ahead of the workspace version between releases, and a
 release's version bump sets it to the release. Set `IR_VERSION` and
 `IR_SCHEMA_ID` to the new release, regenerate, and point `CURRENT_SCHEMA` in
 `powerio/tests/frozen_schemas.rs` and the schema path in
-`powerio/tests/ir_reference.rs` at the new file.
+`powerio/tests/ir_reference.rs` at the new file. Pin its SHA-256 digest in
+`scripts/check-release-versions.sh` with the other snapshots.

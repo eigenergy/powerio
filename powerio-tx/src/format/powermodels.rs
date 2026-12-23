@@ -24,6 +24,7 @@
 
 use serde_json::{Map, Value};
 
+use super::current::{Voltages, mva_per_amp, scaled, terminal_voltages};
 use super::decode::{
     lenient_bool, lenient_f64, lenient_flag, lenient_i64, lenient_string, lenient_table,
     lenient_u64, sorted_rows,
@@ -34,11 +35,32 @@ use crate::diagnostics::codes::EMIT_POWERMODELS as F;
 use crate::diagnostics::{Diagnostics, codes};
 use crate::network::{
     BalancedNetwork, BalancedNetworkTables, Branch, BranchCharging, BranchCurrentRatings,
-    BranchSolution, Bus, BusId, BusType, GEN_EXTRA_KEYS, GenCost, Generator, GeneratorEnergySource,
-    Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat, Storage, Switch,
+    BranchSolution, Bus, BusId, BusType, CURRENT_BASE, CurrentBase, Extras, GEN_EXTRA_KEYS,
+    GenCost, Generator, GeneratorEnergySource, Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat,
+    Storage, Switch, current_base, remember_current_base, uses_current_tags,
 };
 use crate::normalize::{self, GEN_PU_KEYS};
 use crate::{Error, Result};
+
+fn current_factor(
+    net: &BalancedNetwork,
+    extras: &Extras,
+    amps: Option<f64>,
+    row: &str,
+    idx: usize,
+    warnings: &mut Diagnostics,
+) -> Option<f64> {
+    let scale = match current_base(net, extras) {
+        Some(CurrentBase::Amperes) => amps,
+        Some(CurrentBase::NominalMva(mva)) => Some(mva),
+        None => None,
+    }
+    .map(|mva| mva / net.base_mva());
+    if scale.is_none() {
+        warnings.push(&F.field_dropped, format!("{row} current rating omitted on row {idx}. PowerModels needs a known current base for per-unit output."));
+    }
+    scale
+}
 
 #[must_use]
 pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
@@ -48,6 +70,7 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
     let p = 1.0 / base;
     let a = normalize::DEG_TO_RAD;
     let mut warnings = unwritten_warnings(net);
+    warn_retyped_buses(net, &mut warnings);
 
     let mut bus = Map::new();
     for b in net.buses() {
@@ -64,27 +87,8 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
         );
     }
 
-    let branch = indexed(net.branches(), |br, idx| {
-        carry_row(
-            branch_obj(br, idx, p, a),
-            br.uid.as_deref(),
-            &br.extras,
-            net,
-            &[
-                "rate_a",
-                "rate_b",
-                "rate_c",
-                "c_rating_a",
-                "c_rating_b",
-                "c_rating_c",
-                "pf",
-                "qf",
-                "pt",
-                "qt",
-            ],
-            &mut warnings,
-        )
-    });
+    let kv = terminal_voltages(net);
+    let branch = branch_table(net, p, a, &kv, &mut warnings);
     // A generator has no free-form extras: `gen_obj` writes its typed
     // `GEN_EXTRA_KEYS` columns.
     let no_extras = crate::network::Extras::new();
@@ -108,8 +112,11 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
         )
     });
     let storage = indexed(net.storage(), |st, idx| {
+        let current = st.current_rating.and_then(|rating| {
+            Some(rating * current_factor(net, &st.extras, None, "storage", idx, &mut warnings)?)
+        });
         carry_row(
-            storage_obj(st, idx, p),
+            storage_obj(st, idx, p, current),
             st.uid.as_deref(),
             &st.extras,
             net,
@@ -118,8 +125,21 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
         )
     });
     let switch = indexed(net.switches(), |sw, idx| {
+        let current = sw.current_rating.and_then(|rating| {
+            Some(
+                rating
+                    * current_factor(
+                        net,
+                        &sw.extras,
+                        mva_per_amp(&kv, sw.from, sw.to),
+                        "switch",
+                        idx,
+                        &mut warnings,
+                    )?,
+            )
+        });
         carry_row(
-            switch_obj(sw, idx, p),
+            switch_obj(sw, idx, p, current),
             sw.uid.as_deref(),
             &sw.extras,
             net,
@@ -148,6 +168,47 @@ pub fn write_powermodels_json(net: &BalancedNetwork) -> TextEmission {
     write_network_metadata(net, &mut root);
 
     finish(&F, root, warnings)
+}
+
+fn branch_table(
+    net: &BalancedNetwork,
+    p: f64,
+    a: f64,
+    kv: &Voltages,
+    warnings: &mut Diagnostics,
+) -> Map<String, Value> {
+    indexed(net.branches(), |br, idx| {
+        let current = br.current_ratings.and_then(|ratings| {
+            let scale = current_factor(
+                net,
+                &br.extras,
+                mva_per_amp(kv, br.from, br.to),
+                "branch",
+                idx,
+                warnings,
+            )?;
+            Some(scaled(ratings, scale))
+        });
+        carry_row(
+            branch_obj(br, idx, p, a, current),
+            br.uid.as_deref(),
+            &br.extras,
+            net,
+            &[
+                "rate_a",
+                "rate_b",
+                "rate_c",
+                "c_rating_a",
+                "c_rating_b",
+                "c_rating_c",
+                "pf",
+                "qf",
+                "pt",
+                "qt",
+            ],
+            warnings,
+        )
+    })
 }
 
 /// Shared network metadata carried alongside the native component tables.
@@ -233,6 +294,78 @@ fn unwritten_warnings(net: &BalancedNetwork) -> Diagnostics {
     warnings
 }
 
+/// Report the buses PowerModels.jl retypes when it reads the document in a
+/// way that changes what a solve computes.
+///
+/// `parse_file` validates by default, and its `correct_bus_types!` makes a
+/// PQ bus with an in-service generator PV, where MATPOWER keeps it PQ with
+/// the generator as a fixed injection. It also makes a reference bus with no
+/// in-service generator PQ and, when no reference bus with one remains,
+/// makes the bus of the in-service generator with the largest `pmax` the
+/// reference. That changes the reference set the case states, which
+/// PowerIO's own builders ground bus by bus. It skips the correction when no
+/// generator is in service and leaves an isolated bus alone. A PV bus with
+/// no in-service generator also becomes PQ, as MATPOWER's `bustypes` treats
+/// it, so that one goes unreported. The document keeps the stated types, so
+/// a comparison against a PowerModels solve still shows the difference.
+fn warn_retyped_buses(net: &BalancedNetwork, warnings: &mut Diagnostics) {
+    let generated: std::collections::HashSet<BusId> = net
+        .generators()
+        .iter()
+        .filter(|g| g.in_service)
+        .map(|g| g.bus)
+        .collect();
+    if generated.is_empty() {
+        return;
+    }
+    let (mut promoted, mut demoted_ref) = (Vec::new(), Vec::new());
+    let mut reference_kept = false;
+    for bus in net.buses() {
+        let has_generator = generated.contains(&bus.id);
+        match bus.kind {
+            BusType::Pq if has_generator => promoted.push(bus.id),
+            BusType::Ref if has_generator => reference_kept = true,
+            BusType::Ref => demoted_ref.push(bus.id),
+            _ => {}
+        }
+    }
+    let info = &codes::EMIT_POWERMODELS_BUS_RETYPED;
+    if !promoted.is_empty() {
+        warnings.push(info, format!(
+            "{} PQ bus(es) with an in-service generator ({}): PowerModels.jl parse_file retypes them PV (correct_bus_types!), so a PowerModels power flow solves their generators' reactive output to hold vm rather than keeping qg fixed; the document keeps the stated type",
+            promoted.len(),
+            bus_list(&promoted)
+        ));
+    }
+    if !demoted_ref.is_empty() {
+        let moved = if reference_kept {
+            ""
+        } else {
+            ", and with no reference bus left that has an in-service generator it makes the bus of the in-service generator with the largest pmax the reference"
+        };
+        warnings.push(info, format!(
+            "{} reference bus(es) with no in-service generator ({}): PowerModels.jl parse_file retypes them PQ (correct_bus_types!){moved}; the document keeps the stated type",
+            demoted_ref.len(),
+            bus_list(&demoted_ref)
+        ));
+    }
+}
+
+/// `bus 3` or `bus 2, 3, 4, 5, 6, and 2 more`: a bounded list for a message.
+fn bus_list(buses: &[BusId]) -> String {
+    const SHOWN: usize = 5;
+    let shown = buses
+        .iter()
+        .take(SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match buses.len().checked_sub(SHOWN) {
+        Some(more) if more > 0 => format!("bus {shown}, and {more} more"),
+        _ => format!("bus {shown}"),
+    }
+}
+
 /// One PowerModels table: each record keyed by its 1-based index.
 fn indexed<T>(items: &[T], mut row: impl FnMut(&T, usize) -> Value) -> Map<String, Value> {
     items
@@ -273,7 +406,19 @@ fn carry_row(
         uid,
         extras
             .iter()
-            .filter(|(key, _)| !native_optional.contains(&key.as_str())),
+            .filter(|(key, _)| !native_optional.contains(&key.as_str()))
+            .filter_map(|(key, value)| {
+                if key == CURRENT_BASE
+                    && (native_optional.contains(&"c_rating_a")
+                        || native_optional.contains(&"current_rating"))
+                    && uses_current_tags(net.source_format())
+                    && current_base(net, extras).is_some()
+                {
+                    value.get("source").map(|source| (key, source))
+                } else {
+                    Some((key, value))
+                }
+            }),
         net,
     )
 }
@@ -315,7 +460,13 @@ fn bus_obj(b: &Bus, a: f64) -> Value {
     Value::Object(m)
 }
 
-fn branch_obj(br: &Branch, idx: usize, p: f64, a: f64) -> Value {
+fn branch_obj(
+    br: &Branch,
+    idx: usize,
+    p: f64,
+    a: f64,
+    current: Option<BranchCurrentRatings>,
+) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("f_bus".into(), Value::from(br.from.0 as u64));
@@ -346,7 +497,7 @@ fn branch_obj(br: &Branch, idx: usize, p: f64, a: f64) -> Value {
     if let Some(limit) = crate::thermal_limit::as_option(br.rate_c) {
         m.insert("rate_c".into(), jnum(limit * p));
     }
-    if let Some(current) = br.current_ratings {
+    if let Some(current) = current {
         if current.c_rating_a != 0.0 {
             m.insert("c_rating_a".into(), jnum(current.c_rating_a));
         }
@@ -516,7 +667,7 @@ fn dcline_p_bounds(pmin: f64, pmax: f64, loss0: f64, loss1: f64) -> (f64, f64, f
     }
 }
 
-fn storage_obj(st: &Storage, idx: usize, p: f64) -> Value {
+fn storage_obj(st: &Storage, idx: usize, p: f64, current: Option<f64>) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("storage_bus".into(), Value::from(st.bus.0 as u64));
@@ -531,7 +682,7 @@ fn storage_obj(st: &Storage, idx: usize, p: f64) -> Value {
     m.insert("charge_efficiency".into(), jnum(st.charge_efficiency));
     m.insert("discharge_efficiency".into(), jnum(st.discharge_efficiency));
     m.insert("thermal_rating".into(), jnum(st.thermal_rating * p));
-    if let Some(current_rating) = st.current_rating {
+    if let Some(current_rating) = current {
         m.insert("current_rating".into(), jnum(current_rating));
     }
     m.insert("qmin".into(), jnum(st.qmin * p));
@@ -546,16 +697,57 @@ fn storage_obj(st: &Storage, idx: usize, p: f64) -> Value {
     Value::Object(m)
 }
 
-fn switch_obj(sw: &Switch, idx: usize, p: f64) -> Value {
+/// The physical position of an unavailable switch. Closing the typed
+/// switch explicitly enables it, overriding a retained offline position.
+fn unavailable_position(sw: &Switch) -> Option<bool> {
+    if sw.closed || sw.extras.get("status")?.as_i64()? != 0 {
+        return None;
+    }
+    match sw.extras.get("state")?.as_i64()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// These writers keep just the effective electrical position. Writers
+/// that drop the entire switch report the whole record separately.
+pub(super) fn warn_switch_projection(
+    net: &BalancedNetwork,
+    format: super::TargetFormat,
+    warnings: &mut Diagnostics,
+) {
+    use super::TargetFormat as T;
+    if !matches!(
+        format,
+        T::Xiidm | T::Jiidm | T::Ucte | T::Cgmes | T::Psse { rev: 34 | 35 } | T::PsseRawx
+    ) {
+        return;
+    }
+    let count = net
+        .switches()
+        .iter()
+        .filter(|sw| unavailable_position(sw).is_some())
+        .count();
+    if count > 0 {
+        warnings.push(&format.emit_family().field_dropped, format!(
+            "{count} unavailable PowerModels switch(es) projected as open. Separate availability and contact position are lost."
+        ));
+    }
+}
+
+fn switch_obj(sw: &Switch, idx: usize, p: f64, current: Option<f64>) -> Value {
     let mut m = Map::new();
     m.insert("index".into(), Value::from(idx as u64));
     m.insert("f_bus".into(), Value::from(sw.from.0 as u64));
     m.insert("t_bus".into(), Value::from(sw.to.0 as u64));
-    m.insert("state".into(), status_int(sw.closed));
+    let offline = unavailable_position(sw);
+    m.insert("status".into(), status_int(offline.is_none()));
+    m.insert("state".into(), status_int(offline.unwrap_or(sw.closed)));
     if let Some(rating) = sw.thermal_rating {
         m.insert("thermal_rating".into(), jnum(rating * p));
     }
-    if let Some(rating) = sw.current_rating {
+    if let Some(rating) = current {
         m.insert("current_rating".into(), jnum(rating));
     }
     if let Some(pf) = sw.pf {
@@ -1176,6 +1368,9 @@ fn read_branch(
         route: None,
         extras: row.extras,
     };
+    if branch.current_ratings.is_some() || branch.extras.contains_key(CURRENT_BASE) {
+        remember_current_base(&mut branch.extras, CurrentBase::NominalMva(pscale));
+    }
     super::json_extension::read_branch(&mut branch);
     Ok(branch)
 }
@@ -1211,7 +1406,19 @@ struct SwitchRow {
 }
 
 fn read_switch(mut row: SwitchRow, pscale: f64) -> Result<Switch> {
-    let closed = row.state.or(row.status).unwrap_or(true);
+    if row.current_rating.is_some() || row.extras.contains_key(CURRENT_BASE) {
+        remember_current_base(&mut row.extras, CurrentBase::NominalMva(pscale));
+    }
+    // PowerModels removes unavailable switches before applying their
+    // contact position. The 0.12 model carries electrical connectivity.
+    // Keep the two native fields together only when one bit is insufficient.
+    let available = row.status.unwrap_or(true);
+    let position = row.state.unwrap_or(available);
+    if !available {
+        row.extras.insert("status".into(), status_int(false));
+        row.extras.insert("state".into(), status_int(position));
+    }
+    let closed = available && position;
     Ok(Switch {
         from: read_bus_id(row.f_bus, "f_bus")?,
         to: read_bus_id(row.t_bus, "t_bus")?,
@@ -1521,6 +1728,9 @@ struct StorageRow {
 }
 
 fn read_storage(mut row: StorageRow, pscale: f64) -> Result<Storage> {
+    if row.current_rating.is_some() || row.extras.contains_key(CURRENT_BASE) {
+        remember_current_base(&mut row.extras, CurrentBase::NominalMva(pscale));
+    }
     let mut storage = Storage {
         bus: read_bus_id(row.storage_bus, "storage_bus")?,
         ps: row.ps.unwrap_or(0.0),
@@ -1864,6 +2074,138 @@ mod tests {
                 && approx(q4.1, 6.0 / 0.9)
                 && approx(q4.2, -5.0)
                 && approx(q4.3, 3.0)
+        );
+    }
+
+    /// A PowerModels document with these bus and generator rows.
+    fn bus_type_case(buses: &str, gens: &str) -> BalancedNetwork {
+        parse_powermodels_json(&format!(
+            r#"{{"baseMVA":100.0,"per_unit":true,"bus":{{{buses}}},"gen":{{{gens}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// The messages of the writer's `BUS_RETYPED` findings.
+    fn retyped_bus_warnings(net: &BalancedNetwork) -> Vec<String> {
+        write_powermodels_json(net)
+            .diagnostics
+            .iter()
+            .filter(|d| d.code() == "EMIT.POWERMODELS.BUS_RETYPED")
+            .map(|d| d.message().to_owned())
+            .collect()
+    }
+
+    /// PowerModels.jl's `correct_bus_types!` makes a PQ bus with an
+    /// in-service generator PV when `parse_file` validates, so a fixed
+    /// reactive injection becomes voltage control. The writer keeps the
+    /// stated type and says what PowerModels will do with it.
+    #[test]
+    fn a_pq_bus_with_an_in_service_generator_is_reported_and_written_as_stated() {
+        let net = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"3":{"bus_i":3,"bus_type":1}"#,
+            r#""1":{"gen_bus":1,"pg":0.5},"2":{"gen_bus":3,"pg":0.05,"qg":0.0}"#,
+        );
+        let warnings = retyped_bus_warnings(&net);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("1 PQ bus(es) with an in-service generator (bus 3)")
+                && warnings[0].contains("retypes them PV"),
+            "{warnings:?}"
+        );
+        let written: Value = serde_json::from_str(&write_powermodels_json(&net).text).unwrap();
+        assert_eq!(written["bus"]["3"]["bus_type"], 1);
+    }
+
+    /// A reference bus with no in-service generator becomes PQ. When no
+    /// reference bus with one remains, PowerModels.jl makes the bus of the
+    /// in-service generator with the largest `pmax` the reference.
+    #[test]
+    fn a_reference_bus_without_an_in_service_generator_is_reported() {
+        let kept = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":3}"#,
+            r#""1":{"gen_bus":1}"#,
+        );
+        let warnings = retyped_bus_warnings(&kept);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("1 reference bus(es) with no in-service generator (bus 2)")
+                && warnings[0].contains("retypes them PQ")
+                && !warnings[0].contains("largest pmax"),
+            "{warnings:?}"
+        );
+
+        let moved = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2}"#,
+            r#""1":{"gen_bus":2}"#,
+        );
+        let warnings = retyped_bus_warnings(&moved);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("1 reference bus(es) with no in-service generator (bus 1)")
+                && warnings[0].contains("largest pmax"),
+            "{warnings:?}"
+        );
+    }
+
+    /// One finding per kind of retyping names a bounded number of buses.
+    #[test]
+    fn many_retyped_buses_are_counted_in_one_finding() {
+        let buses = (1..=8)
+            .map(|i| {
+                format!(
+                    r#""{i}":{{"bus_i":{i},"bus_type":{}}}"#,
+                    if i == 1 { 3 } else { 1 }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let gens = (1..=8)
+            .map(|i| format!(r#""{i}":{{"gen_bus":{i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let warnings = retyped_bus_warnings(&bus_type_case(&buses, &gens));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "7 PQ bus(es) with an in-service generator (bus 2, 3, 4, 5, 6, and 2 more)"
+            ),
+            "{warnings:?}"
+        );
+    }
+
+    /// PowerModels.jl makes a PV bus with no in-service generator PQ, and
+    /// MATPOWER's `bustypes` treats it as PQ too, so a power flow solves the
+    /// same problem either way and the writer does not report it.
+    #[test]
+    fn a_pv_bus_without_an_in_service_generator_is_not_reported() {
+        let net = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2}"#,
+            r#""1":{"gen_bus":1},"2":{"gen_bus":2,"gen_status":0}"#,
+        );
+        assert_eq!(retyped_bus_warnings(&net), Vec::<String>::new());
+    }
+
+    /// Buses whose types agree with their in-service generators are not
+    /// reported: an out of service generator does not count, PowerModels.jl
+    /// leaves an isolated bus alone, and it skips the correction when no
+    /// generator is in service.
+    #[test]
+    fn bus_types_powermodels_keeps_are_not_reported() {
+        let agreeing = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2},
+               "3":{"bus_i":3,"bus_type":1},"4":{"bus_i":4,"bus_type":4}"#,
+            r#""1":{"gen_bus":1},"2":{"gen_bus":2},"3":{"gen_bus":3,"gen_status":0},
+               "4":{"gen_bus":4}"#,
+        );
+        assert_eq!(retyped_bus_warnings(&agreeing), Vec::<String>::new());
+
+        let no_generator_in_service = bus_type_case(
+            r#""1":{"bus_i":1,"bus_type":3},"2":{"bus_i":2,"bus_type":2}"#,
+            r#""1":{"gen_bus":1,"gen_status":0}"#,
+        );
+        assert_eq!(
+            retyped_bus_warnings(&no_generator_in_service),
+            Vec::<String>::new()
         );
     }
 }

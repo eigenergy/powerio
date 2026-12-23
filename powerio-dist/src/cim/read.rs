@@ -725,6 +725,7 @@ fn read_documents(
     };
     let layout = mapper.layout(&mut lines);
     let mut buses = derive_buses(&mapper.nodes, &busbars, &used);
+    mapper.service_grounds(&mut buses, &lines, &switches);
     let geo = layout.map(|layout| {
         locate_buses(&mut buses, &layout);
         sedms::locate_busbars(&mut buses, &switches, &busbars);
@@ -865,6 +866,9 @@ struct Mapper<'a> {
     service_points: HashMap<String, Option<sedms::ServicePoint>>,
     /// Segments whose impedance was calculated from conductor properties and spacing.
     catalog_lines: usize,
+    /// Independent split windings name a shared wire, not an implicit ground.
+    service_returns: HashSet<String>,
+    service_bonds: HashSet<String>,
 }
 
 impl<'a> Mapper<'a> {
@@ -886,6 +890,8 @@ impl<'a> Mapper<'a> {
             sedms: false,
             service_points: HashMap::new(),
             catalog_lines: 0,
+            service_returns: HashSet::new(),
+            service_bonds: HashSet::new(),
         };
         mapper.build_wiring();
         mapper.name_nodes();
@@ -2636,6 +2642,7 @@ impl<'a> Mapper<'a> {
                 )?;
                 clocks.push(clock);
             }
+            self.orient_service(&ends, &mut windings, &mut clocks);
             let leadlag = self.check_clocks("PowerTransformer", &id, &windings, &clocks, false)?;
             let xsc = self.short_circuit_pct(&id, &ends, &windings, &meshes_of);
             let no_load = self.core_admittance(&ends, &windings, &cores_of);
@@ -3465,6 +3472,83 @@ impl<'a> Mapper<'a> {
         no_load.flatten()
     }
 
+    /// An independent primary spans its two stated conductors. The two
+    /// service coils run s1 to N and N to s2. Opposite secondary clocks
+    /// relative to the canonical primary pair reverse the primary instead.
+    fn orient_service(
+        &mut self,
+        ends: &[String],
+        windings: &mut [DistWinding],
+        clocks: &mut [Option<f64>],
+    ) {
+        let [_, first, second] = ends else { return };
+        let [p, a, b] = windings else { return };
+        let code = |end: &str| {
+            let terminal = self.store.refv(end, "TransformerEnd.Terminal")?;
+            self.store.enum_value(terminal, "Terminal.phases")
+        };
+        if !ends.iter().all(|e| {
+            self.store
+                .enum_value(e, "PowerTransformerEnd.connectionKind")
+                == Some("I")
+        }) || a.bus != b.bus
+            || p.terminal_map.len() != 2
+            || code(first) != Some("s1N")
+            || code(second) != Some("s2N")
+        {
+            return;
+        }
+        b.terminal_map.reverse();
+        if matches!(clocks, [_, Some(6.0), Some(0.0)]) {
+            p.terminal_map.reverse();
+            // In the oriented model the connection itself now carries the
+            // half turn. Check the clocks against that same reference.
+            if !p
+                .terminal_map
+                .first()
+                .is_some_and(|t| crate::cim::is_wire_neutral(t))
+            {
+                clocks.swap(1, 2);
+            }
+        }
+        self.service_returns.insert(a.bus.to_ascii_lowercase());
+        for w in [a, b] {
+            if matches!(w.r_neutral, Some(0.0)) && matches!(w.x_neutral, Some(0.0)) {
+                self.service_bonds.insert(w.bus.to_ascii_lowercase());
+            }
+        }
+    }
+
+    /// Only a stated earth connection grounds a center-tap return. Trace
+    /// that conductor through the service drops, leaving unrelated buses
+    /// under the usual CIM implied-neutral convention.
+    fn service_grounds(
+        &mut self,
+        buses: &mut [DistBus],
+        lines: &[DistLine],
+        switches: &[DistSwitch],
+    ) {
+        if self.service_returns.is_empty() {
+            return;
+        }
+        super::trace_service_returns(&mut self.service_returns, lines, switches);
+        for id in self.store.ids_of("Ground") {
+            if let [terminal] = self.terminals(&id).as_slice()
+                && let Some(bus) = self.bus_of_terminal(terminal)
+                && self.store.enum_value(terminal, "Terminal.phases") == Some("N")
+            {
+                self.service_bonds.insert(bus.to_ascii_lowercase());
+                self.consumed.insert(id);
+            }
+        }
+        for bus in buses {
+            let key = bus.id.to_ascii_lowercase();
+            if self.service_returns.contains(&key) && !self.service_bonds.contains(&key) {
+                bus.grounded.clear();
+            }
+        }
+    }
+
     fn transformer_phase_count(&mut self, ends: &[String]) -> usize {
         for end in ends {
             if let Some(term) = self
@@ -3473,6 +3557,14 @@ impl<'a> Mapper<'a> {
                 .map(str::to_owned)
                 && let Some(map) = self.terminal_phases(&term)
             {
+                if map.len() == 2
+                    && self
+                        .store
+                        .enum_value(end, "PowerTransformerEnd.connectionKind")
+                        == Some("I")
+                {
+                    return 1;
+                }
                 let n = map
                     .iter()
                     .filter(|t| !crate::cim::is_wire_neutral(t))
@@ -3499,7 +3591,7 @@ impl<'a> Mapper<'a> {
                 .enum_value(end, "PowerTransformerEnd.connectionKind")
             {
                 Some("D") => (DistWindingConn::Delta, false),
-                Some("Y") => (DistWindingConn::Wye, false),
+                Some("Y" | "I") => (DistWindingConn::Wye, false),
                 Some("Yn") => (DistWindingConn::Wye, true),
                 Some(other) => {
                     let other = other.to_owned();

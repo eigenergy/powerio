@@ -8,8 +8,8 @@
 //! source's virtual generator, bus, and branch become one
 //! [`VoltageSource`], and a ZIP load's three parts become one
 //! [`DistLoad`]. What the lowering discarded is restated and reported: a
-//! transformer's winding power rating (the emergency rating stands in, and
-//! the impedances are restated on it so the ohms are exact), a line's
+//! transformer's winding power rating (when PMD did not pass through
+//! sm_nom the emergency rating stands in and the ohms stay exact), a line's
 //! length (one meter, the impedance being the total), and the neutral a
 //! Kron reduced document no longer carries.
 //!
@@ -1185,27 +1185,35 @@ impl<'a> Reader<'a> {
         if taps_differ {
             self.warn(&C::READ_PMD_MATH_VALUE_COLLAPSED, format!("{what}: per phase taps differ; the winding tap keeps the first phase (full arrays in extras)"));
         }
-        // The winding power rating is not in the MATHEMATICAL model. The
-        // emergency rating stands in for it, and every impedance below is
-        // restated on that base, so the ohms are exact.
-        let s_rating = sm_ub_power_units
+        // PMD passes sm_nom through on each virtual ideal unit in the
+        // engineering power units, including in a per-unit document.
+        // Keep the existing fallback for documents without this property.
+        let fallback = sm_ub_power_units
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or(self.sbase * self.power_scale_factor, |kva| {
                 kva * self.power_scale_factor
             });
-        if sm_ub_power_units.is_some_and(|v| v.is_finite() && v > 0.0) {
+        let mut inferred = false;
+        for (index, winding) in windings.iter_mut().enumerate() {
+            let nominal = (!direct)
+                .then(|| units[index].f("sm_nom"))
+                .flatten()
+                .map(|v| v * self.power_scale_factor)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            inferred |= nominal.is_none();
+            winding.s_rating = nominal.unwrap_or(fallback);
+        }
+        let s_rating = windings[0].s_rating;
+        if inferred && sm_ub_power_units.is_some_and(|v| v.is_finite() && v > 0.0) {
             self.warn(
                 &C::READ_PMD_MATH_VALUE_SUBSTITUTED,
-                format!("{what}: the MATHEMATICAL model states no winding power rating; the emergency rating sm_ub is used as the rating and the impedances are restated on it"),
+                format!("{what}: a winding lacks a positive finite sm_nom. The emergency rating sm_ub stands in and the impedances are restated on it"),
             );
-        } else {
+        } else if inferred {
             self.warn(
                 &C::READ_PMD_MATH_VALUE_DEFAULTED,
-                format!("{what}: no positive finite winding power rating is recoverable; the system power base is used only to restate winding impedances and the original capacity bound is retained"),
+                format!("{what}: a winding lacks a positive finite nameplate. The system power base restates its impedances and the original capacity bound is retained"),
             );
-        }
-        for w in &mut windings {
-            w.s_rating = s_rating;
         }
         let nrw = windings.len();
         let mut xsc_pct = vec![0.0; crate::model::pair_keys(nrw).len()];
@@ -1267,7 +1275,10 @@ impl<'a> Reader<'a> {
                         b.index("f_bus")
                     };
                     star.push(other.unwrap_or_else(|| t_bus.clone()));
-                    let z_w = crate::electrical::calc_impedance_base(windings[w].v_ref, s_rating);
+                    let z_w = crate::electrical::calc_impedance_base(
+                        windings[w].v_ref,
+                        windings[w].s_rating,
+                    );
                     if let Some(z_w) = z_w {
                         windings[w].r_pct = r_int * ratios[w] * ratios[w] / z_w * 100.0;
                     }

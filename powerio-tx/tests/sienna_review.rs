@@ -5,7 +5,7 @@ use powerio_core::{FormatId, PioModule, Source};
 use powerio_tx::TargetFormat;
 use powerio_tx::network::{
     BalancedNetwork, BranchCharging, BranchRatingSet, BusId, GenCost, GeneratorEnergySource,
-    Impedance, Transformer3W, Winding,
+    Impedance, Shunt, Transformer3W, Winding,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +122,45 @@ fn edited(
 }
 
 #[test]
+fn extension_fields_keep_their_presence_and_wire_encoding() {
+    let mut net = network();
+    net.buses_mut()[0].name = Some("source".into());
+    net.buses_mut()[1].name = None;
+    net.generators_mut()[0].caps.fill(None);
+    net.generators_mut()[0].caps[8] = Some(1.5);
+    net.generators_mut()[0].caps[10] = Some(0.0);
+    net.branches_mut()[0].rating_sets = vec![BranchRatingSet::new("winter", f64::INFINITY)];
+    net.shunts_mut().push(Shunt::new(BusId(2), 0.0, 3.0));
+
+    for version in 0..=4 {
+        let doc = document(&net, version);
+        let named = extra(&doc, version, "ACBus", 0);
+        assert!(named.get("name").is_none());
+        let unnamed = extra(&doc, version, "ACBus", 1);
+        assert_eq!(unnamed.get("name"), Some(&Value::Null));
+        let shunt = extra(&doc, version, "FixedAdmittance", 0);
+        assert!(shunt.get("section_count").is_none());
+        assert_eq!(shunt.get("uid"), Some(&Value::Null));
+        let generator = extra(&doc, version, "ThermalStandard", 0);
+        assert_eq!(generator["caps"], json!({"ramp_30":1.5, "apf":0.0}));
+        let line = extra(&doc, version, "Line", 0);
+        assert_eq!(
+            line["rating_sets"],
+            json!([{"name":"winter","rate_mva":"Infinity"}])
+        );
+        let restored = parse(&doc, version);
+        assert_eq!(
+            restored.value().generators()[0].caps,
+            net.generators()[0].caps
+        );
+        assert_eq!(
+            restored.value().branches()[0].rating_sets,
+            net.branches()[0].rating_sets
+        );
+    }
+}
+
+#[test]
 fn named_rating_set_warnings_are_aggregated_per_component() {
     let mut net = transformer_network();
     for branch in net.branches_mut().iter_mut().take(3) {
@@ -206,6 +245,51 @@ fn unlimited_transformer_primary_rating_is_numeric_and_round_trips() {
             "version {version}: {}",
             restored.rate_a
         );
+    }
+}
+
+#[test]
+fn policy_writes_keep_original_metadata_and_do_not_mutate_the_module() {
+    let options = powerio_tx::EmitOptions {
+        missing_gen_cost: powerio_tx::MissingGenCostPolicy::zero(),
+        ..Default::default()
+    };
+    for version in 0..=4 {
+        let mut net = network();
+        for g in net.generators_mut() {
+            g.cost = None;
+        }
+        let mut doc = document(&net, version);
+        extra_mut(&mut doc, version, "Line", 0)["future_metadata"] = json!({"label":"retained"});
+        let mut module = parse(&doc, version);
+        let original = emit_module(&module, format(version)).unwrap();
+        let converted =
+            helpers::emit_module_with_options(&module, format(version), &options).unwrap();
+        assert_eq!(
+            converted.diagnostics[0].code(),
+            "TRANSFORM.GEN_COST.POLICY_APPLIED"
+        );
+        let written: Value = serde_json::from_str(&converted.text).unwrap();
+        assert_eq!(
+            extra(&written, version, "Line", 0)["future_metadata"],
+            json!({"label":"retained"})
+        );
+        assert!(
+            parse(&written, version)
+                .value()
+                .generators()
+                .iter()
+                .all(|g| g.cost.is_some())
+        );
+        assert!(module.value().generators().iter().all(|g| g.cost.is_none()));
+        assert_eq!(
+            emit_module(&module, format(version)).unwrap().text,
+            original.text
+        );
+
+        module.value_mut().branches_mut()[0].rate_a = -1.0;
+        assert!(emit_module(&module, format(version)).is_err());
+        assert!(helpers::emit_module_with_options(&module, format(version), &options).is_err());
     }
 }
 
@@ -706,6 +790,38 @@ fn an_energy_source_edit_between_renewables_replaces_the_retained_prime_mover() 
         assert!(
             !sources.contains(&GeneratorEnergySource::Solar),
             "{sources:?}"
+        );
+    }
+}
+
+#[test]
+fn a_distinct_slack_role_survives_replay_and_its_projection_is_reported() {
+    for version in 0..=4 {
+        let mut doc = document(&network(), version);
+        let index = rows(&doc, version, "ACBus")
+            .iter()
+            .position(|row| row["bustype"] == "REF")
+            .unwrap();
+        let id = rows(&doc, version, "ACBus")[index]["number"]
+            .as_u64()
+            .unwrap();
+        row_mut(&mut doc, version, "ACBus", index)["bustype"] = json!("SLACK");
+        let module = parse(&doc, version);
+        assert_eq!(
+            emit_module(&module, format(version)).unwrap().text,
+            serde_json::to_string(&doc).unwrap()
+        );
+        let fresh = document(module.value(), version);
+        let bus = rows(&fresh, version, "ACBus")
+            .into_iter()
+            .find(|row| row["number"] == id)
+            .unwrap();
+        assert_eq!(bus["bustype"], "REF");
+        assert!(
+            module.diagnostics().iter().any(|d| {
+                d.code().ends_with("RETAINED_SOURCE_ONLY") && d.message().contains("SLACK")
+            }),
+            "missing SLACK projection diagnostic for {version}"
         );
     }
 }

@@ -37,7 +37,7 @@ pub fn powerworld_vendored(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// A fetched ACTIVSg2000 fixture (`benchmarks/fetch_powerworld.sh`); `None`
+/// A fetched ACTIVSg2000 fixture (`evals/validation/fetch_powerworld.sh`); `None`
 /// when the fetch has not run, so tests skip instead of fail.
 #[allow(dead_code)]
 pub fn activsg2000_fetched(name: &str) -> Option<PathBuf> {
@@ -59,7 +59,7 @@ pub fn pwb_cases_root() -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 
-/// A fetched RTS-GMLC fixture (`benchmarks/fetch_powerworld.sh`); `None`
+/// A fetched RTS-GMLC fixture (`evals/validation/fetch_powerworld.sh`); `None`
 /// when the fetch has not run, so tests skip instead of fail.
 #[allow(dead_code)]
 pub fn rts_gmlc_fetched(name: &str) -> Option<PathBuf> {

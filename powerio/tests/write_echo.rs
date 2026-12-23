@@ -323,3 +323,80 @@ fn an_edit_in_place_stops_the_echo_and_serializes_the_value() {
         "an edited module cannot claim its source bytes"
     );
 }
+
+/// A replay-preserving adapter may wrap an edited module, but it must
+/// never restore the original bytes. Check the actual native readback.
+#[test]
+fn semantic_edits_reach_the_load_at_bus_five() {
+    use powerio::{BusId, Fidelity, HistoryEntry, HistoryId, HistoryKind};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case9.m");
+    let base = powerio::parse(path).unwrap();
+    let change = |value: &mut PioValue| {
+        let PioValue::BalancedNetwork(net) = value else {
+            panic!("expected case9")
+        };
+        let load = net
+            .loads_mut()
+            .iter_mut()
+            .find(|l| l.bus == BusId(5))
+            .unwrap();
+        assert!((load.p - 90.0).abs() < 1e-12);
+        load.p = 107.0;
+    };
+    let history = || {
+        HistoryEntry::new(
+            HistoryId::new("bus5").unwrap(),
+            HistoryKind::Edit,
+            "increase active demand at bus 5",
+        )
+        .unwrap()
+    };
+    let mut direct = base.clone();
+    change(direct.value_mut());
+    let mut staged = base.clone();
+    let mut candidate = staged.stage_edit();
+    change(candidate.value_mut());
+    candidate
+        .commit(base.producer().clone(), history())
+        .unwrap();
+    let derived = base
+        .clone()
+        .derive_value(base.producer().clone(), history(), |mut value| {
+            change(&mut value);
+            value
+        })
+        .unwrap();
+    let mut cancelled = base.clone();
+    change(cancelled.stage_edit().value_mut());
+    let replay = emit(
+        &cancelled,
+        "matpower",
+        Destination::memory("copy.m").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay.fidelity(), Fidelity::ExactSameFormat);
+    assert_eq!(memory_text(&replay), std::fs::read_to_string(path).unwrap());
+    for module in [direct, staged, derived] {
+        let module = module
+            .map_value(Box::new)
+            .try_map_value(|value| Ok::<_, ()>(*value))
+            .unwrap();
+        assert!(module.source().is_none());
+        let written = emit(
+            &module,
+            "matpower",
+            Destination::memory("edited.m").unwrap(),
+        )
+        .unwrap();
+        assert_ne!(written.fidelity(), Fidelity::ExactSameFormat);
+        let parsed = powerio::parse(
+            Source::from_memory("edited.m", memory_text(&written).as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let PioValue::BalancedNetwork(net) = parsed.value() else {
+            panic!("expected case9")
+        };
+        let p = net.loads().iter().find(|l| l.bus == BusId(5)).unwrap().p;
+        assert!((p - 107.0).abs() < 1e-12, "bus 5 read back as {p} MW");
+    }
+}

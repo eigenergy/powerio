@@ -60,6 +60,49 @@ fn scale(value: &mut Value, factor: f64) {
     }
 }
 
+/// An omitted optional field can clear an old setting. Never copy its
+/// previous value back into the row, even if the new value is unbounded.
+fn generated_optional(kind: &str, key: &str) -> bool {
+    match key {
+        "reactive_power_limits" => true,
+        "rating_b" | "rating_c" => matches!(kind, "Line" | "TransformerCircuit"),
+        "control_objective"
+        | "control_limits"
+        | "controlled_quantity_limits"
+        | "tap_ratio_limits"
+        | "phase_angle_limits"
+        | "controlled_voltage_limits"
+        | "controlled_active_power_flow_limits"
+        | "controlled_reactive_power_flow_limits"
+        | "regulated_bus_number"
+        | "number_of_tap_positions" => kind == "TransformerCircuit",
+        _ => false,
+    }
+}
+
+fn retain_fields(kind: &str, row: &mut Value, previous: &Value) -> Result<()> {
+    let factor = if previous.get("power_units").is_some() && row.get("power_units").is_some() {
+        Some(power_scale(previous)? / power_scale(row)?)
+    } else {
+        None
+    };
+    let fields = row.as_object_mut().expect("generated component");
+    // A retained row matched by numeric id is necessarily an object.
+    for (key, value) in previous.as_object().expect("component with id") {
+        if fields.contains_key(key) || generated_optional(kind, key) {
+            continue;
+        }
+        let mut retained = value.clone();
+        if let Some(factor) = factor
+            && POWER_FIELDS.contains(&key.as_str())
+        {
+            scale(&mut retained, factor);
+        }
+        fields.insert(key.clone(), retained);
+    }
+    Ok(())
+}
+
 pub(super) fn preserve_unmapped(
     doc: &mut Value,
     original: &Value,
@@ -99,59 +142,7 @@ pub(super) fn preserve_unmapped(
                         .as_i64()
                         .and_then(|id| previous_by_id.get(&id).copied())
                     {
-                        let mut merged = previous.clone();
-                        // Required/defaulted power units on old and new rows may
-                        // differ. Retained ramp rates must follow the new basis.
-                        if previous.get("power_units").is_some() && row.get("power_units").is_some()
-                        {
-                            let factor = power_scale(previous)? / power_scale(row)?;
-                            for key in POWER_FIELDS {
-                                if row.get(*key).is_none()
-                                    && let Some(v) = merged.get_mut(*key)
-                                {
-                                    scale(v, factor);
-                                }
-                            }
-                        }
-                        if let Some(o) = merged.as_object_mut() {
-                            if row.get("reactive_power_limits").is_none() {
-                                o.remove("reactive_power_limits");
-                            }
-                            // The writer omits a secondary rating that imposes no bound,
-                            // so a retained finite rating must not return.
-                            if matches!(kind.as_str(), "Line" | "TransformerCircuit") {
-                                for key in ["rating_b", "rating_c"] {
-                                    if row.get(key).is_none() {
-                                        o.remove(key);
-                                    }
-                                }
-                            }
-                            if kind == "TransformerCircuit" {
-                                for key in [
-                                    "control_objective",
-                                    "control_limits",
-                                    "controlled_quantity_limits",
-                                    "tap_ratio_limits",
-                                    "phase_angle_limits",
-                                    "controlled_voltage_limits",
-                                    "controlled_active_power_flow_limits",
-                                    "controlled_reactive_power_flow_limits",
-                                    "regulated_bus_number",
-                                    "number_of_tap_positions",
-                                ] {
-                                    if row.get(key).is_none() {
-                                        o.remove(key);
-                                    }
-                                }
-                            }
-                        }
-                        // The generated row is replaced, so its fields move.
-                        if let Value::Object(o) = std::mem::take(row) {
-                            for (k, v) in o {
-                                merged[k] = v;
-                            }
-                        }
-                        *row = merged;
+                        retain_fields(kind, row, previous)?;
                     }
                 }
             }
@@ -265,5 +256,52 @@ fn prune_references(doc: &mut Value, warnings: &mut Diagnostics) {
             break;
         }
         warnings.push(&codes::EMIT_SIENNA.record_dropped, format!("{removed} retained components or associations reference deleted components and were omitted"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{TransformerControl, TransformerControlMode as Mode};
+
+    #[test]
+    fn removing_controls_clears_every_field_written_by_the_adapter() {
+        for version in 1..=4 {
+            for mode in [
+                Mode::Fixed,
+                Mode::Voltage,
+                Mode::ActiveFlow,
+                Mode::ReactiveFlow,
+                Mode::DcLineQuantity,
+                Mode::AsymmetricActiveFlow,
+            ] {
+                let mut original = json!({"id":1, "rating_b":3.0, "rating_c":4.0});
+                super::super::control::write(
+                    &mut original,
+                    &TransformerControl::new(mode),
+                    version,
+                )
+                .unwrap();
+                let mut fresh = json!({"id":1});
+                retain_fields("TransformerCircuit", &mut fresh, &original).unwrap();
+                assert_eq!(fresh, json!({"id":1}), "version {version} mode {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_fields_win_and_only_retained_powers_change_basis() {
+        let original = json!({
+            "id":2, "base_power":50.0, "power_units":"COMPONENT_BASE",
+            "ramp_limits":{"up":0.2,"down":0.3},
+            "reactive_power_limits":{"min":-1.0,"max":1.0},
+            "active_power_flow":0.5, "metadata":{"label":"retained","value":0.2}
+        });
+        let mut fresh = json!({"id":2,"base_power":100.0,"power_units":"NATURAL_UNITS","active_power_flow":0.0});
+        retain_fields("ThermalStandard", &mut fresh, &original).unwrap();
+        assert_eq!(fresh["ramp_limits"], json!({"up":10.0,"down":15.0}));
+        assert_eq!(fresh["active_power_flow"], 0.0);
+        assert_eq!(fresh["metadata"], original["metadata"]);
+        assert!(fresh.get("reactive_power_limits").is_none());
     }
 }
