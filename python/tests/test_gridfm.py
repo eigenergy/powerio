@@ -216,10 +216,8 @@ def test_satisfies_graphkit_feature_requirements(case14_raw):
     assert total != 0 or all_zero
 
 
-def test_graphkit_loads_dataset(case14_raw):
-    """Optional end-to-end: if gridfm-graphkit (and torch) are installed, build
-    the actual HeteroData graph from our output. Skips otherwise; runs only in an
-    environment that has the full training stack."""
+def graphkit_dataset(root):
+    """Build real graphs when the optional training stack is installed."""
     pytest.importorskip("torch")
     mod = pytest.importorskip("gridfm_graphkit.datasets.powergrid_hetero_dataset")
 
@@ -231,9 +229,50 @@ def test_graphkit_loads_dataset(case14_raw):
 
     # The PyG Dataset roots at the network dir, whose `raw/` holds our parquet.
     # Current gridfm-graphkit requires an explicit data_normalizer argument.
-    ds = mod.HeteroGridDatasetDisk(
-        root=str(case14_raw.parent),
+    return mod.HeteroGridDatasetDisk(
+        root=str(root),
         data_normalizer=IdentityNormalizer(),
     )
-    assert len(ds) >= 1
+
+
+def test_graphkit_loads_dataset(case14_raw):
+    ds = graphkit_dataset(case14_raw.parent)
+    assert len(ds) == 1
     assert ds[0]["bus"].x.shape[0] == 14
+
+
+def export_pair(tmp_path, *options):
+    case = DATA / "case14.m"
+    source = case.read_text()
+    demand = "\t5\t1\t7.6\t1.6\t"
+    assert source.count(demand) == 1
+    high = tmp_path / "high.m"
+    high.write_text(source.replace(demand, "\t5\t1\t24.6\t1.6\t"))
+    subprocess.run(
+        [powerio_bin(), "gridfm", case, high, *options, "-o", tmp_path], check=True
+    )
+    return tmp_path / "case14"
+
+
+def test_explicit_scenario_offset_survives_parquet_exchange(tmp_path):
+    raw = export_pair(tmp_path, "--scenario", "31") / "raw"
+    for table in ("bus_data", "gen_data", "branch_data", "y_bus_data"):
+        data = pl.read_parquet(raw / f"{table}.parquet")
+        assert set(data["scenario"]) == {31, 32}
+    buses = pl.read_parquet(raw / "bus_data.parquet")
+    demand = buses.filter(pl.col("bus") == 4).sort("scenario")["Pd"]
+    assert demand.to_list() == [7.6, 24.6]
+
+
+def test_graphkit_reads_the_default_batch_from_scenario_zero(tmp_path):
+    ds = graphkit_dataset(export_pair(tmp_path))
+    from gridfm_graphkit.datasets.graph_builder import BUS_FEATURES
+
+    assert len(ds) == 2
+    first, second = ds[0], ds[1]
+    delta = second["bus"].x - first["bus"].x
+    column = BUS_FEATURES.index("Pd")
+    assert delta.nonzero().tolist() == [[4, column]]
+    assert delta[4, column].item() == pytest.approx(17.0)
+    for edge in first.edge_types:
+        assert first[edge].edge_index.equal(second[edge].edge_index)

@@ -6306,11 +6306,7 @@ fn read_three_winding_transformer(
     if connected == 2 {
         transformer.set_winding_in_service(std::array::from_fn(|side| terminals[side].1.connected));
     }
-    for (side, rating_sets) in winding_rating_sets.into_iter().enumerate() {
-        if !rating_sets.is_empty() {
-            transformer.set_winding_rating_sets(side, rating_sets);
-        }
-    }
+    transformer.store_winding_rating_sets(&winding_rating_sets);
     Ok(transformer)
 }
 
@@ -10525,55 +10521,35 @@ fn write_active_power_control_extensions(
 ) -> Result<()> {
     let parent_indent = " ".repeat(indent);
     let child_indent = " ".repeat(indent + 2);
-    for generator in network.generators() {
-        let Some(control) = &generator.active_power_control else {
+    let generators = network.generators().iter().filter_map(|g| {
+        Some((
+            "generator",
+            g.uid.as_deref().unwrap_or("generator"),
+            g.active_power_control.as_ref()?,
+            g.pmin,
+            g.pmax,
+        ))
+    });
+    let batteries = network.storage().iter().filter_map(|s| {
+        Some((
+            "storage",
+            s.uid.as_deref().unwrap_or("battery"),
+            s.active_power_control.as_ref()?,
+            -s.charge_rating,
+            s.discharge_rating,
+        ))
+    });
+    for (kind, id, control, min_p, max_p) in generators.chain(batteries) {
+        let component = component_id(kind, id)?;
+        if !included(&component) {
             continue;
-        };
-        let id = generator.uid.as_deref().unwrap_or("generator");
-        let component = component_id("generator", id).expect("prepared identity");
-        if included(&component) {
-            if !extension_target_is_emitted(index, &component, "activePowerControl", diagnostics) {
-                continue;
-            }
-            validate_active_power_control_for_emission(
-                id,
-                control,
-                generator.pmin,
-                generator.pmax,
-            )?;
-            write_active_power_control_extension(
-                id,
-                control,
-                &parent_indent,
-                &child_indent,
-                output,
-            );
         }
-    }
-    for storage in network.storage() {
-        let Some(control) = &storage.active_power_control else {
+        if !index.extension_target_was_emitted(&component) {
+            warn_missing_extension_target(&component, "activePowerControl", diagnostics);
             continue;
-        };
-        let id = storage.uid.as_deref().unwrap_or("battery");
-        let component = component_id("storage", id).expect("prepared identity");
-        if included(&component) {
-            if !extension_target_is_emitted(index, &component, "activePowerControl", diagnostics) {
-                continue;
-            }
-            validate_active_power_control_for_emission(
-                id,
-                control,
-                -storage.charge_rating,
-                storage.discharge_rating,
-            )?;
-            write_active_power_control_extension(
-                id,
-                control,
-                &parent_indent,
-                &child_indent,
-                output,
-            );
         }
+        validate_active_power_control_for_emission(id, control, min_p, max_p)?;
+        write_active_power_control_extension(id, control, &parent_indent, &child_indent, output);
     }
     Ok(())
 }
@@ -10712,7 +10688,7 @@ fn write_slack_terminal_extension(
     let Some(reference) = included_candidates
         .find(|reference| index.extension_target_was_emitted(&reference.equipment))
     else {
-        extension_target_is_emitted(index, &preferred.equipment, "slackTerminal", diagnostics);
+        warn_missing_extension_target(&preferred.equipment, "slackTerminal", diagnostics);
         return;
     };
     let Some(terminal) = index.terminal(&reference.equipment, reference.terminal) else {
@@ -10734,20 +10710,15 @@ fn write_slack_terminal_extension(
     ));
 }
 
-fn extension_target_is_emitted(
-    index: &XiidmWriteIndex<'_>,
+fn warn_missing_extension_target(
     component: &ComponentId,
     extension: &str,
     diagnostics: &mut Diagnostics,
-) -> bool {
-    if index.extension_target_was_emitted(component) {
-        return true;
-    }
+) {
     diagnostics.push(
         &codes::EMIT_XIIDM.field_dropped,
         format!("`{component}` was not written; its {extension} extension cannot reference omitted equipment"),
     );
-    false
 }
 
 fn validate_active_power_control_for_emission(
@@ -15275,6 +15246,47 @@ mod tests {
         assert!(!control.participate);
         assert_eq!(control.droop_percent, None);
         assert_eq!(control.participation_factor, None);
+    }
+
+    #[test]
+    fn active_power_control_uses_each_devices_signed_limits() {
+        let mut net =
+            parse_xiidm_source(POWSYBL_ACTIVE_POWER_CONTROL, &mut Diagnostics::new()).unwrap();
+        net.generators_mut()[0]
+            .active_power_control
+            .as_mut()
+            .unwrap()
+            .maximum_target_active_power_mw = Some(900.0);
+        let battery = &mut net.storage_mut()[0];
+        battery.charge_rating = 80.0;
+        let control = battery.active_power_control.as_mut().unwrap();
+        control.minimum_target_active_power_mw = Some(-80.0);
+        control.maximum_target_active_power_mw = Some(200.0);
+
+        for restored in [
+            parse_xiidm_source(&write_xiidm(&net).unwrap().text, &mut Diagnostics::new()).unwrap(),
+            parse_jiidm_source(&write_jiidm(&net).unwrap().text, &mut Diagnostics::new()).unwrap(),
+        ] {
+            assert_eq!(
+                restored.generators()[0].active_power_control,
+                net.generators()[0].active_power_control
+            );
+            assert_eq!(
+                restored.storage()[0].active_power_control,
+                net.storage()[0].active_power_control
+            );
+        }
+        for (min, max) in [(-81.0, 200.0), (-80.0, 201.0)] {
+            let control = net.storage_mut()[0].active_power_control.as_mut().unwrap();
+            control.minimum_target_active_power_mw = Some(min);
+            control.maximum_target_active_power_mw = Some(max);
+            for err in [
+                write_xiidm(&net).unwrap_err(),
+                write_jiidm(&net).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("on `BAT`"), "{err}");
+            }
+        }
     }
 
     #[test]

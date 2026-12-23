@@ -82,6 +82,24 @@ fn uuid(kind: &str, id: &str) -> String {
     deterministic_mrid("https://powerio.org/powersystems", kind, id)
 }
 
+/// Capture the original control fields before changing units and renaming tap limits.
+fn control_fields(row: &Value) -> Value {
+    let mut fields = serde_json::Map::new();
+    for field in [
+        "controlled_voltage_limits",
+        "controlled_reactive_power_flow_limits",
+        "controlled_active_power_flow_limits",
+        "number_of_tap_positions",
+        "regulated_bus_number",
+        "tap_ratio_limits",
+    ] {
+        if let Some(value) = row.get(field) {
+            fields.insert(field.into(), value.clone());
+        }
+    }
+    Value::Object(fields)
+}
+
 fn component_refs(doc: &Value) -> Result<BTreeMap<i64, String>> {
     let mut refs = BTreeMap::new();
     let mut used = super::BTreeSet::new();
@@ -156,6 +174,11 @@ fn decode_curve(v: &mut Value) {
     }
     if let Some(o) = v.as_object_mut() {
         o.remove("__metadata__");
+        // Native value curves default input_at_zero to nothing.
+        // Keep an explicit zero or other stated value.
+        if key == "curve_type" && o.get("input_at_zero").is_some_and(Value::is_null) {
+            o.remove("input_at_zero");
+        }
         for value in o.values_mut() {
             decode_curve(value);
         }
@@ -205,6 +228,10 @@ fn encode_curve(v: &mut Value) {
         metadata(v, kind, "InfrastructureSystems");
     }
 }
+// PowerSystems serializes missing import and export offers as nothing.
+// Omit the optional fields while the shared writer checks all numbers.
+const OFFERS: [&str; 2] = ["import_offer_curves", "export_offer_curves"];
+
 fn decode_cost(v: &mut Value) -> Result<()> {
     let kind = type_name(v)?.to_owned();
     let tag = match kind.as_str() {
@@ -212,7 +239,15 @@ fn decode_cost(v: &mut Value) -> Result<()> {
         "HydroGenerationCost" => "HYDRO_GEN",
         "RenewableGenerationCost" => "RENEWABLE",
         "StorageCost" => "STORAGE",
-        "ImportExportCost" => "IMPORT_EXPORT",
+        "ImportExportCost" => {
+            let cost = v.as_object_mut().expect("tagged cost");
+            for key in OFFERS {
+                if cost.get(key).is_some_and(Value::is_null) {
+                    cost.remove(key);
+                }
+            }
+            "IMPORT_EXPORT"
+        }
         _ => "UNMAPPED",
     };
     rename(v, "variable", "variable_operation_cost");
@@ -226,7 +261,13 @@ fn encode_cost(v: &mut Value) -> Result<()> {
         Some("HYDRO_GEN") => "HydroGenerationCost",
         Some("RENEWABLE") => "RenewableGenerationCost",
         Some("STORAGE") => "StorageCost",
-        Some("IMPORT_EXPORT") => "ImportExportCost",
+        Some("IMPORT_EXPORT") => {
+            let cost = v.as_object_mut().expect("tagged cost");
+            for key in OFFERS {
+                cost.entry(key).or_insert(Value::Null);
+            }
+            "ImportExportCost"
+        }
         _ => return Err(error("unsupported PowerSystems cost type")),
     };
     v.as_object_mut().expect("cost object").remove("cost_type");
@@ -581,6 +622,7 @@ pub(in crate::format) fn write(
     let mut written = super::WrittenIds::default();
     let (mut doc, warnings) =
         super::write_document(net, 4, schema.as_ref(), true, Some(&mut written))?;
+    drop(schema);
     let mut output = TextEmission::new(String::new(), warnings);
     let mut winding_warnings = Diagnostics::new();
     super::powersystems_three_winding::prepare(&mut doc, net.base_mva(), &mut winding_warnings)?;
@@ -589,11 +631,19 @@ pub(in crate::format) fn write(
     let mut components = Vec::new();
     let mut positions = Positions::default();
     let refs = component_refs(&doc)?;
-    let parents: BTreeMap<_, _> = rows(&doc, "TwoWindingTransformer")?
+    // Resolve cross-references before consuming the component tables.
+    // Keep the parent rows alive while transforming their circuits.
+    let mut groups = std::mem::take(doc["components"].as_object_mut().expect("components"));
+    let parent_rows = groups
+        .get_mut("TwoWindingTransformer")
+        .map_or_else(|| Value::Array(Vec::new()), Value::take);
+    let parents: BTreeMap<_, _> = parent_rows
+        .as_array()
+        .ok_or_else(|| error("components.TwoWindingTransformer must be an array"))?
         .iter()
         .map(|r| Ok((integer(r, "circuit")?, r)))
         .collect::<Result<_>>()?;
-    for (kind, records) in doc["components"].as_object().expect("components") {
+    for (kind, records) in groups {
         if kind == "TwoWindingTransformer" {
             continue;
         }
@@ -614,9 +664,19 @@ pub(in crate::format) fn write(
             );
             continue;
         }
-        for source in records.as_array().expect("rows") {
-            let mut row = source.clone();
+        let Value::Array(rows) = records else {
+            return Err(error(format!("components.{kind} must be an array")));
+        };
+        for mut row in rows {
             let id = integer(&row, "id")?;
+            let ext = doc["ext"]
+                .get_mut(id.to_string())
+                .filter(|v| v.is_object())
+                .map_or_else(|| json!({}), Value::take);
+            let flow_absent = matches!(kind.as_str(), "Line" | "TransformerCircuit")
+                && row.get("active_power_flow").is_none()
+                && row.get("reactive_power_flow").is_none();
+            let controls = (kind == "TransformerCircuit").then(|| control_fields(&row));
             let mut native_kind = kind.as_str();
             let component_base = if matches!(
                 kind.as_str(),
@@ -649,13 +709,16 @@ pub(in crate::format) fn write(
                 }
             }
             if kind == "Line"
-                && super::metadata::ext(&doc, id)["native_kind"] == "MonitoredLine"
+                && ext[super::metadata::KEY]["native_kind"] == "MonitoredLine"
                 && row.get("flow_limits").is_some()
             {
                 native_kind = "MonitoredLine";
             }
             if kind == "SwitchedAdmittance" {
-                row["Y"] = json!({"real":optional(super::metadata::ext(&doc, id),"solved_conductance",0.0)?/net.base_mva(),"imag":number(&row,"solved_admittance")?/net.base_mva()});
+                row["Y"] = json!({
+                    "real": optional(&ext[super::metadata::KEY], "solved_conductance", 0.0)? / net.base_mva(),
+                    "imag": number(&row, "solved_admittance")? / net.base_mva()
+                });
                 if let Some(values) = row["Y_increase"].as_array_mut() {
                     for y in values {
                         scale(y, 1.0 / net.base_mva());
@@ -725,14 +788,13 @@ pub(in crate::format) fn write(
                 row["reactive_power_flow"] = json!(optional(&row, "reactive_power_flow", 0.0)?);
                 if row.get("control_objective").is_none() {
                     row["control_objective"] = json!("UNDEFINED");
+                } else {
+                    output.push(&codes::EMIT_SIENNA.field_dropped, "PowerSystems native transformer control carries its objective and available actuator settings; additional target bounds remain in ext");
                 }
                 rename(&mut row, "tap_ratio_limits", "tap_limits");
                 if let Some(band) = row.get("controlled_voltage_limits") {
                     row["voltage_setpoint"] =
                         json!(f64::midpoint(number(band, "min")?, number(band, "max")?));
-                }
-                if source.get("control_objective").is_some() {
-                    output.push(&codes::EMIT_SIENNA.field_dropped, "PowerSystems native transformer control carries its objective and available actuator settings; additional target bounds remain in ext");
                 }
             }
             if kind == "Arc" {
@@ -748,9 +810,13 @@ pub(in crate::format) fn write(
                 if row.get("ramp_limits").is_none() {
                     row["ramp_limits"] = Value::Null;
                 }
-                if row.get("reactive_power_limits").is_none() {
-                    row["reactive_power_limits"] = Value::Null;
-                }
+            }
+            if matches!(
+                kind.as_str(),
+                "ThermalStandard" | "ThermalMultiStart" | "Source"
+            ) && row.get("reactive_power_limits").is_none()
+            {
+                row["reactive_power_limits"] = Value::Null;
             }
             if let Some(cost) = row.get_mut("operation_cost") {
                 encode_cost(cost)?;
@@ -764,10 +830,7 @@ pub(in crate::format) fn write(
                 }
             }
             row["internal"] = internal(&refs[&id]);
-            row["ext"] = doc["ext"][id.to_string()]
-                .as_object()
-                .cloned()
-                .map_or(json!({}), Value::Object);
+            row["ext"] = ext;
             if let Some(extra) = row["ext"]
                 .get_mut(super::metadata::KEY)
                 .and_then(Value::as_object_mut)
@@ -794,10 +857,7 @@ pub(in crate::format) fn write(
                 extra.remove("transformer_circuit");
                 extra.insert("transformer_uuid".into(), json!(uuid));
             }
-            if matches!(kind.as_str(), "Line" | "TransformerCircuit")
-                && source.get("active_power_flow").is_none()
-                && source.get("reactive_power_flow").is_none()
-            {
+            if flow_absent {
                 row["ext"][super::metadata::KEY]["branch_flow_absent"] = json!(true);
             }
             if kind == "SwitchedAdmittance" {
@@ -806,28 +866,15 @@ pub(in crate::format) fn write(
                     "regulated_bus_number": row["regulated_bus_number"]
                 });
             }
-            if kind == "TransformerCircuit" {
-                if let Some(band) = source.get("controlled_voltage_limits") {
+            if let Some(controls) = controls {
+                if let Some(band) = controls.get("controlled_voltage_limits") {
                     let lo = number(band, "min")?;
                     let hi = number(band, "max")?;
                     let mid = lo.midpoint(hi);
                     row["ext"][super::metadata::KEY]["voltage_band_offsets"] =
                         minmax(lo - mid, hi - mid);
                 }
-                let mut extra = serde_json::Map::new();
-                for field in [
-                    "controlled_voltage_limits",
-                    "controlled_reactive_power_flow_limits",
-                    "controlled_active_power_flow_limits",
-                    "number_of_tap_positions",
-                    "regulated_bus_number",
-                    "tap_ratio_limits",
-                ] {
-                    if let Some(value) = source.get(field) {
-                        extra.insert(field.into(), value.clone());
-                    }
-                }
-                row["ext"][super::metadata::KEY]["control_fields"] = Value::Object(extra);
+                row["ext"][super::metadata::KEY]["control_fields"] = controls;
             }
             for key in [
                 "id",
@@ -843,7 +890,25 @@ pub(in crate::format) fn write(
             components.push(row);
         }
     }
-    let mut root = json!({"data_format_version":"5.0.0","frequency":net.base_frequency(),"runchecks":true,"metadata":{"name":net.name(),"description":null},"units_settings":{"base_value":net.base_mva(),"unit_system":"SYSTEM_BASE"},"internal":internal(&uuid("system",net.name())),"data":{"components":components,"masked_components":[],"subsystems":{},"internal":internal(&uuid("data",net.name())),"time_series_compression_enabled":false,"time_series_in_memory":false}});
+    // Move the native rows into their original position in the object.
+    // Interpolating the vector in json! serializes the entire tree again.
+    let mut root = json!({
+        "data_format_version": "5.0.0",
+        "frequency": net.base_frequency(),
+        "runchecks": true,
+        "metadata": {"name":net.name(), "description":null},
+        "units_settings": {"base_value":net.base_mva(), "unit_system":"SYSTEM_BASE"},
+        "internal": internal(&uuid("system", net.name())),
+        "data": {
+            "components": null,
+            "masked_components": [],
+            "subsystems": {},
+            "internal": internal(&uuid("data", net.name())),
+            "time_series_compression_enabled": false,
+            "time_series_in_memory": false
+        }
+    });
+    root["data"]["components"] = Value::Array(components);
     if original.is_some() {
         output.push(&codes::EMIT_SIENNA.field_dropped,"PowerSystems fresh output contains the edited electrical model; external time-series, services and supplemental associations require separate emission");
     }
@@ -977,6 +1042,59 @@ pub(super) fn clock_angle(row: &Value, field: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_native_curve_keeps_zero_distinct_from_nothing() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case9.m");
+        let net = crate::format::test_parse::parse_file(path, None)
+            .unwrap()
+            .network;
+        let mut doc: Value = serde_json::from_str(&write(&net, None).unwrap().text).unwrap();
+        let mut expected = BTreeMap::new();
+        for (row, value) in doc["data"]["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|r| r["__metadata__"]["type"] == "ThermalStandard")
+            .zip([Value::Null, json!(0.0), json!(2.5)])
+        {
+            expected.insert(row["name"].as_str().unwrap().to_owned(), value.clone());
+            let cost = &mut row["operation_cost"]["variable"];
+            cost["value_curve"]["input_at_zero"] = value;
+            cost["vom_cost"]["input_at_zero"] = Value::Null;
+        }
+        assert_eq!(expected.len(), 3);
+        let mut net = read(&doc, None, &mut Diagnostics::new()).unwrap();
+        let output: Value = serde_json::from_str(&write(&net, Some(&doc)).unwrap().text).unwrap();
+        for row in output["data"]["components"].as_array().unwrap() {
+            if row["__metadata__"]["type"] == "ThermalStandard" {
+                let value = expected.remove(row["name"].as_str().unwrap()).unwrap();
+                let cost = &row["operation_cost"]["variable"];
+                assert_eq!(cost["value_curve"]["input_at_zero"], value);
+                assert!(cost["vom_cost"]["input_at_zero"].is_null());
+            }
+        }
+        assert!(expected.is_empty());
+        // Freshly computed numeric fields must still reject NaN.
+        net.generators_mut()[0].cost.as_mut().unwrap().coeffs[0] = f64::NAN;
+        let err = write(&net, Some(&doc)).unwrap_err().to_string();
+        assert!(
+            err.contains("nonfinite numeric output") && err.contains("quadratic_term"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn absent_native_source_offers_round_trip_as_nothing() {
+        let mut cost = json!({"__metadata__":{"type":"ImportExportCost","module":"PowerSystems"},
+            "import_offer_curves":null, "export_offer_curves":null,
+            "energy_import_weekly_limit":0.0,"energy_export_weekly_limit":1e6});
+        let original = cost.clone();
+        decode_cost(&mut cost).unwrap();
+        assert!(!super::super::has_null(&cost));
+        encode_cost(&mut cost).unwrap();
+        assert_eq!(cost, original);
+    }
 
     /// Two buses that share a name are mapped by position alone: a key would
     /// name two rows, and the writer does not rename them.

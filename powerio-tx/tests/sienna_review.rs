@@ -5,7 +5,7 @@ use powerio_core::{FormatId, PioModule, Source};
 use powerio_tx::TargetFormat;
 use powerio_tx::network::{
     BalancedNetwork, BranchCharging, BranchRatingSet, BusId, GenCost, GeneratorEnergySource,
-    Impedance, Transformer3W, Winding,
+    Impedance, Shunt, Transformer3W, Winding,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +119,45 @@ fn edited(
     module.value_mut().buses_mut()[0].vm += 0.001;
     let out = emit_module(module, format(version)).unwrap();
     (serde_json::from_str(&out.text).unwrap(), out.diagnostics)
+}
+
+#[test]
+fn extension_fields_keep_their_presence_and_wire_encoding() {
+    let mut net = network();
+    net.buses_mut()[0].name = Some("source".into());
+    net.buses_mut()[1].name = None;
+    net.generators_mut()[0].caps.fill(None);
+    net.generators_mut()[0].caps[8] = Some(1.5);
+    net.generators_mut()[0].caps[10] = Some(0.0);
+    net.branches_mut()[0].rating_sets = vec![BranchRatingSet::new("winter", f64::INFINITY)];
+    net.shunts_mut().push(Shunt::new(BusId(2), 0.0, 3.0));
+
+    for version in 0..=4 {
+        let doc = document(&net, version);
+        let named = extra(&doc, version, "ACBus", 0);
+        assert!(named.get("name").is_none());
+        let unnamed = extra(&doc, version, "ACBus", 1);
+        assert_eq!(unnamed.get("name"), Some(&Value::Null));
+        let shunt = extra(&doc, version, "FixedAdmittance", 0);
+        assert!(shunt.get("section_count").is_none());
+        assert_eq!(shunt.get("uid"), Some(&Value::Null));
+        let generator = extra(&doc, version, "ThermalStandard", 0);
+        assert_eq!(generator["caps"], json!({"ramp_30":1.5, "apf":0.0}));
+        let line = extra(&doc, version, "Line", 0);
+        assert_eq!(
+            line["rating_sets"],
+            json!([{"name":"winter","rate_mva":"Infinity"}])
+        );
+        let restored = parse(&doc, version);
+        assert_eq!(
+            restored.value().generators()[0].caps,
+            net.generators()[0].caps
+        );
+        assert_eq!(
+            restored.value().branches()[0].rating_sets,
+            net.branches()[0].rating_sets
+        );
+    }
 }
 
 #[test]

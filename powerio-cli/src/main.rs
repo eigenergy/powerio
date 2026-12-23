@@ -386,7 +386,8 @@ enum Command {
         /// Override the inferred input format (applied to every input).
         #[arg(long, value_enum)]
         from: Option<FormatArg>,
-        /// Base scenario id; the k-th input is stamped `scenario + k`.
+        /// First scenario ID. Each input adds one. Keep the default of zero
+        /// for a standalone GridFM GraphKit dataset.
         #[arg(long, default_value_t = 0)]
         scenario: i64,
         /// Policy for generators with no cost row.

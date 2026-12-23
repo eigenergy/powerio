@@ -2,10 +2,13 @@
 
 ## Unreleased
 
-- Add the `powerio-gas` crate with typed transmission-network data and
-  interval schedules, using SI units and explicit signed link orientation.
-- Add a fixed-topology MATGAS reader for gas snapshots, with SI and per-unit
-  bases, conversion diagnostics, and retained source bytes.
+- Add the `powerio-gas` crate with transmission networks and interval schedules.
+  Pressures are in bar absolute, signed flows in kg/s, and inventories in kg.
+- Add a fixed-topology MATGAS reader for gas snapshots with conversion diagnostics
+  and retained source bytes.
+
+- The `dc_contingency` example prepares independent line outages from a DC
+  power flow instance and PSS/E selections without a solver.
 
 - Offline pandapower generators and external grids no longer set a bus to PV
   or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.

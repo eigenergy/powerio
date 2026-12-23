@@ -25,28 +25,11 @@ fn case(name: &str) -> BalancedNetwork {
         .into_value()
 }
 
-/// A synthetic but complete operating point: every bus voltage stated, off
-/// flat so every derivative block is exercised.
+#[path = "common/jacobian.rs"]
+mod jacobian;
+
 fn operating_point(net: &BalancedNetwork) -> powerio_prob::OperatingPoint<BalancedNetwork> {
-    let n = net.buses().len();
-    let vm: Vec<f64> = (0..n)
-        .map(|k| 1.0 + 0.01 * (k as f64) / (n as f64))
-        .collect();
-    // Radians, per the operating point accessor's unit; off flat so every block fills,
-    // spelled exactly as the tests' independent references spell it.
-    let va: Vec<f64> = (0..n)
-        .map(|k| (2.0 * (k as f64) / (n as f64)).to_radians())
-        .collect();
-    let series = BalancedOperatingPointBuilder::new(
-        net.clone(),
-        vec![powerio_core::TimePoint::new("0", None).unwrap()],
-    )
-    .bus_voltage_magnitudes(vm)
-    .bus_voltage_angles(va)
-    .build()
-    .unwrap();
-    let point = series.get(0).unwrap();
-    point.clone()
+    jacobian::operating_point(net, "0")
 }
 
 /// The dense complex admittance matrix, built independently of the library's

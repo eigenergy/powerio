@@ -33,9 +33,10 @@
 //! Within that, load, dispatch, voltages, branch status, bus type, and costs may
 //! all differ per snapshot. This matches datakit, whose topology scenarios (N-K,
 //! random component drop) toggle `BR_STATUS`/`GEN_STATUS` on a fixed element set,
-//! and graphkit's `HeteroGridDatasetDisk`, which groups by `scenario` and
-//! rebuilds the graph independently for each one. powerio doesn't generate the
-//! perturbations; a caller (e.g. a scenario generator) supplies the snapshots.
+//! and GraphKit's `HeteroGridDatasetDisk`, which builds a graph per scenario.
+//! For a standalone dataset, GraphKit 0.9.0.3 requires consecutive IDs starting
+//! at zero. Pass zero to [`number_snapshots`] for that consumer. Other Parquet
+//! consumers can use different offsets. The caller supplies the snapshots.
 //!
 //! # Units
 //!
