@@ -622,12 +622,12 @@ pub(super) fn read(
                 g.pmax = g.pg;
             }
             g.energy_source = generators::energy_source(kind, row);
-            let q_default = if kind == "Source" {
-                (0.0, 0.0)
-            } else {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            };
-            let (lo, hi) = limits(row, "reactive_power_limits", q_default)?;
+            let null = row.get("reactive_power_limits").is_some_and(Value::is_null);
+            let (lo, hi) = limits(
+                row,
+                "reactive_power_limits",
+                generators::implicit_reactive_bounds(kind, null),
+            )?;
             g.qmin = lo * p;
             g.qmax = hi * p;
             g.mbase = base(row)?;
@@ -1412,23 +1412,7 @@ pub(super) fn write_document(
             &mut warnings,
         )?;
         let cost = cost_json(g.cost.as_ref(), &mut warnings);
-        let mut row = json!({"id":id,"name":format!("generator_{id}"),"available":g.in_service,"status":if g.in_service {"ONLINE"}else{"OFFLINE"},"bus":bus_ids[&g.bus],"active_power":g.pg,"reactive_power":g.qg,"rating":g.mbase.max(g.pmax.abs()).max(g.pg.abs()),"active_power_limits":minmax(g.pmin,g.pmax),"reactive_power_limits":minmax(g.qmin,g.qmax),"base_power":if g.mbase>0.0 {g.mbase}else{net.base_mva()},"power_units":"NATURAL_UNITS","operation_cost":cost});
-        if g.qmin.is_nan()
-            || g.qmax.is_nan()
-            || g.qmin == f64::INFINITY
-            || g.qmax == f64::NEG_INFINITY
-            || g.qmin > g.qmax
-        {
-            return Err(error("invalid generator reactive bounds"));
-        }
-        if !g.qmin.is_finite() || !g.qmax.is_finite() {
-            row.as_object_mut()
-                .expect("constructed object")
-                .remove("reactive_power_limits");
-            if g.qmin.is_finite() || g.qmax.is_finite() {
-                warnings.push(&codes::EMIT_SIENNA.field_dropped, format!("generator {id}: one-sided reactive bounds have no finite MinMax representation"));
-            }
-        }
+        let mut row = json!({"id":id,"name":format!("generator_{id}"),"available":g.in_service,"status":if g.in_service {"ONLINE"}else{"OFFLINE"},"bus":bus_ids[&g.bus],"active_power":g.pg,"reactive_power":g.qg,"rating":g.mbase.max(g.pmax.abs()).max(g.pg.abs()),"active_power_limits":minmax(g.pmin,g.pmax),"base_power":if g.mbase>0.0 {g.mbase}else{net.base_mva()},"power_units":"NATURAL_UNITS","operation_cost":cost});
         let (kind, retained_cost) = generators::prepare(
             &mut row,
             g,
@@ -1436,7 +1420,8 @@ pub(super) fn write_document(
             id,
             &mut warnings,
         );
-        if g.cost.is_none() && !retained_cost {
+        generators::put_reactive_bounds(&mut row, kind, id, g, powersystems, &mut warnings)?;
+        if g.cost.is_none() && !retained_cost && row.get("operation_cost").is_some() {
             metadata::ext_mut(&mut doc, id)["operation_cost_absent"] = json!(true);
             warnings.push(&codes::EMIT_SIENNA.value_defaulted, format!("generator {id}: required operation_cost defaults to zero because the source has no cost"));
         }
@@ -1776,6 +1761,132 @@ mod tests {
                 .iter()
                 .any(|d| d.message().contains("operation_cost defaults to zero"))
         );
+    }
+
+    #[test]
+    fn reactive_limits_follow_the_retained_generator_kind() {
+        let unbounded = (f64::NEG_INFINITY, f64::INFINITY);
+        let zero = (0.0, 0.0);
+        let cost = cost_json(None, &mut Diagnostics::new());
+        let offer = &cost["variable_operation_cost"];
+        for kind in ["Source", "RenewableNonDispatch", "ThermalStandard"] {
+            let mut doc = document();
+            let mut row = json!({"id":12, "name":"unit", "available":true, "bus":91,
+                "active_power":25.0, "reactive_power":0.0,
+                "base_power":50.0, "power_units":"NATURAL_UNITS"});
+            if kind == "RenewableNonDispatch" {
+                row["prime_mover_type"] = json!("WT");
+                row["power_factor"] = json!(0.92);
+                row["rating"] = json!(200.0);
+            } else {
+                row["active_power_limits"] = minmax(0.0, 200.0);
+                row["reactive_power_limits"] = minmax(-123.0, 234.0);
+                if kind == "Source" {
+                    row["operation_cost"] = json!({"cost_type":"IMPORTEXPORT",
+                        "import_offer_curves":offer, "export_offer_curves":offer,
+                        "energy_import_weekly_limit":1e6, "energy_export_weekly_limit":1e6});
+                } else {
+                    row["status"] = json!("ONLINE");
+                    row["rating"] = json!(200.0);
+                    row["operation_cost"] = cost.clone();
+                }
+            }
+            doc["components"][kind] = json!([row]);
+            let mut net = decode(&doc);
+            let finite = (-93.0, 36.0);
+            let default = if kind == "Source" { zero } else { unbounded };
+            let wind = kind == "RenewableNonDispatch";
+            for (bounds, expected) in [
+                (unbounded, default),
+                (zero, if wind { unbounded } else { zero }),
+                (finite, if wind { unbounded } else { finite }),
+                ((f64::NEG_INFINITY, 17.0), default),
+                ((-6.0, f64::INFINITY), default),
+            ] {
+                let g = &mut net.generators_mut()[0];
+                (g.qmin, g.qmax) = bounds;
+                let out = write(&net, 4, Some(&doc)).unwrap();
+                let written: Value = serde_json::from_str(&out.text).unwrap();
+                let recovered = decode(&written);
+                let g = &recovered.generators()[0];
+                assert_eq!((g.qmin, g.qmax), expected);
+                let findings = out
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.code() == "EMIT.SIENNA.FIELD_DROPPED"
+                            && d.message().contains("reactive bounds")
+                    })
+                    .count();
+                assert_eq!(
+                    findings,
+                    usize::from(expected != bounds),
+                    "{kind} {bounds:?}"
+                );
+                if wind {
+                    assert!(
+                        written["ext"]["12"]["org.eigenergy.powerio"]["operation_cost_absent"]
+                            .is_null()
+                    );
+                    assert!(
+                        !out.diagnostics
+                            .iter()
+                            .any(|d| d.message().contains("operation_cost defaults"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_native_source_distinguishes_nothing_from_the_zero_default() {
+        let mut net = decode(&document());
+        let mut g = Generator::new(BusId(7));
+        g.mbase = 50.0;
+        net.generators_mut().push(g);
+        let mut doc: Value =
+            serde_json::from_str(&powersystems::write(&net, None).unwrap().text).unwrap();
+        let unit = doc["data"]["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["__metadata__"]["type"] == "ThermalStandard")
+            .unwrap();
+        unit["__metadata__"]["type"] = json!("Source");
+        unit["ext"] = json!({});
+        unit["operation_cost"] = json!({
+            "__metadata__":{"module":"PowerSystems","type":"ImportExportCost"},
+            "import_offer_curves":null, "export_offer_curves":null
+        });
+        for key in ["status", "rating", "reactive_power_limits"] {
+            unit.as_object_mut().unwrap().remove(key);
+        }
+        let mut net = powersystems::read(&doc, None, &mut Diagnostics::new()).unwrap();
+        let g = &mut net.generators_mut()[0];
+        assert_eq!((g.qmin, g.qmax), (0.0, 0.0));
+        (g.qmin, g.qmax) = (f64::NEG_INFINITY, f64::INFINITY);
+        let native = powersystems::write(&net, Some(&doc)).unwrap();
+        let value: Value = serde_json::from_str(&native.text).unwrap();
+        let unit = value["data"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["__metadata__"]["type"] == "Source")
+            .unwrap();
+        assert_eq!(unit.get("reactive_power_limits"), Some(&Value::Null));
+        assert_eq!(
+            unit["operation_cost"].get("export_offer_curves"),
+            Some(&Value::Null)
+        );
+        assert!(
+            !native
+                .diagnostics
+                .iter()
+                .any(|d| d.message().contains("reactive bounds"))
+        );
+        let back = powersystems::read(&value, None, &mut Diagnostics::new()).unwrap();
+        let g = &back.generators()[0];
+        assert_eq!((g.qmin, g.qmax), (f64::NEG_INFINITY, f64::INFINITY));
     }
 
     #[test]
