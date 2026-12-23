@@ -6,7 +6,7 @@ questions, so keep their numbers separate when you publish them.
 | tier | command | what it answers |
 | --- | --- | --- |
 | Rust microbenchmarks | `cargo bench -p powerio-tx --bench parse` and `--bench large_case` | parser, writer, and PowerWorld reader timing inside one process, and the PSS/E reader and indexed view on a continental-size case |
-| Matrix microbenchmarks | `cargo bench -p powerio-matrix --bench matrix` | sparse matrix, DC OPF component, and dense sensitivity builder timing after parse/indexing |
+| Matrix microbenchmarks | `cargo bench -p powerio-matrix --bench matrix` | sparse matrices, AC Jacobian updates, DC OPF components and dense sensitivities |
 | Cross tool parser and matrix comparison | `julia --project=evals/validation evals/performance/bench_julia.jl --json` | powerio through the C ABI against ExaPowerIO.jl and PowerModels.jl, including parse plus Y bus construction |
 | Python parser comparison | `.venv/bin/python evals/performance/bench_parse.py --json <cases>` | Python package parse and matrix path against pandapower reader paths |
 | C ABI release size | two `cargo build -p powerio-capi --release` builds plus `stat` | binary size without and with the `gridfm` feature, the only feature that changes the binary |
@@ -67,6 +67,15 @@ cargo bench -p powerio-matrix --bench matrix
 python3 evals/performance/extract_matrix_bench.py
 python3 evals/performance/render_tables.py
 ```
+
+To measure a polar AC power flow Jacobian, run
+`cargo bench -p powerio-matrix --bench matrix -- jacobian_`.
+On case9, case118 and case2869pegase, compare a rebuild with an instance
+update after a 17 MW load increase. The voltage update includes the injection
+calculation. The injection update reuses a result computed before timing.
+Each case checks that the instance update matches a rebuild and that both
+voltage paths produce the same matrix. Use the Criterion output for these
+four timings. The historical matrix tables cover the original builders.
 
 While you work on one builder, filter the run down to the benchmarks you care
 about, for example:

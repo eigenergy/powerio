@@ -10,7 +10,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use powerio_matrix::{BalancedNetwork, VoltageCoordinates, calc_power_flow_jacobian};
-use powerio_prob::{AcPfInstance, BalancedOperatingPointBuilder, OperatingPoint};
+use powerio_prob::AcPfInstance;
+
+#[path = "common/jacobian.rs"]
+mod jacobian;
+use jacobian::operating_point;
 
 struct CountingAlloc;
 
@@ -40,29 +44,6 @@ fn case(name: &str) -> BalancedNetwork {
     powerio_tx::parse(powerio_core::Source::open(path).unwrap())
         .unwrap()
         .into_value()
-}
-
-/// A synthetic but complete operating point: every bus voltage stated, off
-/// flat so the update path fills every block, mirroring
-/// `powerio-matrix/tests/ac_jacobian.rs`'s own fixture.
-fn operating_point(net: &BalancedNetwork, seed: &str) -> OperatingPoint<BalancedNetwork> {
-    let n = net.buses().len();
-    let vm: Vec<f64> = (0..n)
-        .map(|k| 1.0 + 0.01 * (k as f64) / (n as f64))
-        .collect();
-    let va: Vec<f64> = (0..n)
-        .map(|k| (2.0 * (k as f64) / (n as f64)).to_radians())
-        .collect();
-    let series = BalancedOperatingPointBuilder::new(
-        net.clone(),
-        vec![powerio_core::TimePoint::new(seed, None).unwrap()],
-    )
-    .bus_voltage_magnitudes(vm)
-    .bus_voltage_angles(va)
-    .build()
-    .unwrap();
-    let point = series.get(0).unwrap();
-    point.clone()
 }
 
 /// Allocations `update` makes refreshing an already built Jacobian at a
