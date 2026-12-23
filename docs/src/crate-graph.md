@@ -58,6 +58,25 @@ the two network crates are siblings with no edge between them. Solvers consume
 instances but sit outside PowerIO, and their workspaces and numerical caches
 stay outside with them.
 
+## Preparing independent line outages
+
+The [DC contingency example](https://github.com/eigenergy/powerio/blob/main/powerio/examples/dc_contingency.rs)
+prepares one input per opening at fixed dispatch. Run it from the workspace
+with `cargo run -p powerio --example dc_contingency`.
+
+Set equipment powers before building the DC instance. Use one
+[PSS/E equipment index](https://github.com/eigenergy/powerio/blob/main/powerio-tx/src/contingency/resolve.rs)
+for expansion, outage resolution and monitor resolution on that network.
+Apply each opening to a fresh clone. A
+[calculation update](https://github.com/eigenergy/powerio/blob/main/powerio-prob/src/update.rs)
+rebuilds bus specifications from equipment. The example checks that DC IR
+can represent the specifications before applying updates.
+
+The application keeps the original selections and diagnostics, including
+rules that expand to no cases. It associates each outcome with the effective
+input and expanded position because names can repeat. It also chooses how
+to handle islands and when to reuse numerical work.
+
 ## Data flow
 
 ![The PowerIO data flow: a Source of named immutable bytes enters parse, which produces a PioModule holding the typed value, retained source, diagnostics, and history; time series and scenario sets expose owner rooted typed entries through indexing and iteration; to_balanced derives a balanced module from a multiconductor module with reported assumptions and losses; calc operations return matrices and vectors with element mappings; emit produces grid exchange formats; serialize and deserialize connect the module to PowerIO IR.](assets/dataflow.svg)

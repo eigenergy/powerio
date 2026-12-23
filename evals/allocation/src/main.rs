@@ -140,7 +140,13 @@ fn balanced_cases() -> Vec<(&'static str, String)> {
         .collect()
 }
 
+mod retention;
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--sienna-retention") {
+        retention::run();
+        return;
+    }
     println!("case\top\tinput_bytes\tallocs\talloc_bytes\tpeak_live_bytes\twall_micros");
 
     for (name, path) in balanced_cases() {

@@ -156,6 +156,32 @@ pub enum TargetFormat {
 }
 
 impl TargetFormat {
+    /// Whether the balanced writer loses a numeric zero MVA bound to the
+    /// target's unbounded convention. Make the decision for every new target.
+    const fn zero_means_unlimited(self) -> bool {
+        match self {
+            Self::Matpower
+            | Self::MatpowerAcDc
+            | Self::PowerModelsJson
+            | Self::Psse { .. }
+            | Self::PsseRawx
+            | Self::PowerWorld
+            | Self::Pslf
+            | Self::PandapowerJson
+            | Self::SurgeJson
+            | Self::RavensJson
+            | Self::Ucte => true,
+            Self::EgretJson
+            | Self::SiennaJson { .. }
+            | Self::PowerSystemsJson
+            | Self::Xiidm
+            | Self::Jiidm
+            | Self::Cgmes
+            | Self::Goc3Json
+            | Self::DeepMindOpfDataJson => false,
+        }
+    }
+
     /// Conventional file extension for this format (no leading dot).
     #[must_use]
     pub fn extension(self) -> &'static str {
@@ -1396,19 +1422,8 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
             conv.push(dropped, message);
         }
     }
-    let legacy_family = match format {
-        TargetFormat::Matpower | TargetFormat::MatpowerAcDc => Some(&codes::EMIT_MATPOWER),
-        TargetFormat::PowerModelsJson => Some(&codes::EMIT_POWERMODELS),
-        TargetFormat::Psse { .. } | TargetFormat::PsseRawx => Some(&codes::EMIT_PSSE),
-        TargetFormat::PowerWorld => Some(&codes::EMIT_POWERWORLD),
-        TargetFormat::Pslf => Some(&codes::EMIT_PSLF),
-        TargetFormat::PandapowerJson => Some(&codes::EMIT_PANDAPOWER),
-        TargetFormat::SurgeJson => Some(&codes::EMIT_SURGE),
-        TargetFormat::RavensJson => Some(&codes::EMIT_RAVENS),
-        TargetFormat::Ucte => Some(&codes::EMIT_UCTE),
-        _ => None,
-    };
-    if let Some(family) = legacy_family {
+    if format.zero_means_unlimited() {
+        let family = format.emit_family();
         // Name the element only for a zero limit, so an emission without one
         // allocates nothing per branch.
         let mut warn = |identity: &dyn Fn() -> String, field: &str, limit: f64| {
@@ -1433,6 +1448,7 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
             }
         }
         for (row, transformer) in net.transformers_3w().iter().enumerate() {
+            let ratings = transformer.stored_winding_rating_sets();
             for (side, winding) in transformer.windings.iter().enumerate() {
                 let identity = || {
                     format!(
@@ -1449,7 +1465,7 @@ fn append_emit_warnings(net: &BalancedNetwork, format: TargetFormat, conv: &mut 
                 ] {
                     warn(&identity, field, limit);
                 }
-                for rating in transformer.winding_rating_sets(side) {
+                for rating in &ratings[side] {
                     warn(&identity, &rating.name, rating.rate_mva);
                 }
             }
@@ -2322,8 +2338,12 @@ pub(super) fn warn_winding_rating_sets(
 ) {
     for transformer in net.transformers_3w() {
         let [i, j, k] = transformer.windings.each_ref().map(|winding| winding.bus);
-        for index in 0..3 {
-            for rating in transformer.winding_rating_sets(index) {
+        for (index, sets) in transformer
+            .stored_winding_rating_sets()
+            .into_iter()
+            .enumerate()
+        {
+            for rating in sets {
                 warnings.push(
                     &family.rating_set_dropped,
                     format!(

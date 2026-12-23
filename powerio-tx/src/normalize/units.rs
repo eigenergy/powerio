@@ -242,13 +242,11 @@ impl UnitChange {
                 self.control(control);
             }
         }
-        for winding in 0..3 {
-            let mut sets = t.winding_rating_sets(winding);
-            for set in &mut sets {
-                self.rating(&mut set.rate_mva)?;
-            }
-            t.set_winding_rating_sets(winding, sets);
+        let mut sets = t.stored_winding_rating_sets();
+        for set in sets.iter_mut().flatten() {
+            self.rating(&mut set.rate_mva)?;
         }
+        t.store_winding_rating_sets(&sets);
         Ok(())
     }
 }

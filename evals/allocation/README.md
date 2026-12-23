@@ -17,6 +17,31 @@ Allocation counts, byte totals, and the peak are deterministic: three consecutiv
 
 `Instant::now` brackets the call only; the allocator counters are plain relaxed atomics and the harness is single threaded, so the counts are exact rather than sampled.
 
+## Sienna and PowerSystems retention
+
+Measure the costs of retaining the native document independently of the
+standard allocation report. From `evals/allocation`, run
+
+```sh
+cargo run --release --locked -- --sienna-retention
+```
+
+This builds the same 100 and 1,000 bus radial networks for each target,
+with a generator at bus 1 and one load on each remaining bus. It checks exact source
+replay, stores and restores the module through IR, edits one load from 1
+to 7.5 MW and checks the fresh document with the reader. No external test
+data or native tool is required.
+
+Each TSV row reports the native input length, the sum of the compact JSON
+lengths of the module extension values and the full serialized IR length.
+The extension total excludes namespace keys, source bytes and the memory
+used by the decoded JSON tree. Use it to compare retention
+policies. Actual savings depend on the retained fields. The three operations measure parsing,
+IR writing and fresh writing after the edit. They exclude input generation,
+copying output bytes for the checks, IR reading and the checks themselves.
+Compare sizes, allocation counts and peak live bytes within a build. Use
+several runs for timings. This benchmark does not set a wall time gate.
+
 ## Reproducing
 
 ```bash

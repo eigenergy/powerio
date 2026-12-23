@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- Add the `powerio-gas` crate with typed transmission-network data and
-  interval schedules, using SI units and explicit signed link orientation.
+- Add the `powerio-gas` crate with transmission networks and interval schedules.
+  Pressures are in bar absolute, signed flows in kg/s, and inventories in kg.
+
+- The `dc_contingency` example prepares independent line outages from a DC
+  power flow instance and PSS/E selections without a solver.
 
 - Offline pandapower generators and external grids no longer set a bus to PV
   or slack. A later PV row leaves a shared pandapower or PyPSA slack in place.
