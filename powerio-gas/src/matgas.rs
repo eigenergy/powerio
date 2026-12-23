@@ -1,14 +1,14 @@
 //! A text-only reader for the numeric GasModels MATGAS profile.
 
-use super::{CompressorReverse, Equipment, FORMAT, GasCase, Link, Node, Receipt};
+use super::{CompressorReverse, Equipment, GasCase, Link, Node, Receipt, Withdrawal};
 use powerio_core::{Diagnostic, Error, FormatId, IntoSource, PioModule};
 use std::collections::BTreeMap;
 
 const SOURCE_LIMIT: usize = 8 * 1024 * 1024;
 
 use crate::diagnostics::codes::{
-    MATGAS_CAP, MATGAS_DEVICE, MATGAS_INVALID, MATGAS_NOMINATION, MATGAS_OMITTED, MATGAS_PRESSURE,
-    MATGAS_PRICE, MATGAS_UNSUPPORTED,
+    MATGAS_DEVICE, MATGAS_INVALID, MATGAS_OMITTED, MATGAS_PRESSURE, MATGAS_PRICE,
+    MATGAS_UNSUPPORTED,
 };
 
 fn bad(message: impl Into<String>) -> Error {
@@ -387,72 +387,62 @@ fn project_nodes<'a>(
 fn project_terminals(
     t: &Tables<'_>,
     u: &Scales,
-    nodes: &mut [Node],
+    case: &mut GasCase,
     junctions: &JunctionIds<'_>,
-    findings: &mut Vec<Diagnostic>,
-) -> Result<Vec<Receipt>, Error> {
-    let junction = |row: &[&str], index: usize| {
-        row.get(index)
-            .and_then(|id| junctions.get(id))
-            .copied()
-            .ok_or_else(|| bad(format!("unknown junction in row {}", row[0])))
-    };
-    let mut receipts = Vec::new();
+) -> Result<(), Error> {
     for kind in ["receipt", "delivery", "transfer"] {
         for row in t.rows(kind) {
             if !flag(row, 6)? {
                 continue;
             }
-            let i = junction(row, 1)?.ok_or_else(|| {
-                bad(format!(
-                    "active terminal {} uses an inactive junction",
-                    row[0]
-                ))
-            })?;
-            let q = col(row, 4)? * u.flow;
+            let id = format!("{kind}:{}", row[0]);
+            let index = junction_index(junctions, row, 1)?
+                .ok_or_else(|| bad(format!("{id}: inactive junction")))?;
+            let node = case.nodes[index].id.clone();
+            let min_flow = col(row, 2)? * u.flow;
+            let max_flow = col(row, 3)? * u.flow;
+            let nomination = col(row, 4)? * u.flow;
             let dispatchable = flag(row, 5)?;
-            if kind != "receipt" && dispatchable {
-                findings.push(Diagnostic::of(&MATGAS_NOMINATION,format!("{kind}:{}: projected dispatchable interval [{}, {}] kg/s at its nominal {q} kg/s",row[0],col(row,2)?*u.flow,col(row,3)?*u.flow)));
-            }
-            let price_fields: &[&str] = match kind {
-                "transfer" => &["bid_price", "offer_price"],
-                "receipt" => &["offer_price"],
-                _ => &["bid_price"],
+            // GasModels scales bid and offer inversely to mass flow.
+            let price = |i| {
+                if row.len() > i {
+                    Ok(Some(col(row, i)? / u.flow))
+                } else {
+                    Ok::<_, Error>(None)
+                }
             };
-            for (i, field) in price_fields.iter().enumerate() {
-                if row.len() > 7 + i {
-                    findings.push(Diagnostic::of(
-                        &MATGAS_PRICE,
-                        format!(
-                            "{kind}:{}: {field} {} retained in source only",
-                            row[0],
-                            col(row, 7 + i)?
-                        ),
-                    ));
+            if kind == "receipt" {
+                case.receipts.push(Receipt {
+                    id,
+                    node,
+                    min_flow,
+                    max_flow,
+                    nomination,
+                    dispatchable,
+                    balancing: false,
+                    cost_per_kg: price(7)?,
+                });
+            } else {
+                let transfer = kind == "transfer";
+                let terminal = Withdrawal {
+                    id,
+                    node,
+                    min_flow,
+                    max_flow,
+                    nomination,
+                    dispatchable,
+                    bid_per_kg: price(7)?,
+                    offer_per_kg: if transfer { price(8)? } else { None },
+                };
+                if transfer {
+                    case.transfers.push(terminal);
+                } else {
+                    case.deliveries.push(terminal);
                 }
             }
-            if kind != "receipt" && q >= 0.0 {
-                nodes[i].withdrawal += q;
-                continue;
-            }
-            let nomination = if kind == "receipt" { q } else { -q };
-            let (min_flow, max_flow) = if kind == "receipt" && dispatchable {
-                (col(row, 2)? * u.flow, col(row, 3)? * u.flow)
-            } else {
-                (nomination, nomination)
-            };
-            receipts.push(Receipt {
-                id: format!("{kind}:{}", row[0]),
-                node: nodes[i].id.clone(),
-                min_flow,
-                max_flow,
-                nomination,
-                balancing: false,
-                cost_per_kg: None,
-            });
         }
     }
-    Ok(receipts)
+    Ok(())
 }
 
 fn junction_index(
@@ -472,10 +462,8 @@ fn pipe_bounds(
     t: &Tables<'_>,
     index: usize,
     u: &Scales,
-    cap: f64,
     id: &str,
-    findings: &mut Vec<Diagnostic>,
-) -> Result<(f64, f64), Error> {
+) -> Result<(Option<f64>, Option<f64>), Error> {
     let mut lower = None;
     let mut upper = None;
     let mut direction = 0.0;
@@ -497,11 +485,9 @@ fn pipe_bounds(
             }
         }
     }
-    let mut lo = lower.unwrap_or(-cap);
-    let mut hi = upper.unwrap_or(cap);
     match direction {
-        -1.0 => hi = hi.min(0.0),
-        1.0 => lo = lo.max(0.0),
+        -1.0 => upper = Some(upper.unwrap_or(0.0).min(0.0)),
+        1.0 => lower = Some(lower.unwrap_or(0.0).max(0.0)),
         0.0 => {}
         _ => {
             return Err(bad(format!(
@@ -509,10 +495,7 @@ fn pipe_bounds(
             )));
         }
     }
-    if lower.is_none() || upper.is_none() {
-        findings.push(Diagnostic::of(&MATGAS_CAP, format!("{id}: missing pipe flow limit; used aggregate throughput {cap} kg/s for unspecified bounds")));
-    }
-    Ok((lo, hi))
+    Ok((lower, upper))
 }
 
 fn check_omissions(t: &Tables<'_>, findings: &mut Vec<Diagnostic>) -> Result<(), Error> {
@@ -524,6 +507,7 @@ fn check_omissions(t: &Tables<'_>, findings: &mut Vec<Diagnostic>) -> Result<(),
             "mgc.pipe_data must have one row per pipe, in source order",
         ));
     }
+    let mut omitted = Vec::new();
     for (&table, rows) in &t.rows {
         let status = match table {
             "pipe" | "pipe_data" | "junction" | "receipt" | "delivery" | "transfer"
@@ -533,11 +517,6 @@ fn check_omissions(t: &Tables<'_>, findings: &mut Vec<Diagnostic>) -> Result<(),
             "ne_compressor" => 12,
             "storage" => 11,
             _ => {
-                if !rows.is_empty() && table.ends_with("_data") {
-                    return Err(bad(format!(
-                        "mgc.{table}: unsupported extension may change network constraints"
-                    )));
-                }
                 if !rows.is_empty() {
                     findings.push(Diagnostic::of(
                         &MATGAS_OMITTED,
@@ -563,14 +542,25 @@ fn check_omissions(t: &Tables<'_>, findings: &mut Vec<Diagnostic>) -> Result<(),
                 .get(id_col)
                 .ok_or_else(|| bad(format!("mgc.{table}: missing ID")))?;
             if flag(row, status_col)? {
-                return Err(Error::new(
-                    &MATGAS_UNSUPPORTED,
-                    format!(
-                        "{table}:{id}: active equipment is outside the fixed-topology gas profile"
-                    ),
-                ));
+                omitted.push(format!("{table}:{id}"));
             }
         }
+    }
+    if !omitted.is_empty() {
+        return Err(Error::new(
+            &MATGAS_UNSUPPORTED,
+            format!(
+                "active equipment outside the fixed-topology gas profile: {}",
+                omitted.join(", ")
+            ),
+        ));
+    }
+    if let Some((table, _)) = t.rows.iter().find(|(table, rows)| {
+        table.ends_with("_data") && **table != "pipe_data" && !rows.is_empty()
+    }) {
+        return Err(bad(format!(
+            "mgc.{table}: unsupported extension may change network constraints"
+        )));
     }
     Ok(())
 }
@@ -634,7 +624,6 @@ fn project_links(
     u: &Scales,
     nodes: &mut [Node],
     junctions: &JunctionIds<'_>,
-    cap: f64,
     findings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Link>, Error> {
     let mut links = Vec::new();
@@ -659,7 +648,7 @@ fn project_links(
                 )));
             };
             let id = format!("{kind}:{}", row[0]);
-            let (mut min, mut max) = (-cap, cap);
+            let (mut min, mut max) = (None, None);
             let equipment = match kind {
                 "pipe" => {
                     for k in [i, j] {
@@ -671,9 +660,9 @@ fn project_links(
                             findings,
                         )?;
                     }
-                    (min, max) = pipe_bounds(t, index, u, cap, &id, findings)?;
+                    (min, max) = pipe_bounds(t, index, u, &id)?;
                     if row.len() > 9 && !flag(row, 9)? {
-                        min = min.max(0.0);
+                        min = Some(min.unwrap_or(0.0).max(0.0));
                     }
                     pipe_equipment(row, u)?
                 }
@@ -688,21 +677,22 @@ fn project_links(
                         )?;
                     }
                     let (lower, upper, equipment) = compressor(row, u, &id, findings)?;
-                    min = lower;
-                    max = upper;
+                    min = Some(lower);
+                    max = Some(upper);
                     equipment
                 }
                 "regulator" => {
-                    min = col(row, 5)? * u.flow;
-                    max = col(row, 6)? * u.flow;
+                    let lower = col(row, 5)? * u.flow;
+                    min = Some(lower);
+                    max = Some(col(row, 6)? * u.flow);
                     if let Some(dir) = row.get(8) {
-                        findings.push(Diagnostic::of(&MATGAS_DEVICE,format!("{id}: source directionality {dir} retained only; reverse bypass inferred from flow_min {min}")));
+                        findings.push(Diagnostic::of(&MATGAS_DEVICE,format!("{id}: source directionality {dir} retained only; reverse bypass inferred from flow_min {lower}")));
                     }
                     Equipment::Regulator {
                         min_ratio: col(row, 3)?,
                         max_ratio: col(row, 4)?,
                         outlet_pressure: None,
-                        reverse_bypass: min < 0.0,
+                        reverse_bypass: lower < 0.0,
                     }
                 }
                 _ => {
@@ -710,12 +700,8 @@ fn project_links(
                         findings.push(Diagnostic::of(&MATGAS_DEVICE,format!("{id}: modeled as an open equal-pressure connection; valve control omitted")));
                     }
                     if kind == "short_pipe" && row.len() > 4 && !flag(row, 4)? {
-                        min = 0.0;
+                        min = Some(0.0);
                     }
-                    findings.push(Diagnostic::of(
-                        &MATGAS_CAP,
-                        format!("{id}: synthesized flow limits [{min}, {max}] kg/s"),
-                    ));
                     Equipment::EqualPressure
                 }
             };
@@ -735,22 +721,10 @@ fn project_links(
 fn project(t: &Tables<'_>, findings: &mut Vec<Diagnostic>) -> Result<GasCase, Error> {
     check_omissions(t, findings)?;
     let u = Scales::new(t)?;
-    let (mut nodes, junctions) = project_nodes(t, &u, findings)?;
-    let receipts = project_terminals(t, &u, &mut nodes, &junctions, findings)?;
-    let cap = receipts
-        .iter()
-        .map(|r| r.max_flow)
-        .sum::<f64>()
-        .max(nodes.iter().map(|n| n.withdrawal).sum::<f64>())
-        .max(1.0);
-    let links = project_links(t, &u, &mut nodes, &junctions, cap, findings)?;
-    let case = GasCase {
-        format: FORMAT.into(),
-        nodes,
-        links,
-        receipts,
-        schedule: None,
-    };
+    let (nodes, junctions) = project_nodes(t, &u, findings)?;
+    let mut case = GasCase::new(nodes);
+    project_terminals(t, &u, &mut case, &junctions)?;
+    case.links = project_links(t, &u, &mut case.nodes, &junctions, findings)?;
     case.validate()?;
     Ok(case)
 }
@@ -788,8 +762,8 @@ mod tests {
         let m = read_matgas(SI.as_bytes().to_vec()).unwrap();
         let q = m.value();
         assert!((q.nodes[0].fixed_pressure.unwrap() - 60.0).abs() < 1e-12);
-        assert!((q.nodes[1].withdrawal - 5.0).abs() < 1e-12);
-        assert!(q.links[0].min_flow < 0.0);
+        assert!((q.deliveries[0].nomination - 5.0).abs() < 1e-12);
+        assert!(q.links[0].min_flow.is_none());
         let expected = 16.0 * 350.0_f64.powi(2) * 0.01 * 30000.0
             / (std::f64::consts::PI.powi(2) * 0.5_f64.powi(5) * 1e10);
         assert!(

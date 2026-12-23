@@ -6,8 +6,6 @@ pub mod codes {
     powerio_core::diagnostic_codes! {
         MATGAS_INVALID = "PARSE.MATGAS.INVALID", Error, "invalid or unsupported MATGAS input", category = Parse;
         MATGAS_UNSUPPORTED = "READ.MATGAS.UNSUPPORTED_EQUIPMENT", Error, "active equipment cannot be projected", category = Data;
-        MATGAS_CAP = "READ.MATGAS.SYNTHESIZED_BOUND", Warning, "a flow bound was synthesized";
-        MATGAS_NOMINATION = "READ.MATGAS.NOMINATION", Warning, "dispatchable terminal reduced to its nomination";
         MATGAS_PRICE = "READ.MATGAS.PRICE", Warning, "a price is retained only in source";
         MATGAS_PRESSURE = "READ.MATGAS.PRESSURE", Remark, "a junction pressure or bound was adjusted";
         MATGAS_DEVICE = "READ.MATGAS.DEVICE", Warning, "a device feature was simplified";

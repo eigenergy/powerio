@@ -27,26 +27,36 @@ fn pinned_case_matches_gasmodels_0135() {
             .is_some_and(|p| (p - 40.).abs() < 1e-12)
     );
     assert!((gas.receipts[0].nomination - 500.).abs() < 1e-12);
-    assert!(gas.receipts[0].cost_per_kg.is_none());
-    assert!(gas.nodes.iter().all(|n| n.withdrawal.abs() < 1e-12));
-    assert_eq!(
+    assert_eq!(gas.receipts[0].cost_per_kg, Some(1.25));
+    assert_eq!(gas.deliveries.len(), 5);
+    assert_eq!(gas.transfers.len(), 5);
+    for (i, (node, max, bid)) in [
+        ("2", 30., 3.),
+        ("3", 40., 4.),
+        ("4", 20., 5.),
+        ("3", 30., 2.5),
+        ("4", 10., 3.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = &gas.transfers[i];
+        assert_eq!(t.id, format!("transfer:{}", i + 1));
+        assert_eq!(t.node, node);
+        assert!(t.dispatchable);
+        assert!(
+            t.nomination.abs() < 1e-12
+                && t.min_flow.abs() < 1e-12
+                && (t.max_flow - max).abs() < 1e-12
+        );
+        assert_eq!((t.bid_per_kg, t.offer_per_kg), (Some(bid), Some(2.)));
+    }
+    assert_eq!((p.min_flow, p.max_flow), (None, None));
+    assert!(
         m.diagnostics()
             .iter()
-            .filter(|d| d.code() == "READ.MATGAS.NOMINATION")
-            .count(),
-        5
+            .any(|d| d.message().contains("compressor:1: operating_cost 10"))
     );
-    for text in [
-        "transfer:1: bid_price 3",
-        "transfer:1: offer_price 2",
-        "compressor:1: operating_cost 10",
-        "receipt:1: offer_price 1.25",
-    ] {
-        assert!(
-            m.diagnostics().iter().any(|d| d.message().contains(text)),
-            "{text}"
-        );
-    }
     assert_eq!(
         m.source()
             .unwrap()
@@ -66,12 +76,7 @@ fn directional_bounds_follow_source_rows_including_inactive_pipes() {
     let m = read_matgas(input.into_bytes()).unwrap();
     let link = &m.value().links[0];
     assert_eq!(link.id, "pipe:10");
-    assert!((link.min_flow - 0.001_f64).abs() < 1e-12 && (link.max_flow - 600.).abs() < 1e-12);
-    assert!(
-        !m.diagnostics()
-            .iter()
-            .any(|d| d.code() == "READ.MATGAS.SYNTHESIZED_BOUND")
-    );
+    assert_eq!((link.min_flow, link.max_flow), (Some(0.001), Some(600.)));
 }
 
 #[test]
@@ -96,7 +101,7 @@ fn refuses_ambiguous_columns_and_active_unsupported_equipment() {
         assert!(error.to_string().contains(table));
     }
     let result = read_matgas(format!("{TINY}mgc.resistor=[42 1 2 .1 .5 0];").into_bytes()).unwrap();
-    assert!(result.diagnostics().is_empty());
+    assert_eq!(result.diagnostics(), []);
 }
 
 #[test]
@@ -115,11 +120,35 @@ fn fallback_matches_gasmodels_despite_nonunit_compressibility() {
 #[test]
 fn traces_device_simplifications_and_pressure_changes() {
     let input = format!(
-        "{}{}mgc.valve=[2 1 2 1];mgc.regulator=[3 1 2 .7 1 -5 5 1 1];",
+        "{}{}mgc.valve=[2 1 2 1;9 1 2 0];mgc.regulator=[3 1 2 .7 1 -5 5 1 1];",
         TINY.replace("2e5 0", "9e5 0"),
         PIPE.replace("0 0 1", "2e5 0 1")
     );
     let m = read_matgas(input.into_bytes()).unwrap();
+    assert!(
+        m.value()
+            .links
+            .iter()
+            .any(|l| l.id == "valve:2" && matches!(l.equipment, Equipment::EqualPressure))
+    );
+    assert!(!m.value().links.iter().any(|l| l.id == "valve:9"));
+    let regulator = m
+        .value()
+        .links
+        .iter()
+        .find(|l| l.id == "regulator:3")
+        .unwrap();
+    assert_eq!(
+        (regulator.min_flow, regulator.max_flow),
+        (Some(-5.), Some(5.))
+    );
+    assert!(matches!(
+        regulator.equipment,
+        Equipment::Regulator {
+            reverse_bypass: true,
+            ..
+        }
+    ));
     for label in [
         "junction:2: clamped",
         "pipe:10: tightened",
@@ -130,5 +159,41 @@ fn traces_device_simplifications_and_pressure_changes() {
             m.diagnostics().iter().any(|d| d.message().contains(label)),
             "{label}"
         );
+    }
+}
+
+#[test]
+fn interval_prices_follow_signed_withdrawal_and_elapsed_seconds() {
+    let si = "mgc.units='si';mgc.junction=[1 1e5 5e5 4e5 1 1];mgc.transfer=[8 1 -8 10 0 1 1 3 2];";
+    let pu = "mgc.units='si';mgc.is_per_unit=1;mgc.base_pressure=1e5;mgc.base_length=500;mgc.base_flow=10;mgc.junction=[1 1 5 4 1 1];mgc.transfer=[8 1 -.8 1 0 1 1 30 20];";
+    for input in [si, pu] {
+        let m = read_matgas(input.as_bytes().to_vec()).unwrap();
+        let t = &m.value().transfers[0];
+        assert_eq!((t.bid_per_kg, t.offer_per_kg), (Some(3.), Some(2.)));
+        assert!((t.min_flow + 8.).abs() < 1e-12 && (t.max_flow - 10.).abs() < 1e-12);
+        for (flow, seconds, expected) in [
+            (2.0_f64, 1800., -10800.),
+            (0., 3600., 0.),
+            (-2., 3600., 14400.),
+        ] {
+            let cost = seconds
+                * ((-flow).max(0.) * t.offer_per_kg.unwrap()
+                    - flow.max(0.) * t.bid_per_kg.unwrap());
+            assert!((cost - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn explicit_zero_and_one_sided_bounds_survive_json() {
+    for (column, bounds) in [
+        ("flow_min", (Some(0.), None)),
+        ("flow_max", (None, Some(0.))),
+    ] {
+        let source = format!("{TINY}{PIPE}\n%column_names% {column}\nmgc.pipe_data=[0];");
+        let parsed = read_matgas(source.into_bytes()).unwrap();
+        let readback = read_json(write_json(parsed.value()).unwrap()).unwrap();
+        let link = &readback.value().links[0];
+        assert_eq!((link.min_flow, link.max_flow), bounds);
     }
 }

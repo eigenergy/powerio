@@ -28,12 +28,13 @@ equals R T / M, with source `R` or 8.314 J/(mol K).
   table and element ID. A junction must have positive minimum absolute pressure.
 * Named columns on standard projected tables are refused. Named `pipe_data`
   extensions can supply `flow_min`, `flow_max`, and `flow_direction`. Rows
-  align with source pipes, including inactive pipes. Until the schema supports
-  absent bounds, each use of a throughput-based limit produces a warning.
-* Each dispatchable delivery or transfer projected at its nomination produces
-  a warning. Bid, offer and compressor operating prices are retained in the
-  source with diagnostics pending agreement on economic units. Compressor
-  power, open-valve assumptions, and explicit regulator directionality are
+  align with source pipes, including inactive pipes. Each missing bound stays
+  unspecified. Explicit zero and direction restrictions are preserved.
+* Deliveries and signed transfers keep their ranges, dispatch flags, nominations,
+  bids and offers. Positive terminal flow withdraws gas. SI bid and offer values
+  are currency/kg. Explicit per-unit prices are divided by the mass-flow base.
+  Compressor operating cost is retained in the source with a diagnostic because
+  it prices compression power. Shaft power, valve control and regulator directionality are
   reported per device. A regulator's reverse bypass currently follows its
   signed lower flow limit.
 * Pressure adjustments identify the affected junction. A zero equipment limit
