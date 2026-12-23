@@ -491,6 +491,9 @@ pub struct ParseOptions {
     /// The limits an OpenDSS read works under, for a case too large for the
     /// defaults. `None` keeps the defaults. No effect on any other format.
     pub dss_limits: Option<powerio_dist::DssReadLimits>,
+    /// The assumptions a distribution CIM read may make about data the
+    /// documents leave out. `None` makes none. No effect on any other format.
+    pub cim_dist: Option<powerio_dist::CimReadOptions>,
     /// Explicit OpenDSS feeder supplying neutral conductor assignments missing
     /// from a distribution MG-RAVENS input. Both files must describe the same lines.
     pub ravens_opendss: Option<std::path::PathBuf>,
@@ -536,6 +539,14 @@ impl ParseOptions {
     #[must_use]
     pub fn dss_limits(mut self, limits: powerio_dist::DssReadLimits) -> Self {
         self.dss_limits = Some(limits);
+        self
+    }
+
+    /// Set the assumptions a distribution CIM read may make, such as an ideal
+    /// supply for a Schneider Electric ADMS export that states none.
+    #[must_use]
+    pub fn cim_dist(mut self, options: powerio_dist::CimReadOptions) -> Self {
+        self.cim_dist = Some(options);
         self
     }
 }
@@ -745,8 +756,8 @@ fn parse_ravens_with_opendss(
     .map(|m| m.map_value(PioValue::from))
 }
 
-/// The distribution parse under the caller's OpenDSS limits, which apply to
-/// an OpenDSS source alone.
+/// The distribution parse under the caller's OpenDSS limits or distribution
+/// CIM options, each of which applies to its own format alone.
 fn parse_distribution(
     source: powerio_core::Source,
     options: &ParseOptions,
@@ -755,8 +766,9 @@ fn parse_distribution(
         format::routing::parse_distribution_format(f.as_str())
             == Some(format::routing::DistributionFormat::Dss)
     });
-    match options.dss_limits {
-        Some(limits) if dss => powerio_dist::parse_with_dss_limits(source, limits),
+    match (options.dss_limits, options.cim_dist) {
+        (Some(limits), _) if dss => powerio_dist::parse_with_dss_limits(source, limits),
+        (_, Some(cim)) if !dss => powerio_dist::parse_with_cim_options(source, cim),
         _ => dist::parse(source),
     }
 }

@@ -92,7 +92,7 @@ pub mod voltage_zones;
 
 pub use bmopf::{BMOPF_SCHEMA_ID, BmopfEmitOptions};
 pub use cim::{
-    CIM_DIST_HEAD_BYTES, looks_like_cim_dist, looks_like_cim_dist_header,
+    CIM_DIST_HEAD_BYTES, CimReadOptions, looks_like_cim_dist, looks_like_cim_dist_header,
     source_looks_like_cim_dist,
 };
 pub use connection::{
@@ -102,7 +102,7 @@ pub use connection::{
 };
 pub use convert::{
     DistTargetFormat, EmitOptions, classify_distribution_json, emit, emit_with_options, parse,
-    parse_dist_target_format, parse_with_dss_limits,
+    parse_dist_target_format, parse_with_cim_options, parse_with_dss_limits,
 };
 pub use diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, DiagnosticStage};
 pub use dss::{

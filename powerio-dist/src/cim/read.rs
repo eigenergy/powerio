@@ -158,6 +158,7 @@ const WIRE_INFO_CLASSES: [&str; 5] = [
 /// Files in subdirectories are not part of the case.
 pub(crate) fn parse_cim_collecting(
     source: &powerio_core::Source,
+    options: super::CimReadOptions,
     diags: &mut crate::collect::Diagnostics,
 ) -> Result<MulticonductorNetwork> {
     let mut documents = Vec::new();
@@ -196,7 +197,7 @@ pub(crate) fn parse_cim_collecting(
             .map_err(|e| format_error(format!("{name} is not valid UTF-8: {e}")))?;
         parsed.push((name.clone(), parse_cimxml(text)?));
     }
-    read_documents(parsed, name_hint.as_deref(), diags)
+    read_documents(parsed, name_hint.as_deref(), options, diags)
 }
 
 fn format_error(message: String) -> Error {
@@ -651,6 +652,7 @@ fn drawn_location(path: &[(f64, f64)]) -> Option<DistLocation> {
 fn read_documents(
     docs: Vec<(String, CimDocument)>,
     name_hint: Option<&str>,
+    options: super::CimReadOptions,
     diags: &mut crate::collect::Diagnostics,
 ) -> Result<MulticonductorNetwork> {
     let mut store = Store::new();
@@ -695,6 +697,7 @@ fn read_documents(
 
     let mut mapper = Mapper::new(&store, diags);
     mapper.sedms = sedms;
+    mapper.assume_supply = options.assume_adms_supply;
     mapper.validate_electrical_state()?;
     let base_frequency = mapper.base_frequency();
     let (line_codes, mut lines) = mapper.lines(base_frequency);
@@ -861,6 +864,8 @@ struct Mapper<'a> {
     /// Whether the documents use the Schneider Electric ADMS extension
     /// ([`sedms`]).
     sedms: bool,
+    /// [`super::CimReadOptions::assume_adms_supply`].
+    assume_supply: bool,
     /// Service locations already resolved, so the usage points and
     /// resources that share one report its findings once.
     service_points: HashMap<String, Option<sedms::ServicePoint>>,
@@ -888,6 +893,7 @@ impl<'a> Mapper<'a> {
             catalogs: HashMap::new(),
             core_read: HashSet::new(),
             sedms: false,
+            assume_supply: false,
             service_points: HashMap::new(),
             catalog_lines: 0,
             service_returns: HashSet::new(),
@@ -2410,6 +2416,9 @@ impl<'a> Mapper<'a> {
                         open
                     }
                     (Some(open), None) | (None, Some(open)) => open,
+                    (None, None) if self.sedms => {
+                        self.unstated_switch_open(class, &id, phase_children.get(&id))
+                    }
                     (None, None) => {
                         let label = self.label(&id);
                         self.note(
@@ -2472,6 +2481,34 @@ impl<'a> Mapper<'a> {
         switches
     }
 
+    /// The operating position a `SwitchPhase` states, else its normal one.
+    fn switch_phase_open(&self, child: &str) -> Option<bool> {
+        let closed = self.store.boolean(child, "SwitchPhase.closed");
+        let normal_open = self.store.boolean(child, "SwitchPhase.normalOpen");
+        closed.map(|c| !c).or(normal_open)
+    }
+
+    /// The position each `SwitchPhase` states, for a finding.
+    fn phase_positions(&self, children: &[String]) -> String {
+        let positions: Vec<String> = children
+            .iter()
+            .map(|child| {
+                let phase = self
+                    .store
+                    .enum_value(child, "SwitchPhase.phaseSide1")
+                    .or_else(|| self.store.enum_value(child, "SwitchPhase.phaseSide2"))
+                    .unwrap_or(child);
+                let position = match self.switch_phase_open(child) {
+                    Some(true) => "open",
+                    Some(false) => "closed",
+                    None => "not stated",
+                };
+                format!("{phase} {position}")
+            })
+            .collect();
+        positions.join(", ")
+    }
+
     /// The side 1 and side 2 terminal maps of a switch's `SwitchPhase`
     /// children (`phaseSide1`, `phaseSide2`), with a finding when a phase's
     /// own state differs from the switch's.
@@ -2519,9 +2556,7 @@ impl<'a> Mapper<'a> {
                 );
                 continue;
             }
-            let closed = self.store.boolean(child, "SwitchPhase.closed");
-            let normal_open = self.store.boolean(child, "SwitchPhase.normalOpen");
-            let phase_open = closed.map(|c| !c).or(normal_open);
+            let phase_open = self.switch_phase_open(child);
             if phase_open.is_some_and(|p| p != open) {
                 disagree = true;
             }
@@ -2529,13 +2564,14 @@ impl<'a> Mapper<'a> {
         }
         if disagree {
             let label = self.label(id);
+            let positions = self.phase_positions(children);
             self.note(
                 &C::READ_CIM_DIST_VALUE_COLLAPSED,
                 class,
                 id,
                 format!(
-                    "{class} {label}: a SwitchPhase state differs from the switch's; the model \
-                     carries one state per switch"
+                    "{class} {label}: a SwitchPhase state differs from the switch's \
+                     ({positions}); the model carries one state per switch"
                 ),
             );
         }

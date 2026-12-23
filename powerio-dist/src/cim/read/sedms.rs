@@ -13,7 +13,10 @@
 //!
 //! The reader calls into this module only when a document uses the
 //! extension namespace; every value it fills in is a `READ.CIM_DIST.*`
-//! finding.
+//! finding. It leaves the missing supply and an unstated switch position
+//! unresolved unless [`CimReadOptions::assume_adms_supply`] asks for them.
+//!
+//! [`CimReadOptions::assume_adms_supply`]: crate::cim::CimReadOptions::assume_adms_supply
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -342,6 +345,55 @@ impl Mapper<'_> {
 
     // -- supply ------------------------------------------------------------
 
+    /// Whether a switch that states neither `Switch.open` nor
+    /// `Switch.normalOpen` reads as open. Its `SwitchPhase` positions decide
+    /// when one is open or all are closed. Otherwise the position is unknown:
+    /// closed only when the caller assumes a supply, since a tie the reader
+    /// closes by itself can join two islands.
+    pub(super) fn unstated_switch_open(
+        &mut self,
+        class: &str,
+        id: &str,
+        children: Option<&Vec<String>>,
+    ) -> bool {
+        let children = children.map_or(&[][..], Vec::as_slice);
+        let stated: Vec<_> = children.iter().map(|c| self.switch_phase_open(c)).collect();
+        if stated.contains(&Some(true)) {
+            return true;
+        }
+        if !stated.is_empty() && stated.iter().all(|s| *s == Some(false)) {
+            return false;
+        }
+        let label = self.label(id);
+        let phases = if children.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (SwitchPhase positions: {})",
+                self.phase_positions(children)
+            )
+        };
+        let (info, reading) = if self.assume_supply {
+            (
+                &C::READ_CIM_DIST_VALUE_DEFAULTED,
+                "closed is assumed, as assume_adms_supply asks",
+            )
+        } else {
+            (
+                &C::READ_CIM_DIST_VALUE_UNSUPPORTED,
+                "its position is unresolved and it is represented as open; the \
+                 assume_adms_supply read option closes it",
+            )
+        };
+        self.note(
+            info,
+            class,
+            id,
+            format!("{class} {label}: no Switch.open or Switch.normalOpen{phases}; {reading}"),
+        );
+        !self.assume_supply
+    }
+
     pub(super) fn add_adms_supply(
         &mut self,
         used: &mut BTreeMap<String, BTreeSet<String>>,
@@ -372,10 +424,11 @@ impl Mapper<'_> {
     /// and names the circuits the node joins
     /// (`sedms:ConnectivityNode.connectedCircuits`, the upstream circuit
     /// first). When the documents define no `EnergySource`, the nodes that
-    /// join the same circuits hang off one busbar the export leaves out: the
-    /// reader adds that bus, a closed switch from it to each node named after
-    /// the node's container (the feeder), and an ideal three phase source on
-    /// it at the rated voltage of the nodes' equipment
+    /// join the same circuits hang off one busbar the export leaves out. By
+    /// default the reader only reports each such group. When the caller
+    /// assumes a supply it adds that bus, a closed switch from it to each
+    /// node named after the node's container (the feeder), and an ideal three
+    /// phase source on it at the rated voltage of the nodes' equipment
     /// (`sedms:ConductingEquipment.ratedVoltage`), 1 pu and 0°.
     fn stitched_supply(&mut self, used: &BTreeMap<String, BTreeSet<String>>) -> Supply {
         let mut supply = Supply::default();
@@ -406,6 +459,12 @@ impl Mapper<'_> {
             groups.entry(circuits.to_owned()).or_default().push(node);
         }
         if groups.is_empty() {
+            self.diags.record(Diagnostic::of(
+                &C::READ_CIM_DIST_VALUE_UNSUPPORTED,
+                "the documents define no EnergySource and no ConnectivityNode with a usable \
+                 circuit is stitched to one; no supply is placed"
+                    .to_owned(),
+            ));
             return supply;
         }
         let mut terminals_at: HashMap<String, Vec<String>> = HashMap::new();
@@ -508,6 +567,22 @@ impl Mapper<'_> {
             return;
         };
         let labels: Vec<String> = nodes.iter().map(|n| self.label(n)).collect();
+        // The nodes and the equipment on them, for the finding.
+        let equipment: BTreeSet<&str> = nodes
+            .iter()
+            .filter_map(|node| terminals_at.get(node))
+            .flatten()
+            .filter_map(|terminal| self.store.refv(terminal, "Terminal.ConductingEquipment"))
+            .collect();
+        let affected = |diagnostic: &mut Diagnostic| {
+            let _ = diagnostic.insert_detail("class", serde_json::Value::from("ConnectivityNode"));
+            let _ = diagnostic.insert_detail("count", serde_json::Value::from(nodes.len()));
+            let _ = diagnostic.insert_detail("mrids", serde_json::Value::from(nodes.to_vec()));
+            let _ = diagnostic.insert_detail(
+                "equipment_mrids",
+                serde_json::Value::from(equipment.iter().copied().collect::<Vec<_>>()),
+            );
+        };
         let mut feeders = Vec::new();
         for node in nodes {
             let bus = &self.bus_of_node[node];
@@ -530,6 +605,22 @@ impl Mapper<'_> {
                 map.iter().cloned().collect::<Vec<_>>(),
                 container,
             ));
+        }
+        if !self.assume_supply {
+            let mut diagnostic = Diagnostic::of(
+                &C::READ_CIM_DIST_VALUE_UNSUPPORTED,
+                format!(
+                    "the documents define no EnergySource; {} ConnectivityNode(s) are stitched \
+                     (sedms:ConnectivityNode.stitchingInfo `{info}`) to `{circuits}`: {}. No \
+                     supply is placed; the assume_adms_supply read option places an ideal \
+                     {v_ll} V source behind closed switches",
+                    nodes.len(),
+                    labels.join(", ")
+                ),
+            );
+            affected(&mut diagnostic);
+            self.diags.record(diagnostic);
+            return;
         }
         let busbar = self.fresh_name("bus", "sourcebus");
         for (bus, map, container) in feeders {
@@ -561,8 +652,7 @@ impl Mapper<'_> {
                 labels.join(", ")
             ),
         );
-        let _ = diagnostic.insert_detail("class", serde_json::Value::from("ConnectivityNode"));
-        let _ = diagnostic.insert_detail("count", serde_json::Value::from(nodes.len()));
+        affected(&mut diagnostic);
         self.diags.record(diagnostic);
         supply.buses.push(busbar);
     }

@@ -3,8 +3,9 @@
 ## Unreleased
 
 - The `cim-dist` reader maps customers and generation from Schneider Electric
-  ADMS CIM16 LV exports. It reports inferred supplies and leaves ambiguous
-  feeder connections unresolved.
+  ADMS CIM16 LV exports. A missing supply or switch position stays unresolved
+  unless `CimReadOptions::assume_adms_supply` or the CLI's
+  `--cim-assume-adms-supply` projects them (#769).
 
 ## 0.12.8
 

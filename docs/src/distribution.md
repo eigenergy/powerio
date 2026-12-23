@@ -596,24 +596,36 @@ at unity power factor.
 | Two or three phases with neutral | Wye | Four leg | 2 or 3 |
 | Three phases without neutral | Delta | Three leg | 3 |
 
-When no `EnergySource` exists, the reader can infer a supply for nodes marked
-with `sedms:ConnectivityNode.stitchingInfo`. A group needs a shared, nonempty
+These exports usually state no `EnergySource`. They mark the nodes where the
+network joins its supply with `sedms:ConnectivityNode.stitchingInfo`. By
+default the reader places no supply. A `READ.CIM_DIST.VALUE_UNSUPPORTED`
+diagnostic names each group of stitched nodes and the equipment on them. A
+switch that states no position in `Switch.open`, `Switch.normalOpen` or its
+`SwitchPhase` records reads as open, with a diagnostic that lists any phase
+positions the export does state.
+
+The `assume_adms_supply` option projects a supply onto the export:
+`CimReadOptions::default().assume_adms_supply(true)` in Rust, passed through
+`ParseOptions::cim_dist`, or `--cim-assume-adms-supply` on the command line.
+It also closes the switches with no stated position. A switch or a phase
+stated open stays open. A group needs a shared, nonempty
 `sedms:ConnectivityNode.connectedCircuits` value, consistent stitching
 markers and at least one valid `sedms:ConductingEquipment.ratedVoltage`
 in volts. Conflicting ratings, ambiguous circuit assignments and missing
 phase conductors leave the affected connections unresolved with diagnostics.
-For a valid group the reader places an ideal three-phase source at the rated
+For a valid group the option places an ideal three-phase source at the rated
 voltage (single precision), 1 pu and 0°. Closed switches join the new busbar
 to each feeder on the conductors its mapped equipment uses. Each inferred
 supply produces a `READ.CIM_DIST.VALUE_DEFAULTED` diagnostic.
 
 A service location drawing can locate a bus when no equipment drawing does.
 A GIS diagram (`sedms:Diagram.type` of `GIS`) without a CRS uses projected
-coordinates. A new supply busbar lies at the centroid of its located feeders.
+coordinates. A projected supply busbar lies at the centroid of its located
+feeders.
 
-A `cim-dist` rewrite emits CIM100 with the inferred supply as an
-`EnergySource`. The writer reports dropped inverters, including resources
-from `FlexibleLoad`. Synthetic feeders in `powerio-dist/tests/cim.rs` cover
+A `cim-dist` rewrite emits CIM100, with a projected supply as an
+`EnergySource` and an unresolved switch as open. The writer reports dropped
+inverters, including resources from `FlexibleLoad`. Synthetic feeders in `powerio-dist/tests/cim.rs` cover
 the mapping. Validation against a published ADMS export remains open.
 
 ### Distribution CIM status

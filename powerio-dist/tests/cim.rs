@@ -2556,6 +2556,14 @@ const ADMS_OPEN: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <rdf:RDF xmlns:cim="http://iec.ch/TC57/2013/CIM-schema-cim16#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:sedms="http://www.schneider-electric-dms.com/CIM16v33/2017/extension">
 "#;
 
+/// [`parse_str`] with the ADMS supply projection on.
+fn parse_projected(text: &str) -> powerio_dist::Result<helpers::Parsed> {
+    helpers::parse_str_with_cim_options(
+        text,
+        powerio_dist::CimReadOptions::default().assume_adms_supply(true),
+    )
+}
+
 /// A service location served from a fuse's downstream terminal, and the
 /// usage points (meters) there with their demand.
 fn adms_customer(location: &str, terminal: &str, phases: &str, meters: &[(&str, &str)]) -> String {
@@ -2709,7 +2717,7 @@ fn an_adms_feeder_maps_customers_generation_and_supply() {
     assert!(powerio_dist::looks_like_cim_dist(text.as_bytes()));
     let source = powerio_core::Source::from_memory("adms.xml", text.as_bytes().to_vec()).unwrap();
     assert!(powerio_dist::source_looks_like_cim_dist(&source));
-    let net = parse_str(&text, "cim-dist").unwrap();
+    let net = parse_projected(&text).unwrap();
     assert_eq!(net.base_frequency(), 60.0, "{:#?}", net.warnings);
 
     // The phase codes stated as text are read: no element defaults to ABC.
@@ -2820,10 +2828,205 @@ fn an_adms_feeder_maps_customers_generation_and_supply() {
 }
 
 #[test]
+fn an_adms_feeder_without_a_source_stays_unsupplied_by_default() {
+    let net = parse_str(&adms_feeder(), "cim-dist").unwrap();
+    let projected = parse_projected(&adms_feeder()).unwrap();
+    assert!(net.sources().is_empty(), "{:#?}", net.sources());
+    assert!(!net.buses().iter().any(|b| b.id == "sourcebus"));
+    assert_eq!(net.switches().len(), 4);
+    // The projection adds the supply and changes no customer.
+    assert_eq!(net.loads(), projected.loads());
+    assert_eq!(net.ibrs(), projected.ibrs());
+
+    // Both reads name the node and the equipment the supply would reach.
+    let module = |assume| {
+        let source =
+            powerio_core::Source::from_memory("adms.xml", adms_feeder().into_bytes()).unwrap();
+        let options = powerio_dist::CimReadOptions::default().assume_adms_supply(assume);
+        powerio_dist::parse_with_cim_options(source, options).unwrap()
+    };
+    for (assume, code, text) in [
+        (
+            false,
+            "READ.CIM_DIST.VALUE_UNSUPPORTED",
+            "No supply is placed",
+        ),
+        (true, "READ.CIM_DIST.VALUE_DEFAULTED", "1 pu and 0°"),
+    ] {
+        let module = module(assume);
+        let [finding] = module
+            .diagnostics()
+            .iter()
+            .filter(|d| d.message().contains("define no EnergySource"))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("{:#?}", module.diagnostics())
+        };
+        assert_eq!(finding.code(), code);
+        assert!(finding.message().contains(text), "{}", finding.message());
+        let details = finding.details();
+        assert_eq!(details["mrids"], serde_json::json!(["CN_HEAD"]));
+        assert_eq!(details["equipment_mrids"], serde_json::json!(["AC1"]));
+    }
+}
+
+#[test]
+fn an_adms_export_with_no_stitched_node_gets_no_supply() {
+    let text = adms_feeder().replace(
+        "<sedms:ConnectivityNode.stitchingInfo>LV</sedms:ConnectivityNode.stitchingInfo>",
+        "",
+    );
+    for net in [parse_str(&text, "cim-dist"), parse_projected(&text)] {
+        let net = net.unwrap();
+        assert_eq!(net.sources().as_slice(), []);
+        assert_eq!(net.switches().len(), 4);
+        assert!(
+            net.warnings
+                .iter()
+                .any(|w| w.contains("no supply is placed")),
+            "{:#?}",
+            net.warnings
+        );
+    }
+}
+
+/// A tie from the cabinet to a second network, its own stitched head, with
+/// the switch and `SwitchPhase` positions `state` gives.
+fn adms_tie(state: &str, phases: &[(&str, &str)]) -> String {
+    let mut children = String::new();
+    for (phase, position) in phases {
+        let _ = write!(
+            children,
+            r##"<cim:SwitchPhase rdf:ID="_TIE_{phase}">
+    <cim:SwitchPhase.Switch rdf:resource="#_TIE" />
+    <cim:SwitchPhase.phaseSide1>{phase}</cim:SwitchPhase.phaseSide1>
+    {position}
+  </cim:SwitchPhase>"##
+        );
+    }
+    let head = r#"<cim:ConnectivityNode rdf:ID="_SECOND">
+        <sedms:ConnectivityNode.stitchingInfo>LV</sedms:ConnectivityNode.stitchingInfo>
+        <sedms:ConnectivityNode.connectedCircuits>_OTHER#_LV_NET</sedms:ConnectivityNode.connectedCircuits>
+    </cim:ConnectivityNode>"#;
+    let tie = cim16_fuse("TIE", "CN_CABINET", "SECOND", "ABC", None)
+        .replace(
+            "<cim:Switch.normalOpen>false</cim:Switch.normalOpen>",
+            state,
+        )
+        .replace(
+            "</cim:Fuse>",
+            "<sedms:ConductingEquipment.ratedVoltage>400</sedms:ConductingEquipment.ratedVoltage></cim:Fuse>",
+        );
+    adms_feeder().replace("</rdf:RDF>", &format!("{head}{tie}{children}</rdf:RDF>"))
+}
+
+#[test]
+fn an_adms_tie_closes_only_when_its_position_is_stated_or_assumed() {
+    const OPEN: &str = "<cim:SwitchPhase.closed>false</cim:SwitchPhase.closed>";
+    const CLOSED: &str = "<cim:SwitchPhase.closed>true</cim:SwitchPhase.closed>";
+    let normal_open = "<cim:Switch.normalOpen>true</cim:Switch.normalOpen>";
+    let normal_closed = "<cim:Switch.normalOpen>false</cim:Switch.normalOpen>";
+    let partly = "A closed, B not stated, C closed";
+    // The stated positions, then whether the tie is open by default and
+    // under the projection, and what the finding about it says.
+    for (state, phases, by_default, projected, finding) in [
+        (normal_open, vec![], true, true, None),
+        (normal_closed, vec![], false, false, None),
+        ("", vec![], true, false, Some("no Switch.open")),
+        (
+            "",
+            vec![("A", CLOSED), ("B", CLOSED), ("C", CLOSED)],
+            false,
+            false,
+            None,
+        ),
+        (
+            "",
+            vec![("A", CLOSED), ("B", OPEN), ("C", CLOSED)],
+            true,
+            true,
+            Some("A closed, B open, C closed"),
+        ),
+        (
+            "",
+            vec![("A", CLOSED), ("B", ""), ("C", CLOSED)],
+            true,
+            false,
+            Some(partly),
+        ),
+    ] {
+        let text = adms_tie(state, &phases);
+        for (net, open) in [
+            (parse_str(&text, "cim-dist").unwrap(), by_default),
+            (parse_projected(&text).unwrap(), projected),
+        ] {
+            let tie = net.switches().iter().find(|s| s.name == "TIE").unwrap();
+            assert_eq!(tie.open, open, "{state} {phases:?}: {:#?}", net.warnings);
+            let about: Vec<_> = net
+                .warnings
+                .iter()
+                .filter(|w| w.contains("Fuse TIE") && w.contains("Switch"))
+                .collect();
+            match finding {
+                Some(text) => assert!(about.iter().any(|w| w.contains(text)), "{about:?}"),
+                None => assert!(about.is_empty(), "{about:?}"),
+            }
+        }
+    }
+    // An unstated position in plain CIM keeps the reader's documented default.
+    let plain = feeder(
+        &cim16_fuse("F", "n1", "n2", "ABC", None)
+            .replace("<cim:Switch.normalOpen>false</cim:Switch.normalOpen>", ""),
+    );
+    for net in [parse_str(&plain, "cim-dist"), parse_projected(&plain)] {
+        assert!(!net.unwrap().switches()[0].open);
+    }
+}
+
+#[test]
+fn an_open_adms_tie_keeps_two_projected_supplies_apart() {
+    let text = adms_tie("<cim:Switch.normalOpen>true</cim:Switch.normalOpen>", &[]);
+    let net = parse_projected(&text).unwrap();
+    assert_eq!(net.sources().len(), 2);
+    // Reach the buses each source supplies through lines and closed switches.
+    let edges: Vec<(&str, &str)> = net
+        .lines()
+        .iter()
+        .map(|l| (l.bus_from.as_str(), l.bus_to.as_str()))
+        .chain(
+            net.switches()
+                .iter()
+                .filter(|s| !s.open)
+                .map(|s| (s.bus_from.as_str(), s.bus_to.as_str())),
+        )
+        .collect();
+    let reach = |start: &str| {
+        let mut seen = std::collections::BTreeSet::from([start.to_owned()]);
+        loop {
+            let before = seen.len();
+            for (a, b) in &edges {
+                if seen.contains(*a) || seen.contains(*b) {
+                    seen.extend([(*a).to_owned(), (*b).to_owned()]);
+                }
+            }
+            if seen.len() == before {
+                return seen;
+            }
+        }
+    };
+    let [first, second] = [0, 1].map(|i| reach(&net.sources()[i].bus));
+    assert!(first.is_disjoint(&second), "{first:?} {second:?}");
+    assert_eq!(first.len() + second.len(), net.buses().len());
+    // Every watt the meters state is on the network.
+    let total: f64 = net.loads().iter().flat_map(|l| &l.p_nom).sum();
+    assert!(close(total, 4750.0), "{total}");
+}
+
+#[test]
 fn adms_properties_require_the_supported_uri_independent_of_prefix() {
     const URI: &str = "http://www.schneider-electric-dms.com/CIM16v33/2017/extension";
     let renamed = adms_feeder().replace("sedms", "vendor");
-    let net = parse_str(&renamed, "cim-dist").unwrap();
+    let net = parse_projected(&renamed).unwrap();
     assert_eq!(
         (net.loads().len(), net.ibrs().len(), net.sources().len()),
         (4, 1, 1)
@@ -2834,14 +3037,14 @@ fn adms_properties_require_the_supported_uri_independent_of_prefix() {
         "https://example.com/sedms/",
     ] {
         let text = adms_feeder().replace(URI, other);
-        let net = parse_str(&text, "cim-dist").unwrap();
+        let net = parse_projected(&text).unwrap();
         assert!(net.loads().is_empty() && net.ibrs().is_empty() && net.sources().is_empty());
         // A genuine property elsewhere must not admit the lookalike ones.
         let mixed = text.replace(
             "<sedms:Diagram.type>",
             &format!(r#"<sedms:Diagram.type xmlns:sedms="{URI}">"#),
         );
-        let net = parse_str(&mixed, "cim-dist").unwrap();
+        let net = parse_projected(&mixed).unwrap();
         assert!(net.loads().is_empty() && net.ibrs().is_empty() && net.sources().is_empty());
     }
 }
@@ -2860,7 +3063,7 @@ fn adms_drops_a_customer_and_generation_without_a_phase_conductor() {
     let explicit =
         adms_feeder().replace("ServiceLocation.phases>ABC<", "ServiceLocation.phases>N<");
     for text in [fallback, explicit] {
-        let net = parse_str(&text, "cim-dist").unwrap();
+        let net = parse_projected(&text).unwrap();
         assert_eq!(net.loads().len(), 3);
         assert_eq!(net.ibrs().as_slice(), []);
         let dropped = findings(&net.warnings, "READ.CIM_DIST.RECORD_DROPPED");
@@ -2902,7 +3105,7 @@ fn adms_two_phase_generation_uses_one_or_two_power_channels() {
                     "FlexibleLoad.dispatchable>false<",
                     &format!("FlexibleLoad.dispatchable>{dispatchable}<"),
                 );
-            let net = parse_str(&text, "cim-dist").unwrap();
+            let net = parse_projected(&text).unwrap();
             let [pv] = net.ibrs().as_slice() else {
                 panic!("{:#?}", net.warnings)
             };
@@ -2944,7 +3147,7 @@ fn adms_supply_uses_resolved_terminals_for_defaults_and_phase_children() {
         (text.clone(), strings(&["1", "2", "3"])),
         (text.replace("</rdf:RDF>", child), strings(&["1", "3"])),
     ] {
-        let net = parse_str(&case, "cim-dist").unwrap();
+        let net = parse_projected(&case).unwrap();
         let supply = net
             .switches()
             .iter()
@@ -2970,7 +3173,7 @@ fn adms_heads() -> String {
 #[test]
 fn adms_supply_requires_a_common_unambiguous_circuit_and_voltage() {
     let text = adms_heads();
-    let net = parse_str(&text, "cim-dist").unwrap();
+    let net = parse_projected(&text).unwrap();
     assert_eq!(net.sources().len(), 1);
     assert_eq!(
         net.switches()
@@ -2981,7 +3184,7 @@ fn adms_supply_requires_a_common_unambiguous_circuit_and_voltage() {
     );
     let key = "<sedms:ConnectivityNode.connectedCircuits>_MV_FEEDER#_LV_NET</sedms:ConnectivityNode.connectedCircuits>";
     let distinct = text.replacen("_MV_FEEDER#_LV_NET", "_OTHER#_LV_NET", 1);
-    assert_eq!(parse_str(&distinct, "cim-dist").unwrap().sources().len(), 2);
+    assert_eq!(parse_projected(&distinct).unwrap().sources().len(), 2);
     let duplicate = format!(
         "{key}<sedms:ConnectivityNode.connectedCircuits>_OTHER</sedms:ConnectivityNode.connectedCircuits>"
     );
@@ -3012,7 +3215,7 @@ fn adms_supply_requires_a_common_unambiguous_circuit_and_voltage() {
             "stitchingInfo",
         ),
     ] {
-        let net = parse_str(&case, "cim-dist").unwrap();
+        let net = parse_projected(&case).unwrap();
         assert!(net.sources().is_empty(), "{reason}: {:#?}", net.warnings);
         assert_eq!(net.switches().len(), 5);
         assert!(
@@ -3032,7 +3235,7 @@ fn adms_stitching_never_adds_a_second_supply_to_an_explicit_source() {
     </cim:EnergySource>"#;
     let terminal = cim16_terminal("SRC_t", "SRC", "CN_HEAD", "ABC", 1);
     let text = adms_feeder().replace("</rdf:RDF>", &format!("{source}{terminal}</rdf:RDF>"));
-    let net = parse_str(&text, "cim-dist").unwrap();
+    let net = parse_projected(&text).unwrap();
     let [source] = net.sources().as_slice() else {
         panic!("{:#?}", net.warnings)
     };
@@ -3049,7 +3252,7 @@ fn an_adms_feeder_converts_to_dss_pmd_bmopf_and_cim() {
         "</rdf:RDF>",
         r#"<cim:BaseFrequency rdf:ID="_f"><cim:BaseFrequency.frequency>50</cim:BaseFrequency.frequency></cim:BaseFrequency></rdf:RDF>"#,
     );
-    let net = parse_str(&text, "cim-dist").unwrap();
+    let net = parse_projected(&text).unwrap();
     for (target, token) in [
         (DistTargetFormat::Dss, "dss"),
         (DistTargetFormat::PmdJson, "pmd-json"),
@@ -3092,7 +3295,7 @@ fn an_adms_service_location_drawing_that_reaches_no_node_is_reported() {
             cim16_drawing("SL_NOWHERE", &[(1, 1_030.0, 2_010.0)])
         ),
     );
-    let net = parse_str(&text, "cim-dist").unwrap();
+    let net = parse_projected(&text).unwrap();
     for class in ["DiagramObject", "DiagramObjectPoint"] {
         assert!(
             net.warnings.iter().any(|w| {
@@ -3110,7 +3313,7 @@ fn an_adms_service_location_drawing_that_reaches_no_node_is_reported() {
 fn an_adms_layout_locates_buses_and_routes_segments() {
     use powerio_dist::{CoordinateSpace, DistCoordsKind};
 
-    let net = parse_str(&adms_feeder(), "cim-dist").unwrap();
+    let net = parse_projected(&adms_feeder()).unwrap();
     let geo = net
         .geo()
         .clone()

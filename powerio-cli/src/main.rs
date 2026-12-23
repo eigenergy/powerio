@@ -71,6 +71,11 @@ struct SincalCliOptions {
     /// retain across all its objects [default: 4194304].
     #[arg(long, value_name = "COUNT")]
     dss_max_properties: Option<usize>,
+    /// Schneider Electric ADMS CIM input without an `EnergySource`: place an
+    /// ideal source behind closed switches at the stitched nodes and read
+    /// switches that state no position as closed; emits warnings.
+    #[arg(long)]
+    cim_assume_adms_supply: bool,
     /// OpenDSS feeder supplying neutral conductors missing from a matching MG-RAVENS file.
     #[arg(long = "neutral-conductors-from", value_name = "OPENDSS_FILE")]
     ravens_opendss: Option<PathBuf>,
@@ -85,6 +90,7 @@ impl SincalCliOptions {
             && !self.sincal_assume_inactive_source_controls
             && self.dss_max_include_bytes.is_none()
             && self.dss_max_properties.is_none()
+            && !self.cim_assume_adms_supply
             && self.ravens_opendss.is_none()
     }
 
@@ -101,6 +107,10 @@ impl SincalCliOptions {
                 limits = limits.max_properties(count);
             }
             options = options.dss_limits(limits);
+        }
+        if self.cim_assume_adms_supply {
+            options =
+                options.cim_dist(powerio::dist::CimReadOptions::default().assume_adms_supply(true));
         }
         if self.sincal_variant.is_some()
             || self.sincal_snapshot_hours.is_some()
@@ -4093,6 +4103,19 @@ mod tests {
             selection.options(None).unwrap().dss_limits,
             Some(defaults.max_properties(1 << 26))
         );
+    }
+
+    #[test]
+    fn the_adms_supply_flag_sets_the_cim_read_options() {
+        let selection = SincalCliOptions::default();
+        assert_eq!(selection.options(None).unwrap().cim_dist, None);
+        let selection = SincalCliOptions {
+            cim_assume_adms_supply: true,
+            ..Default::default()
+        };
+        assert!(!selection.is_empty());
+        let options = selection.options(None).unwrap().cim_dist.unwrap();
+        assert!(options.assume_adms_supply);
     }
 
     #[test]

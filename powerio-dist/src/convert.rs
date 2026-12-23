@@ -439,12 +439,40 @@ pub fn parse_with_dss_limits(
     source: powerio_core::Source,
     dss_limits: crate::dss::DssReadLimits,
 ) -> std::result::Result<powerio_core::PioModule<MulticonductorNetwork>, powerio_core::Error> {
-    parse_configured(source, dss_limits, None)
+    parse_configured(
+        source,
+        dss_limits,
+        crate::cim::CimReadOptions::default(),
+        None,
+    )
+}
+
+/// [`parse`] with the assumptions a distribution CIM read may make set by the
+/// caller; see [`crate::cim::CimReadOptions`]. They have no effect on any
+/// other format.
+///
+/// ```no_run
+/// use powerio_dist::cim::CimReadOptions;
+///
+/// let source = powerio_core::Source::open("lv-export.xml")?;
+/// let options = CimReadOptions::default().assume_adms_supply(true);
+/// let module = powerio_dist::parse_with_cim_options(source, options)?;
+/// # Ok::<(), powerio_core::Error>(())
+/// ```
+///
+/// # Errors
+/// As [`parse`].
+pub fn parse_with_cim_options(
+    source: powerio_core::Source,
+    cim: crate::cim::CimReadOptions,
+) -> std::result::Result<powerio_core::PioModule<MulticonductorNetwork>, powerio_core::Error> {
+    parse_configured(source, crate::dss::DssReadLimits::default(), cim, None)
 }
 
 pub(crate) fn parse_configured(
     source: powerio_core::Source,
     dss_limits: crate::DssReadLimits,
+    cim: crate::cim::CimReadOptions,
     companion: Option<&crate::dss::geometry::companion::Companion>,
 ) -> std::result::Result<powerio_core::PioModule<MulticonductorNetwork>, powerio_core::Error> {
     if source
@@ -484,6 +512,7 @@ pub(crate) fn parse_configured(
         &mut warnings,
         &mut dss_replay,
         dss_limits,
+        cim,
         companion,
     ) {
         Ok((network, format)) => {
@@ -523,6 +552,7 @@ fn parse_to_network(
     warnings: &mut crate::collect::Diagnostics,
     dss_replay: &mut Option<crate::dss::read::ReplayContext>,
     dss_limits: crate::dss::DssReadLimits,
+    cim_options: crate::cim::CimReadOptions,
     companion: Option<&crate::dss::geometry::companion::Companion>,
 ) -> crate::Result<(MulticonductorNetwork, DistTargetFormat)> {
     let declared = source
@@ -583,7 +613,9 @@ fn parse_to_network(
             let buffer = primary(source)?;
             crate::pmd::read::parse_pmd_collecting(source_text(&buffer)?, warnings)
         }
-        DistTargetFormat::CimDist => crate::cim::parse_cim_collecting(source, warnings),
+        DistTargetFormat::CimDist => {
+            crate::cim::parse_cim_collecting(source, cim_options, warnings)
+        }
         DistTargetFormat::RavensJson => {
             let buffer = primary(source)?;
             crate::ravens::read::parse_ravens_collecting(source_text(&buffer)?, warnings, companion)

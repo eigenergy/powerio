@@ -61,6 +61,7 @@ pub fn parse_with_opendss(
     crate::convert::parse_configured(
         source.with_format(powerio_core::FormatId::new("ravens-json")?),
         limits,
+        crate::cim::CimReadOptions::default(),
         Some(&companion),
     )
 }

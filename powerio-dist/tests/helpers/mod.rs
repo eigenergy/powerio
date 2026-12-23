@@ -190,6 +190,21 @@ pub fn parse_str(text: &str, from: &str) -> Result<Parsed, Error> {
         .map_err(|error| core_to_dist(&error))
 }
 
+/// [`parse_str`] of a distribution CIM document under `options`.
+pub fn parse_str_with_cim_options(
+    text: &str,
+    options: powerio_dist::CimReadOptions,
+) -> Result<Parsed, Error> {
+    let source = declared(
+        powerio_core::Source::from_memory("<memory>", text.as_bytes().to_vec())
+            .map_err(|error| core_to_dist(&error))?,
+        Some("cim-dist"),
+    )?;
+    powerio_dist::parse_with_cim_options(source, options)
+        .map(from_module)
+        .map_err(|error| core_to_dist(&error))
+}
+
 pub fn parse_bytes(bytes: &[u8], from: &str) -> Result<Parsed, Error> {
     let source = declared(
         powerio_core::Source::from_memory("<memory>", bytes.to_vec())

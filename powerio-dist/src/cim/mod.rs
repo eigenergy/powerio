@@ -73,6 +73,34 @@ pub(crate) fn is_wire_neutral(terminal: &str) -> bool {
         == crate::TerminalRole::Neutral
 }
 
+/// Assumptions a distribution CIM read may make about data the documents
+/// leave out. The default makes none: it reports the gap and leaves the
+/// network as stated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CimReadOptions {
+    /// Project a supply onto a Schneider Electric ADMS export that states no
+    /// `EnergySource`. Each group of nodes stitched to one circuit gets a new
+    /// busbar, a closed switch to each node, and an ideal three phase source
+    /// at the rated voltage of the nodes' equipment, 1 pu and 0°. A switch of
+    /// the export that states no position reads as closed; without this
+    /// option it reads as open. A stated open position always stays open.
+    ///
+    /// The export states none of this, so every assumption is a
+    /// `READ.CIM_DIST.VALUE_DEFAULTED` finding. No effect on a document
+    /// without the ADMS extension.
+    pub assume_adms_supply: bool,
+}
+
+impl CimReadOptions {
+    /// Set whether the read projects a supply onto an ADMS export.
+    #[must_use]
+    pub fn assume_adms_supply(mut self, assume: bool) -> Self {
+        self.assume_adms_supply = assume;
+        self
+    }
+}
+
 pub(crate) use read::parse_cim_collecting;
 pub(crate) use write::{emit_cim_dist_text, stated_sequence};
 
