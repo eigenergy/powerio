@@ -3,42 +3,49 @@
 //! Pressure is bar absolute, rates are kg/s, mass is kg, and durations are
 //! seconds. Positive link rates follow the stored end order.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+
+pub mod diagnostics;
+mod validation;
 
 use powerio_core::{Error, FormatId, IntoSource, PioModule};
 use serde::{Deserialize, Serialize};
 
+/// Format discriminator for the gas JSON document.
 pub const FORMAT: &str = "powerio-gas-v1";
 
-powerio_core::diagnostic_codes! {
-    INVALID_NET = "VALIDATE.GAS.NETWORK", Error, "invalid gas network data", category = Data;
-}
-
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(&INVALID_NET, message)
-}
-
+/// Transmission network and optional interval schedule.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GasCase {
     pub format: String,
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub receipts: Vec<Receipt>,
+    /// Optional interval data for a sequence of operating points.
     pub schedule: Option<Schedule>,
 }
 
+/// Junction pressure bounds and boundary data. All pressures are in bar absolute.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: String,
     pub min_pressure: f64,
     pub max_pressure: f64,
+    /// Initial pressure estimate, when supplied.
     pub initial_pressure: Option<f64>,
+    /// Prescribed operating pressure, when supplied.
     pub fixed_pressure: Option<f64>,
+    /// Base withdrawal in kg/s.
     #[serde(default)]
     pub withdrawal: f64,
 }
 
+/// Oriented connection. Positive flow (kg/s) goes from `from` to `to`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Link {
@@ -51,11 +58,14 @@ pub struct Link {
 }
 
 impl Link {
+    /// Whether reverse flow is permitted.
     pub fn allows_reverse(&self) -> bool {
         self.min_flow < 0.0 && self.equipment.allows_reverse()
     }
 }
 
+/// Hydraulic law and operating limits for a link. Pressure ratios are dimensionless.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Equipment {
@@ -67,8 +77,10 @@ pub enum Equipment {
     Compressor {
         min_ratio: f64,
         max_ratio: f64,
+        /// Fraction of throughput consumed as fuel.
         #[serde(default)]
         fuel_fraction: f64,
+        /// Operating cost in case currency per kg of throughput.
         #[serde(default)]
         cost_per_kg: f64,
         #[serde(default)]
@@ -78,12 +90,15 @@ pub enum Equipment {
     Regulator {
         min_ratio: f64,
         max_ratio: f64,
+        /// Fixed outlet pressure in bar absolute, when specified.
         outlet_pressure: Option<f64>,
         #[serde(default)]
         reverse_bypass: bool,
     },
 }
 
+/// Compressor operation for flow opposite to the link orientation.
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompressorReverse {
@@ -94,14 +109,16 @@ pub enum CompressorReverse {
 }
 
 impl Equipment {
+    /// Whether reverse flow is permitted.
     pub fn allows_reverse(&self) -> bool {
         match self {
             Self::Compressor { reverse, .. } => *reverse != CompressorReverse::Blocked,
             Self::Regulator { reverse_bypass, .. } => *reverse_bypass,
-            _ => false,
+            Self::Pipe { .. } | Self::EqualPressure => true,
         }
     }
 
+    /// Fraction of throughput consumed as fuel.
     pub fn fuel_fraction(&self) -> f64 {
         match self {
             Self::Compressor { fuel_fraction, .. } => *fuel_fraction,
@@ -109,6 +126,7 @@ impl Equipment {
         }
     }
 
+    /// Operating cost per kg of throughput, in the case currency.
     pub fn unit_cost(&self) -> f64 {
         match self {
             Self::Compressor { cost_per_kg, .. } => *cost_per_kg,
@@ -117,6 +135,8 @@ impl Equipment {
     }
 }
 
+/// Injection at a junction. Bounds and nomination are in kg/s.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
@@ -125,44 +145,65 @@ pub struct Receipt {
     pub min_flow: f64,
     pub max_flow: f64,
     pub nomination: f64,
+    /// Whether this receipt can balance a prescribed flow study.
     #[serde(default)]
     pub balancing: bool,
+    /// Injection price in case currency per kg of gas.
     pub cost_per_kg: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+/// Ordered intervals and opening inventory for a gas replay.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub periods: Vec<Period>,
+    /// Inventory coefficients and bounds keyed by pipe link ID.
     pub pipes: BTreeMap<String, PipeInventory>,
+    /// Network inventory anchor in kg.
     pub initial_total_kg: Option<f64>,
+    /// Apply the total inventory anchor at the end of the first interval instead of its start.
     #[serde(default)]
     pub initial_total_at_first_end: bool,
+    /// Request restoration of the opening inventory at the horizon end.
     #[serde(default)]
     pub restore_linepack: bool,
+    /// Penalty per kg of supply deviation, in the case currency.
     #[serde(default)]
     pub smoothing_cost_per_kg: f64,
 }
 
+/// Boundary data and equipment settings for one interval. Maps use network element IDs.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Period {
     pub label: String,
+    /// Elapsed interval duration in seconds.
     pub duration_seconds: f64,
+    /// Withdrawal overrides by node, in kg/s.
     #[serde(default)]
     pub withdrawals: BTreeMap<String, f64>,
+    /// Injection nominations by receipt, in kg/s.
     #[serde(default)]
     pub nominations: BTreeMap<String, f64>,
+    /// Scheduled directions by compressor or regulator ID.
     #[serde(default)]
     pub device_directions: BTreeMap<String, Direction>,
+    /// Compressor discharge-to-suction pressure ratios.
     #[serde(default)]
     pub compressor_ratios: BTreeMap<String, f64>,
+    /// Station fuel in kg/s, keyed by compressor or equal-pressure station link.
     #[serde(default)]
     pub compressor_fuel_kg_s: BTreeMap<String, f64>,
+    /// Observed network inventory in kg.
     pub observed_linepack_kg: Option<f64>,
+    /// Numerical guesses for this interval, independent of its prescribed boundary data.
     pub start: Option<PeriodStart>,
 }
 
+/// Scheduled flow direction relative to the stored link orientation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -170,6 +211,8 @@ pub enum Direction {
     Reverse,
 }
 
+/// Numerical starting guesses by element ID. Pressures are in bar absolute and rates in kg/s.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeriodStart {
@@ -177,136 +220,120 @@ pub struct PeriodStart {
     pub pressures: BTreeMap<String, f64>,
     #[serde(default)]
     pub flows: BTreeMap<String, f64>,
+    /// Outlet flow guesses for pipes with inventory, in kg/s.
     #[serde(default)]
     pub pipe_outlets: BTreeMap<String, f64>,
     #[serde(default)]
     pub receipts: BTreeMap<String, f64>,
 }
 
+/// Inventory coefficient (kg/bar) and optional opening mass and bounds (kg).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipeInventory {
+    /// Pipe inventory per bar of mean absolute pressure.
     pub kg_per_bar: f64,
     pub initial_kg: Option<f64>,
     pub min_kg: Option<f64>,
     pub max_kg: Option<f64>,
 }
 
-fn ordered(lower: f64, upper: f64) -> bool {
-    lower.is_finite() && upper.is_finite() && lower <= upper
-}
-
-fn valid_equipment(link: &Link) -> bool {
-    match link.equipment {
-        Equipment::Pipe { resistance } => resistance.is_finite() && resistance > 0.0,
-        Equipment::EqualPressure => true,
-        Equipment::Compressor {
-            min_ratio,
-            max_ratio,
-            fuel_fraction,
-            cost_per_kg,
-            reverse,
-            max_fuel_kg_s,
-        } => {
-            ordered(min_ratio, max_ratio)
-                && min_ratio >= 1.0
-                && (0.0..=1.0).contains(&fuel_fraction)
-                && cost_per_kg.is_finite()
-                && (link.min_flow >= 0.0 || reverse != CompressorReverse::Blocked)
-                && (link.min_flow >= 0.0
-                    || reverse != CompressorReverse::Bypass
-                    || min_ratio <= 1.0)
-                && max_fuel_kg_s.is_none_or(|value| value.is_finite() && value >= 0.0)
-        }
-        Equipment::Regulator {
-            min_ratio,
-            max_ratio,
-            outlet_pressure,
-            reverse_bypass,
-        } => {
-            ordered(min_ratio, max_ratio)
-                && min_ratio >= 0.0
-                && max_ratio <= 1.0
-                && (link.min_flow >= 0.0 || reverse_bypass && max_ratio >= 1.0)
-                && outlet_pressure.is_none_or(|p| p.is_finite() && p > 0.0)
+impl GasCase {
+    /// Create a snapshot with the supplied junctions and empty link and receipt lists.
+    pub fn new(nodes: Vec<Node>) -> Self {
+        Self {
+            format: FORMAT.into(),
+            nodes,
+            links: Vec::new(),
+            receipts: Vec::new(),
+            schedule: None,
         }
     }
 }
 
-impl GasCase {
-    pub fn validate(&self) -> Result<(), Error> {
-        if self.format != FORMAT || self.nodes.is_empty() {
-            return Err(invalid(
-                "expected a powerio-gas-v1 case with at least one node",
-            ));
+impl Node {
+    /// Create a junction with its operating pressure range in bar absolute.
+    pub fn new(id: impl Into<String>, min_pressure: f64, max_pressure: f64) -> Self {
+        Self {
+            id: id.into(),
+            min_pressure,
+            max_pressure,
+            initial_pressure: None,
+            fixed_pressure: None,
+            withdrawal: 0.0,
         }
-        let mut nodes = HashSet::new();
-        for n in &self.nodes {
-            let bounds = n.min_pressure..=n.max_pressure;
-            if n.id.trim().is_empty()
-                || !nodes.insert(n.id.as_str())
-                || !ordered(n.min_pressure, n.max_pressure)
-                || n.min_pressure <= 0.0
-                || !n.withdrawal.is_finite()
-                || n.withdrawal < 0.0
-                || [n.initial_pressure, n.fixed_pressure]
-                    .into_iter()
-                    .flatten()
-                    .any(|p| !bounds.contains(&p))
-            {
-                return Err(invalid(format!("invalid or duplicate gas node {}", n.id)));
-            }
+    }
+}
+
+impl Link {
+    /// Create an oriented link with signed flow bounds in kg/s.
+    pub fn new(
+        id: impl Into<String>,
+        from: impl Into<String>,
+        to: impl Into<String>,
+        min_flow: f64,
+        max_flow: f64,
+        equipment: Equipment,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            min_flow,
+            max_flow,
+            equipment,
         }
-        let mut links = HashSet::new();
-        for link in &self.links {
-            if link.id.trim().is_empty()
-                || !links.insert(link.id.as_str())
-                || link.from == link.to
-                || !nodes.contains(link.from.as_str())
-                || !nodes.contains(link.to.as_str())
-                || !ordered(link.min_flow, link.max_flow)
-                || !valid_equipment(link)
-            {
-                return Err(invalid(format!(
-                    "invalid or duplicate gas link {}",
-                    link.id
-                )));
-            }
+    }
+}
+
+impl Receipt {
+    /// Create an injection with flow bounds and nomination in kg/s.
+    pub fn new(
+        id: impl Into<String>,
+        node: impl Into<String>,
+        min_flow: f64,
+        max_flow: f64,
+        nomination: f64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            node: node.into(),
+            min_flow,
+            max_flow,
+            nomination,
+            balancing: false,
+            cost_per_kg: None,
         }
-        let mut receipts = HashSet::new();
-        for r in &self.receipts {
-            if r.id.trim().is_empty()
-                || !receipts.insert(r.id.as_str())
-                || !nodes.contains(r.node.as_str())
-                || !ordered(r.min_flow, r.max_flow)
-                || r.min_flow < 0.0
-                || !(r.min_flow..=r.max_flow).contains(&r.nomination)
-                || r.cost_per_kg.is_some_and(|cost| !cost.is_finite())
-            {
-                return Err(invalid(format!(
-                    "invalid or duplicate gas receipt {}",
-                    r.id
-                )));
-            }
+    }
+}
+
+impl Period {
+    /// Create an interval with no boundary overrides or observed inventory.
+    pub fn new(label: impl Into<String>, duration_seconds: f64) -> Self {
+        Self {
+            label: label.into(),
+            duration_seconds,
+            withdrawals: BTreeMap::new(),
+            nominations: BTreeMap::new(),
+            device_directions: BTreeMap::new(),
+            compressor_ratios: BTreeMap::new(),
+            compressor_fuel_kg_s: BTreeMap::new(),
+            observed_linepack_kg: None,
+            start: None,
         }
-        if let Some(schedule) = &self.schedule {
-            let mut labels = HashSet::new();
-            if schedule.periods.is_empty()
-                || schedule.periods.iter().any(|p| {
-                    p.label.trim().is_empty()
-                        || !labels.insert(p.label.as_str())
-                        || !p.duration_seconds.is_finite()
-                        || p.duration_seconds <= 0.0
-                        || p.withdrawals.keys().any(|id| !nodes.contains(id.as_str()))
-                        || p.nominations
-                            .keys()
-                            .any(|id| !receipts.contains(id.as_str()))
-                })
-            {
-                return Err(invalid("invalid gas schedule intervals or boundary IDs"));
-            }
+    }
+}
+
+impl PipeInventory {
+    /// Create inventory data with the specified mass per unit pressure in kg/bar.
+    pub fn new(kg_per_bar: f64) -> Self {
+        Self {
+            kg_per_bar,
+            initial_kg: None,
+            min_kg: None,
+            max_kg: None,
         }
-        Ok(())
     }
 }
 
@@ -315,7 +342,7 @@ pub fn read_json(input: impl IntoSource) -> Result<PioModule<GasCase>, Error> {
     let source = input.into_source()?.with_format(FormatId::new(FORMAT)?);
     let bytes = source.primary_buffer()?;
     let value: GasCase = serde_json::from_slice(bytes.content_bytes()).map_err(|e| {
-        invalid("invalid gas JSON")
+        Error::new(&diagnostics::codes::JSON, "invalid gas JSON")
             .with_cause(e)
             .with_source(source.clone())
     })?;
@@ -328,7 +355,9 @@ pub fn read_json(input: impl IntoSource) -> Result<PioModule<GasCase>, Error> {
 /// Write the typed gas interchange document.
 pub fn write_json(value: &GasCase) -> Result<Vec<u8>, Error> {
     value.validate()?;
-    serde_json::to_vec_pretty(value).map_err(|e| invalid("could not write gas JSON").with_cause(e))
+    serde_json::to_vec_pretty(value).map_err(|e| {
+        Error::new(&diagnostics::codes::JSON, "could not write gas JSON").with_cause(e)
+    })
 }
 
 #[cfg(test)]
@@ -364,7 +393,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("VALIDATE.GAS.NETWORK")
+                .contains("VALIDATE.GAS.UNKNOWN_NODE")
         );
     }
 }

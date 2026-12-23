@@ -65,7 +65,7 @@ implementation. For example, `SparseMatrix` is `sprs::CsMat<f64>`,
 | `num_complex` | 0.4 | `Complex64` | `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-tnd`, `powerio-tx` |
 | `schemars` | 1 | `schema::Schema` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
 | `schemars` | 1 | `JsonSchema`, `generate::SchemaGenerator` | `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
-| `serde_core` | 1 | `de::Deserialize`, `de::Deserializer`, `ser::Serialize`, `ser::Serializer` | `powerio`, `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
+| `serde_core` | 1 | `de::Deserialize`, `de::Deserializer`, `ser::Serialize`, `ser::Serializer` | `powerio`, `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-gas`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
 | `serde_core` | 1 | `de::DeserializeSeed`, `de::Error`, `de::MapAccess`, `de::Visitor`, `de::value::MapAccessDeserializer` | `powerio-core` |
 | `serde_json` | 1 | `value::Value` | `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-tx` |
 | `serde_json` | 1 | `map::Map` | `powerio-core`, `powerio-tx` |

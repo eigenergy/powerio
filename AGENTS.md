@@ -35,6 +35,7 @@ check the current source, tests, and release notes.
   distribution CIM (`cim-dist`) converters. It does **not** depend on the transmission crate; both share
   `powerio-core`. BMOPF network decoding lives here; construction of the
   resulting `McAcOpfInstance` lives in `powerio-prob`.
+- **`powerio-gas`**: typed transmission gas networks, schedules and JSON validation over `powerio-core`. Gas solvers live downstream.
 - **`powerio-water`**: water distribution networks: `WaterNetwork`, the
   lossless EPANET `.inp` reader and writer (`epanet-inp`), typed
   `[CONTROLS]` and `[ENERGY]`, and `hydraulics::HydraulicSnapshot`, the SI
@@ -195,7 +196,7 @@ release on its own.
    its platform. Only then does it stage a **draft** GitHub release with the
    five assets.
 4. A human inspects and publishes the draft. Publishing starts `python.yml`
-   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-water`,
+   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-water`, `powerio-gas`,
    `powerio-archive`, `powerio-tx`, `powerio-dist`, `powerio-tnd`, `powerio-prob`,
    `powerio-synth`, `powerio-matrix`, `powerio`, and
    `powerio-cli`, in dependency order), and `npm.yml` (npm: the
@@ -258,6 +259,7 @@ powerio-dist/src              model.rs, convert.rs, dss/, pmd/ (read, write,
                               ravens/ (multiconductor MG-RAVENS), graph.rs,
                               geo.rs, kron.rs, lindist3flow.rs, readiness.rs,
                               collect.rs, diagnostics.rs, error.rs
+powerio-gas/src               network and schedule types, JSON I/O, validation and diagnostics
 powerio-water/src             model.rs (WaterNetwork), inp.rs (reader, writer),
                               hydraulics.rs (HydraulicSnapshot), controls.rs,
                               energy.rs, map.rs (coordinates, backdrop),
