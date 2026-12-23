@@ -1522,11 +1522,19 @@ fn read_detailed_connectivity(
         })
         .unwrap_or_default();
     let mut substations = BTreeMap::<i64, ComponentId>::new();
+    let mut substation_locations = BTreeMap::<i64, crate::geo::Location>::new();
     for row in substation_table.rows {
         let number = integer_value(substation_table.value(row, "isub"), "sub.isub", None)?;
         let component = component_id("substation", number.to_string())?;
         if substations.insert(number, component.clone()).is_some() {
             return Err(malformed(format!("RAWX substation {number} is repeated")));
+        }
+        if let (Some(lat), Some(lon)) = (
+            substation_table.value(row, "lati").and_then(Value::as_f64),
+            substation_table.value(row, "long").and_then(Value::as_f64),
+        ) && let Some(loc) = crate::geo::source_geographic_location(lon, lat)
+        {
+            substation_locations.insert(number, loc);
         }
         detailed.substations.push(Substation {
             component: component.clone(),
@@ -1565,6 +1573,7 @@ fn read_detailed_connectivity(
         .map(|bus| (bus.id, bus))
         .collect::<BTreeMap<_, _>>();
     let mut nodes = BTreeMap::<(i64, i32), RawxNode>::new();
+    let mut bus_locations = BTreeMap::<BusId, crate::geo::Location>::new();
     let mut level_buses = BTreeMap::<ComponentId, BTreeSet<BusId>>::new();
     let mut level_substation = BTreeMap::<ComponentId, ComponentId>::new();
     let mut level_nominal = BTreeMap::<ComponentId, f64>::new();
@@ -1582,6 +1591,9 @@ fn read_detailed_connectivity(
             let source_node = i32::try_from(source_node_i64)
                 .map_err(|_| malformed("RAWX subnode.inode is outside the i32 range"))?;
             let bus = BusId(table_bus(table, row, "ibus")?);
+            if let Some(&loc) = substation_locations.get(&substation) {
+                bus_locations.entry(bus).or_insert(loc);
+            }
             let bus_row = bus_by_id
                 .get(&bus)
                 .ok_or_else(|| malformed(format!("RAWX node refers to unknown bus {bus}")))?;
@@ -1870,6 +1882,20 @@ fn read_detailed_connectivity(
 
     detailed.component_metadata = metadata.into_values().collect();
     *parsed.detailed_connectivity_mut() = Some(std::sync::Arc::new(detailed));
+    if !bus_locations.is_empty() {
+        let mut placed = false;
+        for bus in parsed.buses_mut() {
+            if bus.location.is_none()
+                && let Some(&loc) = bus_locations.get(&bus.id)
+            {
+                bus.location = Some(loc);
+                placed = true;
+            }
+        }
+        if placed && parsed.geo().is_none() {
+            *parsed.geo_mut() = Some(crate::geo::source_geographic_meta());
+        }
+    }
     Ok(())
 }
 
@@ -4863,5 +4889,100 @@ mod tests {
                 .iter()
                 .any(|line| { line.contains("RAWX string value(s)") })
         );
+    }
+
+    #[test]
+    fn rawx_substation_coordinates_populate_bus_locations() {
+        let mut root: Value = serde_json::from_str(MINIMAL).unwrap();
+        let net_obj = root["network"].as_object_mut().unwrap();
+        net_obj.insert(
+            "sub".into(),
+            serde_json::json!({
+                "fields": ["isub", "name", "lati", "long", "srg"],
+                "data": [
+                    [1, "AUBURN 1", 43.976_116_2, -70.221_052_3, 0.1],
+                    [2, "UNLOCATED", 0.0, 0.0, 0.1]
+                ]
+            }),
+        );
+        net_obj.insert(
+            "subnode".into(),
+            serde_json::json!({
+                "fields": ["isub", "inode", "name", "ibus", "stat"],
+                "data": [
+                    [1, 1, "N1", 1, 1],
+                    [2, 1, "N2", 2, 1]
+                ]
+            }),
+        );
+        let source = serde_json::to_string(&root).unwrap();
+        let net = parse_rawx_source(&source, None, &mut Diagnostics::new()).unwrap();
+
+        let b1 = net.buses().iter().find(|b| b.id == BusId(1)).unwrap();
+        assert_eq!(
+            b1.location,
+            Some(crate::geo::Location {
+                x: -70.221_052_3,
+                y: 43.976_116_2,
+                kind: Some(crate::geo::CoordsKind::Source),
+            })
+        );
+        let b2 = net.buses().iter().find(|b| b.id == BusId(2)).unwrap();
+        assert_eq!(b2.location, None);
+        assert_eq!(net.geo(), &Some(crate::geo::source_geographic_meta()));
+    }
+
+    #[test]
+    fn psse_raw_v34_substation_coordinates_populate_bus_locations() {
+        let raw = "\
+0, 100.0, 34, 0, 0, 60.0
+Substation geo test
+Line 2
+1,'BUS 1       ', 230.0,3, 1, 1, 1,1.0, 0.0, 1.1, 0.9, 1.1, 0.9
+2,'BUS 2       ', 230.0,1, 1, 1, 1,1.0, 0.0, 1.1, 0.9, 1.1, 0.9
+0 / END OF BUS DATA, BEGIN LOAD DATA
+0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA
+0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA
+1,'1 ', 10.0, 0.0, 50.0, -50.0, 1.0, 0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1, 100.0, 100.0, 0.0, 1, 1.0
+0 / END OF GENERATOR DATA, BEGIN BRANCH DATA
+1, 2,'1 ', 0.01, 0.1, 0.0, 100.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 1, 1, 0.0, 1, 1.0
+0 / END OF BRANCH DATA, BEGIN SYSTEM SWITCHING DEVICE DATA
+0 / END OF SYSTEM SWITCHING DEVICE DATA, BEGIN TRANSFORMER DATA
+0 / END OF TRANSFORMER DATA, BEGIN AREA DATA
+0 / END OF AREA DATA, BEGIN TWO-TERMINAL DC DATA
+0 / END OF TWO-TERMINAL DC DATA, BEGIN VSC DC LINE DATA
+0 / END OF VSC DC LINE DATA, BEGIN IMPEDANCE CORRECTION DATA
+0 / END OF IMPEDANCE CORRECTION DATA, BEGIN MULTI-TERMINAL DC DATA
+0 / END OF MULTI-TERMINAL DC DATA, BEGIN MULTI-SECTION LINE DATA
+0 / END OF MULTI-SECTION LINE DATA, BEGIN ZONE DATA
+0 / END OF ZONE DATA, BEGIN INTER-AREA TRANSFER DATA
+0 / END OF INTER-AREA TRANSFER DATA, BEGIN OWNER DATA
+0 / END OF OWNER DATA, BEGIN FACTS DEVICE DATA
+0 / END OF FACTS DEVICE DATA, BEGIN SWITCHED SHUNT DATA
+0 / END OF SWITCHED SHUNT DATA, BEGIN GNE DEVICE DATA
+0 / END OF GNE DEVICE DATA, BEGIN INDUCTION MACHINE DATA
+0 / END OF INDUCTION MACHINE DATA, BEGIN SUBSTATION DATA
+1,'AUBURN 1', 43.9761162, -70.2210523, 0.1
+1,'N1', 1, 1
+0 / END OF SUBSTATION NODE DATA, BEGIN SUBSTATION SWITCHING DEVICE DATA
+0 / END OF SUBSTATION SWITCHING DEVICE DATA, BEGIN SUBSTATION TERMINAL DATA
+0 / END OF SUBSTATION TERMINAL DATA
+0 / END OF SUBSTATION DATA
+Q
+";
+        let net = crate::format::psse::parse_psse_source(raw, None, &mut Diagnostics::new())
+            .expect("parse v34 raw");
+        let b1 = net.buses().iter().find(|b| b.id == BusId(1)).unwrap();
+        assert_eq!(
+            b1.location,
+            Some(crate::geo::Location {
+                x: -70.221_052_3,
+                y: 43.976_116_2,
+                kind: Some(crate::geo::CoordsKind::Source),
+            })
+        );
+        let b2 = net.buses().iter().find(|b| b.id == BusId(2)).unwrap();
+        assert_eq!(b2.location, None);
+        assert_eq!(net.geo(), &Some(crate::geo::source_geographic_meta()));
     }
 }
