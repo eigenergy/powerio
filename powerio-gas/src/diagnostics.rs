@@ -4,6 +4,14 @@ use powerio_core::DiagnosticInfo;
 
 pub mod codes {
     powerio_core::diagnostic_codes! {
+        MATGAS_INVALID = "PARSE.MATGAS.INVALID", Error, "invalid or unsupported MATGAS input", category = Parse;
+        MATGAS_UNSUPPORTED = "READ.MATGAS.UNSUPPORTED_EQUIPMENT", Error, "active equipment cannot be projected", category = Data;
+        MATGAS_CAP = "READ.MATGAS.SYNTHESIZED_BOUND", Warning, "a flow bound was synthesized";
+        MATGAS_NOMINATION = "READ.MATGAS.NOMINATION", Warning, "dispatchable terminal reduced to its nomination";
+        MATGAS_PRICE = "READ.MATGAS.PRICE", Warning, "a price is retained only in source";
+        MATGAS_PRESSURE = "READ.MATGAS.PRESSURE", Remark, "a junction pressure or bound was adjusted";
+        MATGAS_DEVICE = "READ.MATGAS.DEVICE", Warning, "a device feature was simplified";
+        MATGAS_OMITTED = "READ.MATGAS.OMITTED", Remark, "table retained only in source";
         JSON = "PARSE.GAS.JSON", Error, "invalid gas JSON document", category = Parse;
         FORMAT = "VALIDATE.GAS.FORMAT", Error, "unknown gas format", category = Data;
         EMPTY = "VALIDATE.GAS.EMPTY", Error, "required collection is empty", category = Data;

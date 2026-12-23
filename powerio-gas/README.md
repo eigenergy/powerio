@@ -17,7 +17,28 @@ respect the corresponding equipment bounds. A numerical start is a guess:
 flows may be signed and guesses may be outside operating bounds. Pressures
 must still be positive, receipt guesses nonnegative, and all values finite.
 
-The explicit MATGAS reader handles numeric, fixed-topology SI snapshots and
-per-unit cases with explicit SI bases. Supply nominations are preserved.
-Unsupported tables and omitted shaft power produce diagnostics. The reader
-does not execute MATLAB or choose a reference pressure for an unanchored case.
+## Fixed-topology MATGAS snapshots
+
+`read_matgas` reads literal SI tables and explicitly based per-unit cases.
+It retains the source bytes. Positive flow follows the source endpoints.
+For missing sound speed it uses the GasModels convention: squared speed
+equals R T / M, with source `R` or 8.314 J/(mol K).
+
+* Active resistors, storage and expansion candidates cause a refusal with the
+  table and element ID. A junction must have positive minimum absolute pressure.
+* Named columns on standard projected tables are refused. Named `pipe_data`
+  extensions can supply `flow_min`, `flow_max`, and `flow_direction`. Rows
+  align with source pipes, including inactive pipes. Until the schema supports
+  absent bounds, each use of a throughput-based limit produces a warning.
+* Each dispatchable delivery or transfer projected at its nomination produces
+  a warning. Bid, offer and compressor operating prices are retained in the
+  source with diagnostics pending agreement on economic units. Compressor
+  power, open-valve assumptions, and explicit regulator directionality are
+  reported per device. A regulator's reverse bypass currently follows its
+  signed lower flow limit.
+* Pressure adjustments identify the affected junction. A zero equipment limit
+  leaves that side of the junction interval unconstrained by the equipment.
+  An out-of-range fixed pressure is refused.
+
+The [pinned test case and reference calculation](tests/data/gasmodels/README.md)
+exercise the parser independently of a gas flow solver.

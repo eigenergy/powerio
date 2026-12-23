@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 pub mod diagnostics;
-mod validation;
 mod matgas;
+mod validation;
 pub use matgas::read_matgas;
 
 use powerio_core::{Error, FormatId, IntoSource, PioModule};
