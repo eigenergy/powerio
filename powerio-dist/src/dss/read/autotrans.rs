@@ -234,7 +234,8 @@ impl Reader<'_> {
         reason = "allocate each complete coil/contact family in one pass after validation"
     )]
     pub(super) fn autotrans_objects(&mut self, raw: &RawDss) {
-        for object in raw.of_class("autotrans") {
+        for (_, view) in raw.active_elements("autotrans") {
+            let object = view.as_ref();
             let result = if self.net.base_frequency() < 0.51 {
                 Err("DC/GIC AutoTrans is not qualified".into())
             } else {
@@ -434,7 +435,10 @@ mod tests {
         let enabled = read(&format!(
             "{CASE}edit autotrans.t enabled=no\nenable autotrans.t\n"
         ));
-        assert!(!audit_electrical_readiness(&enabled).is_ready());
+        assert!(audit_electrical_readiness(&enabled).is_ready());
+        let original = read(CASE);
+        assert_eq!(enabled.transformers(), original.transformers());
+        assert_eq!(enabled.switches(), original.switches());
     }
 
     #[test]

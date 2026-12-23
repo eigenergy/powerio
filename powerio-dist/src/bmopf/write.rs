@@ -165,7 +165,7 @@ pub struct BmopfEmitOptions {}
 /// which always serialize.
 #[cfg(test)]
 pub(crate) fn emit_bmopf_json_text(net: &MulticonductorNetwork) -> TextEmission {
-    emit_bmopf_json_text_with_options(net, BmopfEmitOptions::default())
+    emit_bmopf_json_text_with_options(net, BmopfEmitOptions::default()).unwrap()
 }
 
 /// Emits BMOPF JSON with explicit options.
@@ -177,20 +177,89 @@ pub(crate) fn emit_bmopf_json_text(net: &MulticonductorNetwork) -> TextEmission 
 pub(crate) fn emit_bmopf_json_text_with_options(
     net: &MulticonductorNetwork,
     BmopfEmitOptions {}: BmopfEmitOptions,
-) -> TextEmission {
+) -> Result<TextEmission, powerio_core::Error> {
     let mut w = Writer {
         warnings: crate::diagnostics::Diagnostics::new(),
         dropped_extras: BTreeMap::new(),
         time_series_profiles: BTreeMap::new(),
         geometry_embedded: false,
     };
-    let doc = w.document(net);
+    let projected = split_open_delta_loads(net, &mut w)?;
+    let doc = w.document(projected.as_ref().unwrap_or(net));
     w.flush_dropped_extras();
-    TextEmission::new(
+    Ok(TextEmission::new(
         serde_json::to_string_pretty(&doc).expect("maps and finite numbers") + "\n",
         Vec::new(),
         w.warnings,
-    )
+    ))
+}
+
+/// A BMOPF DELTA with three terminals always closes the ring. A pair of
+/// SINGLE_PHASE loads also permits an explicit earth return on the last coil.
+/// Preserve the original identity for coil 1 and report the other identity.
+fn split_open_delta_loads(
+    net: &MulticonductorNetwork,
+    writer: &mut Writer,
+) -> Result<Option<MulticonductorNetwork>, powerio_core::Error> {
+    let open = |load: &crate::DistLoad| {
+        load.configuration == Configuration::Delta
+            && load.terminal_map.len() == 3
+            && (load.p_nom.len() == 2 || load.q_nom.len() == 2)
+    };
+    if !net.loads().iter().any(open) {
+        return Ok(None);
+    }
+    let mut names: BTreeSet<_> = net
+        .loads()
+        .iter()
+        .map(|load| load.name.to_lowercase())
+        .collect();
+    let mut projected = net.clone();
+    let mut additional = Vec::new();
+    for load in projected.loads_mut().iter_mut().filter(|load| open(load)) {
+        let invalid = |reason: String| {
+            powerio_core::Error::new(
+                &C::EMIT_BMOPF_OPEN_DELTA_INVALID,
+                format!("load {}: {reason}", load.name),
+            )
+        };
+        let branches =
+            crate::resolve_load_branches(net, load).map_err(|error| invalid(error.to_string()))?;
+        crate::load_branch::validate_voltage_arrays(load).map_err(invalid)?;
+        let mut second = format!("{}__coil2", load.name);
+        let mut suffix = 2;
+        while !names.insert(second.to_lowercase()) {
+            second = format!("{}__coil2_{suffix}", load.name);
+            suffix += 1;
+        }
+        let coil = |index: usize| {
+            let mut part = load.clone();
+            let branch = &branches[index];
+            part.configuration = Configuration::SinglePhase;
+            part.terminal_map = vec![
+                branch.id.from_terminal().to_owned(),
+                branch
+                    .id
+                    .to_terminal()
+                    .expect("each delta coil has two ends")
+                    .to_owned(),
+            ];
+            part.p_nom = vec![load.p_nom[index]];
+            part.q_nom = vec![load.q_nom[index]];
+            part.voltage_model = crate::load_branch::phase_model(&load.voltage_model, index);
+            part
+        };
+        let mut other = coil(1);
+        other.name = second;
+        writer.warn(&C::EMIT_BMOPF_OPEN_DELTA_LOAD, format!(
+            "load {} has two adjacent coils. BMOPF single-phase loads {} and {} preserve their order",
+            load.name, load.name, other.name
+        ));
+        additional.push(other);
+        *load = coil(0);
+    }
+    projected.loads_mut().extend(additional);
+    Ok(Some(projected))
 }
 
 struct Writer {
@@ -264,6 +333,45 @@ impl Writer {
             self.time_series_profiles
                 .retain(|name, _| !referenced.contains(name.as_str()));
         }
+    }
+
+    // A DSS name is unique within its class. Two source classes can
+    // share a BMOPF table and a generated coil can match a real unit.
+    // Reserve all declared names before assigning any suffix. Keep the
+    // next unused suffix per stem so repeated names take one scan in all.
+    fn distinct_row<'a>(
+        &mut self,
+        names: &mut Option<BTreeMap<String, usize>>,
+        declared: impl Iterator<Item = &'a str>,
+        table: &str,
+        candidate: &str,
+    ) -> String {
+        let reserved =
+            names.get_or_insert_with(|| declared.map(|id| (id.to_lowercase(), 2)).collect());
+        let key = candidate.to_lowercase();
+        let Some(&start) = reserved.get(&key) else {
+            reserved.insert(key, 2);
+            return candidate.to_owned();
+        };
+        let mut next = start;
+        let name = loop {
+            let name = format!("{candidate}__{next}");
+            next += 1;
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                reserved.entry(name.to_lowercase())
+            {
+                slot.insert(2);
+                break name;
+            }
+        };
+        reserved.insert(key, next);
+        self.warn(
+            &C::EMIT_BMOPF_VALUE_SUBSTITUTED,
+            format!(
+                "{table} {candidate} emitted as {name} to preserve both records with the same name"
+            ),
+        );
+        name
     }
 
     fn warn(&mut self, info: &'static DiagnosticInfo, msg: impl Into<String>) {
@@ -888,6 +996,13 @@ impl Writer {
             if Self::is_emitted_untyped(u) {
                 continue;
             }
+            if u.is_disabled_dss_element() {
+                self.warn(
+                    &C::EMIT_BMOPF_RECORD_DROPPED,
+                    format!("{}.{} is disabled and omitted from BMOPF", u.class, u.name),
+                );
+                continue;
+            }
             let message = format!(
                 "{} {}: class is not represented in BMOPF; dropped from the output",
                 u.class, u.name
@@ -909,7 +1024,9 @@ impl Writer {
     }
 
     fn is_emitted_untyped(u: &crate::model::UntypedObject) -> bool {
-        RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str()) || u.class.starts_with("transformer.")
+        !u.is_disabled_dss_element()
+            && (RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str())
+                || u.class.starts_with("transformer."))
     }
 
     /// Map PMD load-shape references onto BMOPF's numeric load fields.
@@ -1167,7 +1284,9 @@ impl Writer {
         let classes: BTreeSet<&str> = net
             .untyped_objects()
             .iter()
-            .filter(|u| RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str()))
+            .filter(|u| {
+                !u.is_disabled_dss_element() && RAW_BMOPF_EXTRAS_TABLES.contains(&u.class.as_str())
+            })
             .filter(|u| !self.raw_object_at_top_level(u))
             .map(|u| u.class.as_str())
             .collect();
@@ -1304,6 +1423,7 @@ impl Writer {
         }
         if !net.shunts().is_empty() {
             let mut shunts = Map::new();
+            let mut reserved = None;
             for s in net.shunts() {
                 let mut o = Map::new();
                 o.insert("bus".into(), json!(s.bus));
@@ -1331,8 +1451,18 @@ impl Writer {
                 }
                 self.required_matrix(&mut o, "G", &s.g, dim, &s.name);
                 self.required_matrix(&mut o, "B", &s.b, dim, &s.name);
-                self.extras_dropped(&s.extras, &format!("shunt {}", s.name));
-                shunts.insert(s.name.clone(), Value::Object(o));
+                let name = if shunts.contains_key(&s.name) {
+                    self.distinct_row(
+                        &mut reserved,
+                        net.shunts().iter().map(|row| row.name.as_str()),
+                        "shunt",
+                        &s.name,
+                    )
+                } else {
+                    s.name.clone()
+                };
+                self.extras_dropped(&s.extras, &format!("shunt {name}"));
+                shunts.insert(name, Value::Object(o));
             }
             doc.insert("shunt".into(), Value::Object(shunts));
         }
@@ -1824,14 +1954,8 @@ impl Writer {
     /// example networks use.
     fn transformers(&mut self, net: &MulticonductorNetwork) -> Map<String, Value> {
         let mut by_subtype: Map<String, Value> = Map::new();
-        let insert = |sub: &str, name: String, v: Value, map: &mut Map<String, Value>| {
-            map.entry(sub.to_string())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .expect("subtype maps are objects")
-                .insert(name, v);
-        };
         let merged = self.open_delta_pairs(net, &mut by_subtype);
+        let mut reserved = None;
         for t in net.transformers() {
             if merged.contains(&t.name) {
                 continue;
@@ -1867,11 +1991,11 @@ impl Writer {
                         );
                     }
                     let v = self.two_winding(t, &t.windings[0], &t.windings[1], 1.0, true, true);
-                    insert("single_phase", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("single_phase", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::SinglePhaseShape(sub) => {
                     let v = self.two_winding(t, &t.windings[0], &t.windings[1], 1.0, true, true);
-                    insert(sub, t.name.clone(), v, &mut by_subtype);
+                    insert_transformer(sub, t.name.clone(), v, &mut by_subtype);
                 }
                 kind @ (Kind::Autotransformer | Kind::OpenDeltaLeg) => {
                     // A lone Kind::OpenDeltaLeg is a leg whose partner is
@@ -1881,7 +2005,7 @@ impl Writer {
                         self.warn_unpaired_open_delta_leg(t);
                     }
                     let v = self.autotransformer(t);
-                    insert(
+                    insert_transformer(
                         "single_phase_autotransformer",
                         t.name.clone(),
                         v,
@@ -1890,24 +2014,30 @@ impl Writer {
                 }
                 Kind::CenterTap => {
                     let v = self.center_tap(t);
-                    insert("center_tap", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("center_tap", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::WyeDelta => {
                     let v = self.three_phase(t, 0);
-                    insert("wye_delta", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("wye_delta", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::DeltaWye => {
                     let v = self.three_phase(t, 1);
-                    insert("delta_wye", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("delta_wye", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::WyeWye3 => {
                     for (k, v) in self.decompose_wye_wye(t) {
-                        insert("single_phase", k, v, &mut by_subtype);
+                        let name = self.distinct_row(
+                            &mut reserved,
+                            net.transformers().iter().map(|row| row.name.as_str()),
+                            "transformer.single_phase",
+                            &k,
+                        );
+                        insert_transformer("single_phase", name, v, &mut by_subtype);
                     }
                 }
                 Kind::NWinding => {
                     let v = self.n_winding(t);
-                    insert("n_winding", t.name.clone(), v, &mut by_subtype);
+                    insert_transformer("n_winding", t.name.clone(), v, &mut by_subtype);
                 }
                 Kind::Unsupported(why) => {
                     let mut details = Map::new();
@@ -2951,6 +3081,14 @@ impl Writer {
     }
 }
 
+fn insert_transformer(sub: &str, name: String, v: Value, map: &mut Map<String, Value>) {
+    map.entry(sub.to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .expect("subtype maps are objects")
+        .insert(name, v);
+}
+
 /// Spells the two-winding tap ratio the way the schema names it.
 ///
 /// The emitters spell it `tap`; the schema declares `tap_ratio` on the two-winding
@@ -3349,7 +3487,10 @@ fn classify(t: &DistTransformer) -> Kind {
             // general pair table instead of silently symmetrizing them.
             let xhl = t.xsc_pct.first().copied().unwrap_or(0.0);
             let xht = t.xsc_pct.get(1).copied().unwrap_or(xhl);
-            if (xhl - xht).abs() > 0.0 {
+            // Reconstructing the two equal tests from a PMD star network
+            // can separate them by a few rounding units. Use only a relative
+            // allowance so even a very small nonzero test differs from zero.
+            if (xhl - xht).abs() > 8.0 * f64::EPSILON * xhl.abs().max(xht.abs()) {
                 Kind::NWinding
             } else {
                 Kind::CenterTap

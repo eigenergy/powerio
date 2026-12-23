@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""The architecture map gate: the drawn crate edges must equal the cargo
-metadata edges, and the committed SVGs must be exactly what the checked in
-diagram sources generate.
+"""Check the architecture map against Cargo and the committed SVGs against
+the nodes and edges in the diagram sources. Only --render needs Graphviz.
 
 Modes:
   check-architecture-map.py            validate + assert the SVGs are current

@@ -51,6 +51,29 @@ const IR_DIAGNOSTIC_FIELDS: [&str; 9] = [
 ];
 
 #[test]
+fn hvdc_terminal_powers_follow_the_target_convention() {
+    let case = repo_file("tests/data/hvdc/terminal_powers.m");
+    let result = run(&[
+        "convert",
+        case.to_str().unwrap(),
+        "--to",
+        "powermodels-json",
+        "-o",
+        "-",
+    ]);
+    assert_success(&result);
+    let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let line = &doc["dcline"]["1"];
+    assert_eq!(doc["per_unit"], true);
+    assert_eq!(line["f_bus"], 30);
+    assert_eq!(line["t_bus"], 4);
+    for (key, want) in [("pf", -0.97), ("pt", 1.), ("qf", 0.11), ("qt", -0.06)] {
+        assert!((line[key].as_f64().unwrap() - want).abs() < 1e-12, "{key}");
+    }
+    assert_eq!(doc["dcline"]["3"]["br_status"], 0);
+}
+
+#[test]
 fn convert_reads_a_case_from_stdin_with_a_declared_format() {
     let case = std::fs::read(repo_file("tests/data/case9.m")).unwrap();
     let out = run_with_stdin(
@@ -410,6 +433,31 @@ fn convert_id_map_writes_the_element_map_or_warns() {
     assert_eq!(map["format"], "surge-json");
     assert_eq!(map["branch"]["10-20-2"]["index"], 1);
     assert_eq!(map["gen"]["bus-10-2"]["key"], "gen_10_2");
+
+    for target in ["xiidm", "jiidm"] {
+        let path = tmp.path().join(format!("case.{target}"));
+        let sidecar = tmp.path().join(format!("case.{target}.map.json"));
+        assert_success(&run(&[
+            "convert",
+            case.to_str().unwrap(),
+            "--to",
+            target,
+            "-o",
+            path.to_str().unwrap(),
+            "--id-map",
+            sidecar.to_str().unwrap(),
+        ]));
+        let map: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
+        assert_eq!(map["format"], target);
+        assert_eq!(
+            map["branch"]["30-20"],
+            serde_json::json!({"table":"twoWindingsTransformer","key":"30-20","index":0,"flip":false})
+        );
+        assert_eq!(map["branch"]["20-10"]["index"], 4);
+        assert_eq!(map["bus"]["10"]["key"], "B10");
+        assert_eq!(map["gen"]["bus-10-2"]["key"], "bus-10-2");
+    }
 
     // The MATPOWER echo of a MATPOWER source runs no writer: no map, a warning.
     let output = tmp.path().join("case.m");
@@ -901,6 +949,61 @@ fn sensitivities_write_solver_metadata() {
     assert_eq!(meta["sensitivity"]["lodf"]["cols"], 9);
 
     let _ = std::fs::remove_dir_all(out_dir);
+}
+
+#[test]
+fn pypsa_directory_replay_keeps_all_bytes_and_explicit_edits_run_the_writer() {
+    let input = repo_file("tests/data/pypsa/example");
+    let tmp = tempfile::tempdir().unwrap();
+    let replay = tmp.path().join("replay");
+    let id_map = tmp.path().join("map.json");
+    let out = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        "--to",
+        "pypsa-csv",
+        "-o",
+        replay.to_str().unwrap(),
+        "--id-map",
+        id_map.to_str().unwrap(),
+    ]);
+    assert_success(&out);
+    let files = |path: &std::path::Path| {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|file| {
+                let file = file.unwrap();
+                (file.file_name(), std::fs::read(file.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = files(&input);
+    assert_eq!(original.len(), 12);
+    assert_eq!(files(&replay), original);
+    assert!(!id_map.exists());
+    let diagnostic = String::from_utf8_lossy(&out.stderr);
+    assert!(diagnostic.contains("EMIT.CLI.ID_MAP_UNAVAILABLE"));
+    assert!(diagnostic.contains("retained source"));
+
+    let fresh = tmp.path().join("fresh");
+    let edited = run(&[
+        "convert",
+        input.to_str().unwrap(),
+        "--from",
+        "pypsa-csv",
+        "--to",
+        "pypsa-csv",
+        "--missing-gen-cost",
+        "zero",
+        "-o",
+        fresh.to_str().unwrap(),
+        "--id-map",
+        id_map.to_str().unwrap(),
+    ]);
+    assert_success(&edited);
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(&id_map).unwrap()).unwrap();
+    assert_eq!(map["format"], "pypsa-csv");
+    assert!(fresh.join("buses.csv").is_file());
 }
 
 #[test]

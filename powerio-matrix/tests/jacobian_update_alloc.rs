@@ -68,23 +68,33 @@ fn operating_point(net: &BalancedNetwork, seed: &str) -> OperatingPoint<Balanced
 /// Allocations `update` makes refreshing an already built Jacobian at a
 /// second operating point (from a second series, so nothing about the
 /// refresh is answered by reusing the build's own series).
-fn update_allocations(case_file: &str) -> usize {
+fn update_allocations(case_file: &str, edit_load: bool) -> usize {
     let net = case(case_file);
     let instance = AcPfInstance::from_network(net.clone()).unwrap();
     let built_at = operating_point(&net, "0");
     let mut jacobian =
         calc_power_flow_jacobian(&instance, &built_at, VoltageCoordinates::Polar).unwrap();
-    let flat = operating_point(&net, "1");
+    let mut updated = net.clone();
+    if edit_load {
+        updated.loads_mut()[0].p += 17.0;
+    }
+    let flat = operating_point(&updated, "1");
+    let refreshed = AcPfInstance::from_network(updated).unwrap();
 
     let before = ALLOCATIONS.load(Ordering::Relaxed);
-    jacobian.update(&instance, &flat).unwrap();
+    jacobian.update(&refreshed, &flat).unwrap();
     ALLOCATIONS.load(Ordering::Relaxed) - before
 }
 
 #[test]
 fn update_allocation_count_does_not_scale_with_case_size() {
-    let small = update_allocations("case9.m");
-    let large = update_allocations("case118.m");
+    let small = update_allocations("case9.m", false);
+    let large = update_allocations("case118.m", false);
+    let edited = update_allocations("case118.m", true);
+    assert_eq!(
+        edited, large,
+        "new demand must not trigger an index rebuild"
+    );
 
     // `fill_values` (unrelated to this fix, and not touched by it) merges
     // the admittance rows with one `Vec` push per nonzero entry, so its own

@@ -1524,3 +1524,227 @@ fn a_mc_ac_opf_document_without_per_coil_dispatch_reads_as_before() {
     assert_eq!(back.generator_coil_active_powers(), None);
     assert_eq!(back.generator_active_powers().len(), 6);
 }
+
+#[test]
+fn initial_point_values_follow_their_identities_through_instances_and_solutions() {
+    let mut net = network();
+    net.generators_mut()[0].uid = Some("first".to_owned());
+    let mut other = net.generators()[0].clone();
+    other.uid = Some("second".to_owned());
+    net.generators_mut().push(other);
+    let mut reversed = net.clone();
+    reversed.buses_mut().reverse();
+    reversed.generators_mut().reverse();
+    let point = powerio_prob::BalancedOperatingPointBuilder::for_point(reversed)
+        .bus_voltage_magnitudes(vec![1.07, 0.93])
+        .generator_active_powers(vec![28.0, 14.0])
+        .generator_in_service(vec![false, true])
+        .build_point()
+        .unwrap();
+    let dc = DcPfInstance::from_network(net.clone())
+        .unwrap()
+        .with_initial_point(point.clone());
+    let solution = DcPfSolution::new(
+        Arc::new(dc.clone()),
+        Termination::Converged,
+        vec![0.0, -0.02],
+        vec![40.0, -40.0],
+        vec![40.0],
+        vec![-40.0],
+        Vec::new(),
+    )
+    .unwrap();
+    for value in [
+        PioValue::DcPfInstance(dc),
+        PioValue::AcPfInstance(
+            AcPfInstance::from_network(net.clone())
+                .unwrap()
+                .with_initial_point(point.clone()),
+        ),
+        PioValue::DcOpfInstance(
+            DcOpfInstance::from_network(net.clone())
+                .unwrap()
+                .with_initial_point(point.clone()),
+        ),
+        PioValue::AcOpfInstance(
+            AcOpfInstance::from_network(net)
+                .unwrap()
+                .with_initial_point(point.clone()),
+        ),
+        PioValue::DcPfSolution(solution),
+    ] {
+        let text = round_trip(value, "reordered initial point");
+        let module = deserialize(&text).unwrap();
+        let got = match module.value() {
+            PioValue::DcPfInstance(i) => i.initial_point(),
+            PioValue::AcPfInstance(i) => i.initial_point(),
+            PioValue::DcOpfInstance(i) => i.initial_point(),
+            PioValue::AcOpfInstance(i) => i.initial_point(),
+            PioValue::DcPfSolution(s) => {
+                assert_eq!(s.bus_voltage_angle(BusId(2)), Some(-0.02));
+                s.instance().initial_point()
+            }
+            _ => unreachable!(),
+        }
+        .unwrap();
+        for id in [BusId(1), BusId(2)] {
+            assert_eq!(
+                got.bus_voltage_magnitude(id),
+                point.bus_voltage_magnitude(id)
+            );
+        }
+        for id in ["first", "second"] {
+            assert_eq!(
+                got.generator_active_power(id),
+                point.generator_active_power(id)
+            );
+            assert_eq!(got.generator_in_service(id), point.generator_in_service(id));
+        }
+    }
+}
+
+#[test]
+fn initial_point_voltages_follow_their_terminal_identities() {
+    let net = mc_network();
+    let mut reversed = net.clone();
+    reversed.buses_mut()[0].terminals.reverse();
+    let point = powerio_prob::MulticonductorOperatingPointBuilder::for_point(reversed)
+        .terminal_voltage_magnitudes(vec![237.0, 240.0, 244.0])
+        .build_point()
+        .unwrap();
+    for value in [
+        PioValue::McAcPfInstance(
+            McAcPfInstance::from_network(net.clone())
+                .unwrap()
+                .with_initial_point(point.clone()),
+        ),
+        PioValue::McAcOpfInstance(
+            McAcOpfInstance::from_network(net)
+                .unwrap()
+                .with_initial_point(point.clone()),
+        ),
+    ] {
+        let text = round_trip(value, "terminal initial point");
+        let module = deserialize(&text).unwrap();
+        let got = match module.value() {
+            PioValue::McAcPfInstance(i) => i.initial_point(),
+            PioValue::McAcOpfInstance(i) => i.initial_point(),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        for name in ["1", "2", "3"] {
+            assert_eq!(
+                got.terminal_voltage_magnitude("src", name),
+                point.terminal_voltage_magnitude("src", name)
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_point_from_an_unrelated_same_size_network_is_rejected_before_writing() {
+    let mut unrelated = network();
+    unrelated.buses_mut()[1].id = BusId(9);
+    unrelated.branches_mut()[0].to = BusId(9);
+    unrelated.loads_mut()[0].bus = BusId(9);
+    let point = powerio_prob::BalancedOperatingPointBuilder::for_point(unrelated)
+        .bus_voltage_magnitudes(vec![1.0, 1.07])
+        .build_point()
+        .unwrap();
+    let instance = AcOpfInstance::from_network(network())
+        .unwrap()
+        .with_initial_point(point);
+    let err = serialize(&PioModule::new(PioValue::from(instance))).unwrap_err();
+    assert_eq!(err.diagnostics()[0].code(), "EMIT.MODULE.SERIALIZE_FAILED");
+    assert!(err.to_string().contains("bus_voltage_magnitude"));
+}
+
+#[test]
+fn dc_ir_refuses_to_substitute_rederived_boundary_conditions() {
+    for (angle, active) in [(25.0, -40.0), (0.0, -117.0)] {
+        let ac = AcPfInstance::new(
+            network(),
+            vec![
+                AcBusSpecification::Reference { vm: 1.0, va: angle },
+                AcBusSpecification::Pq {
+                    p: active,
+                    q: -22.0,
+                },
+            ],
+        )
+        .unwrap();
+        let (dc, _) = ac.to_dc_pf();
+        let solution = DcPfSolution::new(
+            Arc::new(dc.clone()),
+            Termination::Converged,
+            vec![0.0, -0.02],
+            vec![40.0, -40.0],
+            vec![40.0],
+            vec![-40.0],
+            Vec::new(),
+        )
+        .unwrap();
+        // DC instances have no collection layout in this release.
+        let error = powerio::PioTimeSeries::from_values(
+            vec![TimePoint::new("one", None).unwrap()],
+            vec![PioValue::DcPfInstance(dc.clone())],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostics()[0].code(),
+            "VALIDATE.COLLECTION.ELEMENT_TYPE"
+        );
+        for value in [PioValue::DcPfInstance(dc), PioValue::DcPfSolution(solution)] {
+            let error = serialize(&PioModule::new(value)).unwrap_err();
+            assert_eq!(
+                error.diagnostics()[0].code(),
+                "EMIT.MODULE.SERIALIZE_FAILED"
+            );
+            assert!(error.to_string().contains("bus specification"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn dc_ir_allows_an_explicit_ac_projection_with_the_same_dc_specifications() {
+    let ac = AcPfInstance::new(
+        network(),
+        vec![
+            AcBusSpecification::Reference { vm: 1.02, va: 0.0 },
+            AcBusSpecification::Pq { p: -40.0, q: -22.0 },
+        ],
+    )
+    .unwrap();
+    let (dc, _) = ac.to_dc_pf();
+    let text = serialize(&PioModule::new(PioValue::DcPfInstance(dc.clone()))).unwrap();
+    let PioValue::DcPfInstance(back) = deserialize(&text).unwrap().into_value() else {
+        panic!("DC instance expected")
+    };
+    assert_eq!(back.specifications(), dc.specifications());
+}
+
+#[test]
+fn dc_ir_keeps_normalized_ac_projections_with_either_hvdc_treatment() {
+    use powerio_tx::HvdcTreatment;
+    let mut raw = hvdc_network();
+    raw.buses_mut()[0].va = 30.0;
+    for (treatment, injection) in [
+        (HvdcTreatment::FixedInjection, -30.5),
+        (HvdcTreatment::Ignore, -40.0),
+    ] {
+        let ac =
+            AcPfInstance::from_network_with_hvdc(raw.to_normalized().unwrap(), treatment).unwrap();
+        let (dc, _) = ac.to_dc_pf();
+        let text = round_trip(PioValue::DcPfInstance(dc), "normalized AC projection");
+        let PioValue::DcPfInstance(back) = deserialize(&text).unwrap().into_value() else {
+            panic!("DC instance expected")
+        };
+        assert!(back.network().is_normalized());
+        assert_eq!(back.hvdc_treatment(), treatment);
+        let DcBusSpecification::Reference { va_degrees } = back.specifications()[0] else {
+            panic!("reference bus expected")
+        };
+        assert!((va_degrees - 30.0).abs() < 1e-12);
+        assert!((dc_net_active_power(&back, 1) - injection).abs() < 1e-12);
+    }
+}

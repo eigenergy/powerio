@@ -61,11 +61,101 @@ benchmark resolves each load's active and reactive multipliers by name and
 checks their times and samples across all three comparisons. Missing
 references, invalid samples and unknown controls fail this static check.
 
-CI requires all 12 node voltages and angles to agree for that BMOPF round
-trip. It also requires all 14 bus voltages, angles and relative admittance
-errors within tolerance for MATPOWER case14 through XIIDM, JIIDM, PSS/E
-RAW 33 and 35, and RAWX. RAW 34 requires the same agreement on return to
-MATPOWER. Other reference checks track measurement coverage.
+CI requires agreement on all 12 node voltages and angles for that BMOPF
+round trip. MATPOWER case14 must preserve voltage, angle and admittance
+on all 14 buses through XIIDM, JIIDM, PSS/E RAW 33 and 35, RAWX, Egret
+and PowerModels. RAW 34 and CGMES have the same requirement on return to
+MATPOWER. The two other CGMES directions must preserve admittance.
+
+### Release checks
+
+The report separates exact original file recovery, fields changed on
+fresh write and readback, and independent electrical results. The two
+[seed cases](../validation/native-fidelity.md) have pinned SHA-256 digests
+and a fixed number of applicable electrical checks. Missing comparisons
+reduce measured coverage. `report.json` records each residual and limit
+in `seed_checks`. The summary also gives the number of checks that passed.
+
+* PyPSA must recover all twelve original files byte for byte.
+* Fresh MATPOWER case14 must preserve both voltage quantities, active and
+  reactive flow on 20 branches and admittance. Doubling branch 1–2
+  reactance must fail the admittance test.
+* Fresh IEEE 13-bus OpenDSS export represents a fixed snapshot. The
+  benchmark disables controls on a copy of the original **before** its
+  first solve. It checks voltage magnitude and admittance over all 41
+  labelled nodes and active and reactive flow for 38 branch pairs.
+  The fifth metric, voltage angle, misses the 5.73e-8 degree tolerance in
+  the pilot. It counts as a failure in the score. An absent measurement
+  or a difference above 1.58e-7 degrees also blocks the run. Setting the
+  second tap of Reg1 to 1.05 in a second copy must fail the voltage and
+  admittance checks. The emitted deck is unchanged in both tests.
+  A separate control moves the twelve emitted line declarations after the
+  capacitors, as in the original. Every statement is unchanged. The
+  671–692 switch has a series resistance of 1e-7 ohm and the nodal matrix
+  has a condition number near 2e8. Assembly order affects roundoff. The
+  reordered solve must pass all five tolerances. It cannot raise the score.
+* Replaying automatic regulator actions is unsupported in a fresh file.
+  The original controlled-source comparison stays in `direct`. Its
+  v0.12.7 discrepancy of 137.63 V remains visible and bounded. A voltage
+  difference requires diagnostics for all three omitted controls.
+
+The [v0.12.7 run](https://github.com/eigenergy/powerio/actions/runs/49923381545)
+covered 40 profiles, 37 available inputs, 25 solved sources, 905 voltage
+comparisons, 619 pairs with independent readers and 860 admittance comparisons.
+[The IIDM element maps](https://github.com/eigenergy/powerio/actions/runs/50940780505)
+raise the last three floors to **919, 631 and 874**. For both XIIDM and
+JIIDM, require full agreement on PowerModels case30 and Egret case14 in
+both the direct and target-to-return comparisons. The direct OPFData check
+requires numerical agreement and shares a reader. Surge case14 requires
+admittance agreement. Its four voltage and power comparisons still differ,
+by up to 4.3641e-7 pu, 0.00042921 degrees, 0.003945 MW and 0.001591 MVAr.
+The gate bounds each discrepancy and checks its reported status.
+
+Surge 0.1.9 distributes the balancing mismatch by default. PowSyBl uses
+single-slack balancing here. Run Surge again on the original and each
+returned file with `distributed_slack=False`. Keep the original solves in
+the matrix and require all five metrics to agree on 14 nodes and 20
+branches in each of the four controls. Both solvers still read their
+own files. The control changes only the balancing policy.
+
+Auxiliary checks such as the fixed-tap test do not count toward those
+floors. Pass `--previous path/to/report.json` to
+**both** `benchmark.py` and `check_coverage.py` for a release comparison.
+CI requires a successful main report. It tries the base commit first,
+then earlier main pushes if that run is pending or its artifact has expired.
+Compare separately against the last published release at candidate freeze.
+
+The gate rejects lost coverage or agreement on any comparison and larger
+residuals above tolerance. For an already failing metric, relative changes
+up to one part per million allow for solver roundoff. Pass tolerances stay
+fixed. Review input hashes in `changes.json`, including generated metadata,
+and requalify any change to solver versions, settings or tolerances before
+replacing a baseline.
+
+For the IEEE 13-bus OpenDSS write, PowerModelsDistribution (PMD) also
+solves the [0.12.7 deck](../../tests/data/dist/opendss/ieee13-v0.12.7/)
+and a copy with the second winding of Reg1 changed from 1.00 to 1.05.
+All three solves use the same PMD process and source solution. The tap
+change must be detected in magnitude and angle on the 41-node comparison.
+The report keeps the hashes, CPU, Julia and BLAS settings and both raw
+comparisons. `solutions.json` retains the individual voltage vectors.
+
+The original source solve alone varied by 5.56e-8 V between two Linux
+runs of the same revision ([#1073](https://github.com/eigenergy/powerio/issues/1073)).
+For the two already differing PMD voltage metrics, compare against the
+same-run release residual when both writers produced the release bytes
+and PMD returned exactly the same voltage vectors. The release solve
+must stay within the measured Linux and macOS maxima. A report without
+output hashes can qualify only with the measured residual pair from
+0.12.7 or main at `64b90054`. Keep any increase in `changes.json` and
+the CI log. Changed outputs use the usual historical comparison. Both
+raw statuses and the separate OpenDSS comparison with controls enabled
+remain visible.
+
+PowerSystems runs all requests in one Julia process. Its ten-minute
+budget includes PowerFlows compilation on a cold runner. If the batch
+times out, every request is unavailable and the coverage gate fails.
+
 The full electrical job runs on main, manual dispatch and changes to its
 inputs. The ordinary conversion matrix gate also runs for lockfile changes.
 
@@ -182,8 +272,7 @@ cost policy. The report records these options. A topology change can prevent
 node-by-node comparison when there is no one-to-one bus correspondence.
 
 GitHub also adds the electrical results to the existing Conversion Matrix PR
-comment. Download its evidence from the link in the comment. If a successful
-run for the base commit or the previous revision of the branch has electrical
-evidence, the workflow includes `changes.json`. Use the named differences and the conversion diagnostics to
+comment. Download its evidence from the link in the comment. The workflow includes
+`changes.json` with the previous main revision for comparison. Use the named differences and the conversion diagnostics to
 pick a reader, writer, or model change to test. A second run then shows any
 new differences or checks that stopped running.

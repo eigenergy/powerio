@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish one reviewed PowerIO release using existing GitHub CLI authentication.
+"""Tag a reviewed PowerIO release and verify distribution after human publication.
 
 No login, credential creation, force pushes, workflow bypasses, or deployment
 approvals. Safe to rerun with the same immutable candidate after interruption.
@@ -31,6 +31,15 @@ MAIN_WORKFLOWS = {
     "docs.yml",
     "julia-binding.yml",
     "powsybl.yml",
+    "cim-schema.yml",
+    "ravens-schema.yml",
+    "conversion-matrix.yml",
+    "sienna-interop.yml",
+}
+PUBLICATION_WORKFLOWS = {
+    "crates.yml": "crates.io",
+    "python.yml": "Python",
+    "npm.yml": "npm",
 }
 # Converter is a reusable workflow called by Docs, not a separate main push
 # run. Its browser jobs must run on main even when a PR could skip them.
@@ -189,7 +198,7 @@ def validate_source_runs(runs, candidate):
                 latest[key] = run
     require(
         MAIN_WORKFLOWS <= latest.keys(),
-        "Required final-main source workflows are missing.",
+        "Missing final-main workflows include " + ", ".join(sorted(MAIN_WORKFLOWS - latest.keys())),
     )
     for name, run in latest.items():
         report_run(run)
@@ -312,6 +321,20 @@ def published_pypi_version(document, version):
     files = [item for item in document.get("urls", []) if item.get("yanked") is False]
     return any(item.get("packagetype") == "bdist_wheel" for item in files) and any(
         item.get("packagetype") == "sdist" for item in files
+    )
+
+
+def published_npm_version(document, version):
+    """Require the exact stable package and a named, integrity-bearing archive."""
+    if not document or document.get("deprecated"):
+        return False
+    dist = document.get("dist") or {}
+    return (
+        document.get("name") == "powerio-wasm"
+        and document.get("version") == version
+        and dist.get("tarball")
+        == f"https://registry.npmjs.org/powerio-wasm/-/powerio-wasm-{version}.tgz"
+        and re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", dist.get("integrity") or "") is not None
     )
 
 
@@ -475,19 +498,14 @@ def follow_publication(
     no_publish_retry = set()
     while True:
         ready = True
-        for workflow in ("crates.yml", "python.yml"):
+        for workflow, name in PUBLICATION_WORKFLOWS.items():
             endpoint = f"repos/{REPO}/actions/workflows/{workflow}/runs?event=release&head_sha={candidate}"
             runs = [
                 run
                 for run in collection(endpoint, "workflow_runs")
                 if run["event"] == "release"
                 and run["head_sha"] == candidate
-                and run.get("display_title", "")
-                == (
-                    f"PowerIO crates.io {tag}"
-                    if workflow == "crates.yml"
-                    else f"PowerIO Python {tag}"
-                )
+                and run.get("display_title", "") == f"PowerIO {name} {tag}"
             ]
             if not runs:
                 ready = False
@@ -536,6 +554,14 @@ def follow_publication(
                 "registry:pypi",
                 f"PyPI {version}: {'verified' if registries else 'pending'} | https://pypi.org/project/powerio/{version}/",
             )
+            npm = published_npm_version(
+                public_json(f"https://registry.npmjs.org/powerio-wasm/{version}"), version
+            )
+            report(
+                "registry:npm",
+                f"npm powerio-wasm {version} {'verified' if npm else 'pending'} | https://www.npmjs.com/package/powerio-wasm/v/{version}",
+            )
+            registries = registries and npm
             for crate in CRATES:
                 present = published_crate_version(
                     public_json(f"https://crates.io/api/v1/crates/{crate}/{version}"),
@@ -555,12 +581,12 @@ def follow_publication(
             )
             if julia:
                 print(
-                    f"Verified: {tag} GitHub release, {len(CRATES)} crates, PyPI, Julia General registration and Julia tag are present."
+                    f"Verified: {tag} GitHub release, {len(CRATES)} crates, PyPI, npm, Julia General registration and Julia tag are present."
                 )
                 return 0
         wait_pause(
             deadline,
-            "GitHub release is published; waiting for crates/PyPI and Julia registration/TagBot (Julia's hourly release job is a fallback)",
+            "Waiting for crates, PyPI, npm and Julia registration/TagBot (Julia's hourly release job is a fallback)",
         )
 
 
@@ -718,7 +744,7 @@ def main(argv=None):
         tag_commit(tag) == args.candidate,
         "Tag moved during packaging; refusing publication.",
     )
-    print("Phase 4: reconcile draft and publish only after verified gates.", flush=True)
+    print("Checking the release and the human publication checkpoint.", flush=True)
     release_id = release["id"]
     if release["draft"]:
         require_crate_ownership()
@@ -737,16 +763,18 @@ def main(argv=None):
             == args.julia_candidate,
             "Julia main moved during packaging; refusing publication pending review.",
         )
-        api(
-            f"repos/{REPO}/releases/{release_id}",
-            "PATCH",
-            {
-                "tag_name": tag,
-                "target_commitish": args.candidate,
-                "draft": False,
-                "make_latest": "true",
-            },
+        draft = api(f"repos/{REPO}/releases/{release_id}")
+        require(
+            draft["id"] == release_id and draft["draft"] and not draft.get("published_at"),
+            "Draft state changed during verification. Inspect the release and rerun.",
         )
+        validate_release(draft, tag)
+        print(
+            f"Maintainer review required for {tag}. Inspect the notes, tag and five native archives "
+            f"at {draft['html_url']}. Publish in GitHub, then rerun this same pinned command.",
+            flush=True,
+        )
+        return 3
     release = api(f"repos/{REPO}/releases/{release_id}")
     require(release["id"] == release_id, "Release readback has a different identity.")
     validate_release(release, tag)
@@ -756,7 +784,7 @@ def main(argv=None):
     )
     print(f"GitHub release publication confirmed: {release['html_url']}", flush=True)
     print(
-        "Phase 5: follow crates/PyPI publication and Julia registration/TagBot.",
+        "Checking crates, PyPI, npm and Julia registration/TagBot.",
         flush=True,
     )
     return follow_publication(

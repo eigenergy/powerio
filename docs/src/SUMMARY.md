@@ -14,6 +14,7 @@
 - [Time series and scenarios](time-series.md)
 - [Calculation instances and solutions](instances.md)
 - [Matrices and graphs](matrices.md)
+- [Format catalog](format-catalog.md)
 - [Formats and fidelity](format-fidelity.md)
   - [Conversion evidence and improvement](conversion-evidence.md)
   - [SiennaSchemas exchange](sienna.md)

@@ -545,8 +545,12 @@ tag. Then:
    For a release that adds a crate, run `scripts/release-verified.py` from a
    clean checkout of the tested main commit with `--bootstrap-crate <name>`,
    using your existing GitHub CLI login and local Cargo credentials. It waits
-   for the native packages and Julia checks, then for the protected crates.io
-   job; when that job fails at the new crate, it publishes only the named
+   for all nine main workflows on the pinned commit, the native packages and
+   Julia checks. It stops with exit code 3 at the draft. Inspect the notes, tag
+   and five archives before publishing in GitHub. Rerun the same pinned
+   command to follow the protected crates.io, PyPI and npm jobs and verify
+   their registry entries and Julia registration. If crates.io fails at the
+   new crate after approval, the helper publishes only the named
    crate, checks the registry, and reruns the job to publish the rest. When a
    protected environment awaits approval, approve it in GitHub and rerun the
    same command; the helper never approves it. Afterwards configure the new

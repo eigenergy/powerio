@@ -197,11 +197,9 @@ jobs:
       run: bash scripts/terminology-gate.sh
     - name: Documentation symbols
       run: python3 scripts/check-doc-symbols.py
+    # Only --render needs Graphviz. CI compares the committed nodes and edges.
     - name: Architecture map
-      run: |
-        sudo apt-get update -q
-        sudo apt-get install -y -q --no-install-recommends graphviz
-        python3 scripts/check-architecture-map.py
+      run: python3 scripts/check-architecture-map.py
     - name: No deprecated items
       run: bash scripts/deprecated-inventory.sh --assert-empty
     # The release decision paths a tag event would run, exercised on every
@@ -225,7 +223,8 @@ jobs:
     - name: Check problem dependency boundaries
       run: |
         cargo check -p powerio-prob --no-default-features
-        if cargo tree -p powerio-prob --no-default-features --edges normal | grep -q powerio-matrix; then
+        tree=$(cargo tree -p powerio-prob --no-default-features --edges normal)
+        if grep -q powerio-matrix <<<"$tree"; then
           echo "powerio-prob reaches powerio-matrix" >&2; exit 1
         fi
     # The gridfm Parquet export is behind a cargo feature; exercise it (and its
