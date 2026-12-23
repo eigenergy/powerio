@@ -2378,7 +2378,7 @@ impl Writer {
             let mut obj = identified("PowerTransformer", &xf.name, extras_mrid(&xf.extras));
             obj.insert(
                 "PowerTransformer.vectorGroup".into(),
-                Value::String(vector_group(xf, &clocks)),
+                Value::String(vector_group(net, xf, &clocks)),
             );
 
             let mut tank = identified("TransformerTank", &xf.name, None);
@@ -2390,9 +2390,7 @@ impl Writer {
             let mut end_infos = Vec::new();
             for (k, w) in xf.windings.iter().enumerate() {
                 let num = k as u64 + 1;
-                let grounded = w.conn == DistWindingConn::Wye
-                    && crate::transformer::calc_stated_neutral_grounding(w)
-                        != crate::transformer::WindingNeutralGrounding::Floating;
+                let grounded = grounded_end(net, xf, w);
                 let mut end = identified(
                     "TransformerTankEnd",
                     &format!("{}_End_{num}", xf.name),
@@ -2492,6 +2490,7 @@ impl Writer {
                         "WindingConnection.{}",
                         match w.conn {
                             DistWindingConn::Delta => "D",
+                            DistWindingConn::Wye if crate::cim::split_phase_service(xf) => "I",
                             DistWindingConn::Wye => "Y",
                         }
                     )),
@@ -2930,14 +2929,26 @@ fn wrap_angle(a: f64) -> f64 {
 
 /// A conventional vector-group label (`Dyn0`, `Yy0`); decorative — the
 /// reader types connections from the catalog records.
+/// A split-phase coil ends on its stated pair. A conductor named N
+/// need not be grounded, and two phase conductors do not imply a third wire.
+fn grounded_end(net: &MulticonductorNetwork, xf: &DistTransformer, w: &crate::DistWinding) -> bool {
+    use crate::transformer::{WindingNeutralGrounding, calc_stated_neutral_grounding};
+    w.conn == DistWindingConn::Wye
+        && match calc_stated_neutral_grounding(w) {
+            WindingNeutralGrounding::Floating => false,
+            WindingNeutralGrounding::Unstated if crate::cim::split_phase_service(xf) => {
+                w.terminal_map.iter().any(|t| !is_hot(t)) && neutral_grounded(net, &w.bus)
+            }
+            _ => true,
+        }
+}
+
 /// The IEC vector group: each winding's connection letter (capital for the
 /// first), `n` for a grounded wye neutral, and each later winding's clock.
-fn vector_group(xf: &DistTransformer, clocks: &[f64]) -> String {
+fn vector_group(net: &MulticonductorNetwork, xf: &DistTransformer, clocks: &[f64]) -> String {
     let mut out = String::new();
     for (k, w) in xf.windings.iter().enumerate() {
-        let grounded = w.conn == DistWindingConn::Wye
-            && crate::transformer::calc_stated_neutral_grounding(w)
-                != crate::transformer::WindingNeutralGrounding::Floating;
+        let grounded = grounded_end(net, xf, w);
         let letter = match (k, w.conn) {
             (0, DistWindingConn::Delta) => "D",
             (0, DistWindingConn::Wye) => "Y",

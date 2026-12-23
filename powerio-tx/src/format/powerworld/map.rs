@@ -1102,14 +1102,16 @@ pub(crate) fn write_powerworld(net: &BalancedNetwork) -> TextEmission {
     // is what makes a bus PV in Simulator, so it follows the bus type: a
     // machine regulates when its regulation is on and its bus is PV or the
     // slack, and a machine on a PQ bus holds its Mvar output, as it does in a
-    // MATPOWER power flow. AGC is YES, Simulator's own default; a written case
-    // creates its areas off AGC, so the flag does not move the dispatch.
+    // MATPOWER power flow. A disconnected generator cannot control its bus,
+    // but its AVR setting still describes the machine when reconnected.
+    // Areas start off AGC, so the default YES does not move the dispatch.
     let bus_kinds: HashMap<BusId, BusType> = net.buses().iter().map(|b| (b.id, b.kind)).collect();
     block(&mut s, "Gen", &gen_fields, |rows| {
         let mut at_bus = HashMap::new();
         for g in net.generators() {
             let regulates = g.voltage_regulation_on
-                && matches!(bus_kinds.get(&g.bus), Some(BusType::Pv | BusType::Ref));
+                && (!g.in_service
+                    || matches!(bus_kinds.get(&g.bus), Some(BusType::Pv | BusType::Ref)));
             let mut row = format!(
                 "{} \"{}\" \"{}\" \"YES\" \"{}\" {} {} {} {} {} {} {}",
                 g.bus,

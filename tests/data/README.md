@@ -3,6 +3,13 @@
 Everything in this tree is vendored for testing and validation only; none of
 it ships in any released artifact.
 
+## Two-terminal HVDC powers
+
+`hvdc/terminal_powers.m` is a synthetic 100 MVA case written for PowerIO
+under MIT OR Apache-2.0. Buses 30 and 4 carry a reverse transfer, a forward
+transfer and an offline link. Unequal reactive powers distinguish the two
+terminals. No values come from an external case.
+
 ## MATPOWER cases (`*.m` in this directory)
 
 `case9.m`, `case14.m`, `case30.m`, `case57.m`, `case118.m`,

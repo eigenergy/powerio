@@ -174,6 +174,9 @@ mod tests {
         assert_eq!(net.shunts().as_slice(), []);
         assert!(crate::audit_electrical_readiness(&net).is_ready());
         let net = read(&format!("{text}enable capacitor.c\n"));
-        assert!(!crate::audit_electrical_readiness(&net).is_ready());
+        assert!(crate::audit_electrical_readiness(&net).is_ready());
+        let original = read(&text.replace("enabled=no", ""));
+        assert_eq!(net.shunts().len(), 1);
+        assert_eq!(net.shunts(), original.shunts());
     }
 }

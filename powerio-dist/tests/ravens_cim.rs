@@ -32,30 +32,6 @@ fn ravens_expected(net: &MulticonductorNetwork, out: &Conv) -> MulticonductorNet
     expected
 }
 
-/// A `PhaseCode` is a set: a winding whose terminals are not in A, B, C, N
-/// order (a center tap's second half, `[4, 2]`) is written in that order,
-/// with a finding.
-fn cim_expected(net: &MulticonductorNetwork, out: &Conv) -> MulticonductorNetwork {
-    let mut expected = net.clone();
-    for transformer in expected.transformers_mut() {
-        let name = transformer.name.clone();
-        for (index, winding) in transformer.windings.iter_mut().enumerate() {
-            let mut ordered = winding.terminal_map.clone();
-            ordered.sort();
-            if ordered != winding.terminal_map {
-                let prefix = format!("transformer {name} winding {}: terminal order", index + 1);
-                assert!(
-                    has(out, "EMIT.CIM_DIST.VALUE_COLLAPSED", &prefix),
-                    "{prefix}: no finding; {:?}",
-                    out.warnings
-                );
-                winding.terminal_map = ordered;
-            }
-        }
-    }
-    expected
-}
-
 fn assert_same_circuit(label: &str, before: &MulticonductorNetwork, after: &MulticonductorNetwork) {
     let before = source_equivalents::contract_source_pairs(before);
     let after = source_equivalents::contract_source_pairs(after);
@@ -86,14 +62,10 @@ fn cim_feeders_keep_their_circuit_through_ravens() {
         let net = helpers::parse_file(case(rel), Some("cim-dist")).unwrap();
         let (out, back) = to_ravens(&net);
         assert_same_circuit(rel, &ravens_expected(&net, &out), &back);
-        // And on into CIM again: the second hop loses nothing further
-        // than the PhaseCode orders the CIM writer names.
-        let (out, again) = to_cim(&back);
-        assert_same_circuit(
-            &format!("{rel} -> ravens -> cim"),
-            &cim_expected(&back, &out),
-            &again,
-        );
+        // The second hop must preserve the original coil incidence,
+        // including the neutral-first second half of the center tap.
+        let (_, again) = to_cim(&back);
+        assert_same_circuit(&format!("{rel} -> ravens -> cim"), &back, &again);
     }
 }
 
@@ -505,5 +477,124 @@ fn dss_helper_lines_name_the_same_nodes_at_both_ends() {
         assert!(dss.contains("_pio_ideal_"), "{what}: {dss}");
         let mismatched = lines_with_mismatched_nodes(&dss);
         assert!(mismatched.is_empty(), "{what}: {mismatched:#?}");
+    }
+}
+
+fn cim_impedance() -> Parsed {
+    let input = include_str!("../../tests/data/dist/cim/micro_feeder.xml").replace(
+        "</cim:EnergySource>",
+        r"<cim:EnergySource.r>0.1</cim:EnergySource.r>
+        <cim:EnergySource.x>0.5</cim:EnergySource.x>
+        <cim:EnergySource.r0>0.3</cim:EnergySource.r0>
+        <cim:EnergySource.x0>1</cim:EnergySource.x0>
+        </cim:EnergySource>",
+    );
+    helpers::parse_str(&input, "cim-dist").unwrap()
+}
+
+#[test]
+fn grounded_cim_source_has_one_native_sequence_impedance() {
+    let net = cim_impedance();
+    let out = helpers::emit_value(&net, DistTargetFormat::Dss);
+    let circuit = out
+        .text
+        .lines()
+        .find(|s| s.starts_with("New Circuit."))
+        .unwrap();
+    assert!(circuit.contains("bus1=sourcebus.1.2.3"), "{circuit}");
+    assert!(
+        circuit.contains("z0=[0.3 1] z1=[0.1 0.5] z2=[0.1 0.5]"),
+        "{circuit}"
+    );
+    assert!(!out.text.contains("_pio_ideal_"));
+    assert!(
+        !out.warnings.iter().any(|w| w.contains("EXTRAS_DROPPED")
+            && ["extra rs ", "extra xs ", "extra cim_sequence_impedance "]
+                .iter()
+                .any(|s| w.contains(s))),
+        "{:?}",
+        out.warnings
+    );
+    let parsed = helpers::parse_dss_str(&out.text);
+    let series = parsed
+        .line_codes()
+        .iter()
+        .find(|c| c.name == "_pio_vsource_source_impedance")
+        .unwrap();
+    assert!((series.r_series[0][0] - 0.5 / 3.0).abs() < 1e-12);
+    assert!((series.x_series[1][2] - 0.5 / 3.0).abs() < 1e-12);
+}
+
+#[test]
+fn cim_equivalent_uses_current_phasors_ground_and_matrices() {
+    let orig = cim_impedance();
+    for change in 0..6 {
+        let mut net = (*orig).clone();
+        let source = &mut net.sources_mut()[0];
+        match change {
+            0 => source.v_magnitude[2] *= 1.1,
+            1 => source.extras.get_mut("xs").unwrap()[1][0] = 0.8.into(),
+            2 => source.extras.get_mut("rs").unwrap()[0] = serde_json::json!([0.01]),
+            3 => {
+                // A source with only PMD matrix metadata retains its ideal terminals.
+                source.extras.remove("cim_sequence_impedance");
+            }
+            4 => {
+                for key in ["rs", "xs"] {
+                    let rows = source.extras.get_mut(key).unwrap().as_array_mut().unwrap();
+                    rows.pop();
+                    for row in rows {
+                        row.as_array_mut().unwrap().pop();
+                    }
+                }
+            }
+            _ => net
+                .buses_mut()
+                .iter_mut()
+                .find(|b| b.id == "sourcebus")
+                .unwrap()
+                .grounded
+                .clear(),
+        }
+        let out = helpers::emit_value(&net, DistTargetFormat::Dss);
+        assert!(
+            out.text.contains("_pio_ideal_"),
+            "change {change}: {}",
+            out.text
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("EXTRAS_DROPPED") && w.contains("extra rs "))
+        );
+    }
+}
+
+#[test]
+fn edited_sequence_cache_cannot_override_the_phase_matrix() {
+    let mut net = (*cim_impedance()).clone();
+    let source = &mut net.sources_mut()[0];
+    source.extras.get_mut("cim_sequence_impedance").unwrap()["r"] = 9.0.into();
+    let emitted = helpers::emit_value(&net, DistTargetFormat::Dss);
+    let deck = helpers::parse_dss_str(&emitted.text);
+    let branch = deck
+        .line_codes()
+        .iter()
+        .find(|c| c.name == "_pio_vsource_source_impedance")
+        .unwrap();
+    assert!((branch.r_series[0][0] - 0.5 / 3.).abs() < 1e-12);
+    assert!((branch.r_series[0][1] - 0.2 / 3.).abs() < 1e-12);
+}
+
+#[test]
+fn ravens_series_branch_is_absorbed_once_through_cim() {
+    let net = helpers::parse_file(case("ravens/case3_balanced.json"), Some("ravens-json")).unwrap();
+    let (_, cim) = to_cim(&net);
+    for input in [&*net, &*cim] {
+        let out = helpers::emit_value(input, DistTargetFormat::Dss);
+        assert_eq!(out.text.matches("New Circuit.").count(), 1);
+        assert!(!out.text.contains("_pio_ideal_"), "{}", out.text);
+        assert!(!out.text.contains("New Line._pio_ravens_source_impedance"));
+        assert!(out.text.contains("bus1=sourcebus.1.2.3"));
     }
 }

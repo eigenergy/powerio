@@ -124,9 +124,11 @@ if ! command -v julia >/dev/null 2>&1; then
     strict_fail=$((strict_fail + 1))
     printf 'rich_powermodels_oracle\tPMrich\tFAIL\n' >"$OUT/rich_oracle.tsv"
 else
+    run_strict "PowerModels current limits after IR" \
+        "$PY" evals/validation/emit_powermodels_currents.py "$TMP/rich_powermodels.json"
     echo "=== PowerModels rich oracle ==="
     : >"$TMP/results.tsv"
-    if "${JL[@]}" evals/validation/validate_oracles.jl rich "$TMP" "$TMP/rich_powermodels.json"; then
+    if "${JL[@]}" evals/validation/validate_oracles.jl rich-currents "$TMP" "$TMP/rich_powermodels.json"; then
         cp "$TMP/results.tsv" "$OUT/rich_oracle.tsv"
     else
         strict_fail=$((strict_fail + 1))

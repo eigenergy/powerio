@@ -75,6 +75,38 @@ fn preparation_preserves_coupling_units_source_cost_and_neutral() {
     assert!((src.coils[0].cost - 0.2).abs() < 1e-15);
     assert_eq!(p.voltage_limits.len(), 2);
 }
+/// Use the parsed tie in an IVR network, since the OpenDSS source itself
+/// carries fields outside the IVR profile.
+#[test]
+fn opendss_open_switch_is_an_operable_rated_branch() {
+    let deck = b"New Circuit.tie basekv=0.4 phases=1 bus1=src\n\
+        New Line.tie bus1=source.1.2 bus2=load.1.2 phases=2 switch=y emergamps=120\n\
+        Open Line.tie term=2\n";
+    let module =
+        powerio_dist::parse(powerio_core::Source::from_memory("tie.dss", deck.to_vec()).unwrap())
+            .unwrap();
+    let mut tie = module.value().switches()[0].clone();
+    tie.terminal_map_from = names(&["a", "n"]);
+    tie.terminal_map_to = names(&["a", "n"]);
+    let mut net = network();
+    net.switches_mut().push(tie);
+    for open in [true, false] {
+        net.switches_mut()[0].open = open;
+        let prep = prepare(net.clone());
+        let branch = prep
+            .branches
+            .iter()
+            .find(|b| b.identity == "switch:tie")
+            .unwrap();
+        assert_eq!(branch.open, open);
+        assert_eq!(branch.from, [0, 1]);
+        assert_eq!(branch.to, [2, 3]);
+        for limit in &branch.current_max {
+            assert!((limit.unwrap() - 120. * 230. / 1000.).abs() < 1e-12);
+        }
+    }
+}
+
 #[test]
 fn disabled_limits_and_unknown_selection_have_explicit_semantics() {
     let i = McAcOpfInstance::from_network(network()).unwrap();
@@ -1428,6 +1460,51 @@ fn fixed_pf_coefficients_are_bounded_at_unity_and_near_zero() {
     }
 }
 
+#[test]
+fn opendss_adjacent_delta_coils_reach_opf_through_bmopf() {
+    use powerio_core::{Destination, EmittedOutput, Source};
+    use powerio_dist::{DistTargetFormat, emit, parse};
+    for (nodes, end) in [("1.2", "4"), ("1.2.3", "3")] {
+        let deck = format!(
+            "New Circuit.c bus1=b basekv=0.4 phases=3\n\
+            New Load.d bus1=b.{nodes} phases=2 conn=delta kv=0.4 kw=2 kvar=0 model=2\n"
+        );
+        let parsed = parse(Source::from_memory("coil.dss", deck.into_bytes()).unwrap()).unwrap();
+        let result = emit(
+            &parsed,
+            DistTargetFormat::BmopfJson,
+            Destination::memory("coil.json").unwrap(),
+        )
+        .unwrap();
+        let EmittedOutput::Memory { artifacts } = result.into_output() else {
+            unreachable!()
+        };
+        let bytes = artifacts.into_iter().next().unwrap().into_bytes();
+        let prep = prepare(
+            parse(Source::from_memory("coil.bmopf.json", bytes).unwrap())
+                .unwrap()
+                .into_value(),
+        );
+        let mut loads = prep
+            .devices
+            .iter()
+            .filter(|d| d.kind == McOpfDeviceKind::Load)
+            .collect::<Vec<_>>();
+        loads.sort_by_key(|d| &d.identity);
+        assert_eq!(loads.len(), 2);
+        for (device, (from, to)) in loads.iter().zip([("1", "2"), ("2", end)]) {
+            assert_eq!(device.coils.len(), 1);
+            let c = &device.coils[0];
+            assert_eq!(prep.terminals[c.positive].terminal, from);
+            let return_terminal = &prep.terminals[c.negative.unwrap()];
+            assert_eq!(return_terminal.terminal, to);
+            assert_eq!(return_terminal.grounded, to == "4");
+            assert_eq!(c.prescribed, Some([1., 0.]));
+            assert!(c.load_law.is_some());
+        }
+    }
+}
+
 /// An OpenDSS PVSystem `pf` keeps its OpenDSS meaning in the IVR rows: `pf > 0`
 /// puts Q on the same side as P, and `pf < 0` on the opposite side. The
 /// PVSystem and its pf control come from an OpenDSS deck; the IVR rows come
@@ -1622,4 +1699,264 @@ fn regulator_types_a_and_b_share_the_regulated_over_source_ratio() {
     // The physical tap is tap_nominal / t, so t spans [nominal/1.1, nominal/0.9].
     assert!((bounds[0].as_f64().unwrap() - nominal / 1.1).abs() < 1e-12);
     assert!((bounds[1].as_f64().unwrap() - nominal / 0.9).abs() < 1e-12);
+}
+
+fn parsed(name: &str, document: &serde_json::Value) -> MulticonductorNetwork {
+    let source =
+        powerio_core::Source::from_memory(name, document.to_string().into_bytes()).unwrap();
+    powerio_dist::parse(source).unwrap().value().clone()
+}
+
+fn two_bus(transformer: &serde_json::Value, secondary: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "bus": {
+            "s": {"terminal_names": ["a", "b", "n"], "perfectly_grounded_terminals": ["n"]},
+            "b": {"terminal_names": secondary, "perfectly_grounded_terminals": ["n"]}
+        },
+        "voltage_source": {"grid": {"bus": "s", "terminal_map": ["a", "b", "n"],
+            "v_magnitude": [230.0, 230.0, 0.0],
+            "v_angle": [0.0, std::f64::consts::PI, 0.0]}},
+        "transformer": transformer
+    })
+}
+
+/// A two terminal winding is one coil, so it cannot balance a two phase
+/// winding coil for coil; the preparation refuses the unit.
+#[test]
+fn n_winding_units_with_different_phase_counts_are_refused() {
+    let net = parsed(
+        "mixed.json",
+        &two_bus(
+            &serde_json::json!({"n_winding": {"tx": {
+                "s_rating": 1000.0,
+                "windings": [
+                    {"bus": "s", "terminal_map": ["a", "b"], "configuration": "DELTA",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0},
+                    {"bus": "b", "terminal_map": ["a", "b", "n"], "configuration": "WYE",
+                     "v_nom": 460.0, "r_winding": 0.1, "s_rating": 1000.0}
+                ],
+                "x_sc": {"1_2": 0.1}
+            }}}),
+            &["a", "b", "n"],
+        ),
+    );
+    let error = build_mc_ac_opf_preparation(
+        &McAcOpfInstance::from_network(net).unwrap(),
+        &McAcOpfAssemblyOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("different phase counts"),
+        "{error}"
+    );
+}
+
+/// A center-tap unit carries its nameplate on the primary coil and at most
+/// half of it on each secondary half winding.
+#[test]
+fn center_tap_half_windings_are_rated_at_half_the_nameplate() {
+    let net = parsed(
+        "center.json",
+        &two_bus(
+            &serde_json::json!({"center_tap": {"tx": {
+                "bus_from": "s", "bus_to": "b",
+                "terminal_map_from": ["a", "n"], "terminal_map_to": ["a", "n", "b"],
+                "v_nom_from": 230.0, "v_nom_to": 115.0, "s_rating": 1000.0,
+                "r_series_from": 0.2, "r_series_to": 0.05,
+                "x_series_from": 0.1, "x_series_to": 0.025,
+                "g_no_load": 1e-5, "b_no_load": -2e-5
+            }}}),
+            &["a", "n", "b"],
+        ),
+    );
+    let prep = prepare(net.clone());
+    let rated: Vec<(&str, f64)> = prep.transformers[0]
+        .ports
+        .iter()
+        .filter_map(|port| Some((port.name.as_str(), port.apparent_max?)))
+        .collect();
+    assert_eq!(
+        rated.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["w0:0", "w1:0", "w2:0"]
+    );
+    assert!((rated[1].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    assert!((rated[2].1 - rated[0].1 / 2.0).abs() < 1e-12);
+    let ports = &prep.transformers[0].ports;
+    // The default base is 230²/1000 ohms. Legacy exciting admittance is
+    // across the first leg and contributes to the current being limited.
+    let [g, b] = ports[1].current.voltage[0].1;
+    assert!((g - 1e-5 * 52.9).abs() < 1e-12);
+    assert!((b + 2e-5 * 52.9).abs() < 1e-12);
+    assert_eq!(ports[2].current.voltage, [] as [(usize, [f64; 2]); 0]);
+
+    // BMOPFTools lowers an explicit no_load_shunt as a separate device
+    // connected across the selected winding, outside its terminal rating.
+    for winding in 1..=3 {
+        let mut external = net.clone();
+        let extras = &mut external.transformers_mut()[0].extras;
+        extras.remove("g_no_load");
+        extras.remove("b_no_load");
+        extras.insert(
+            "no_load_shunt".into(),
+            serde_json::json!({"winding":winding, "g":1e-5, "b":-2e-5}),
+        );
+        let prepared = prepare(external);
+        let tx = &prepared.transformers[0];
+        assert!(tx.ports.iter().all(|p| {
+            p.current
+                .voltage
+                .iter()
+                .all(|(_, pair)| *pair == [0.0, 0.0])
+        }));
+        assert!(
+            prepared
+                .shunts
+                .iter()
+                .any(|s| s.identity.ends_with(":core:0"))
+        );
+    }
+}
+
+/// A regulator's series impedance is the sum of its two stated sides on the
+/// source winding current. It does not move with the tap: only the regulated
+/// voltage carries the ratio.
+#[test]
+fn regulator_series_impedance_does_not_move_with_the_tap() {
+    let prepared = |ratio: f64, kind: &str| {
+        let net = parsed(
+            "svr.json",
+            &serde_json::json!({
+                "bus": {
+                    "s": {"terminal_names": ["1", "n"], "perfectly_grounded_terminals": ["n"]},
+                    "r": {"terminal_names": ["1", "n"], "perfectly_grounded_terminals": ["n"]}
+                },
+                "voltage_source": {"src": {"bus": "s", "terminal_map": ["1", "n"],
+                    "v_magnitude": [2400.0, 0.0], "v_angle": [0.0, 0.0]}},
+                "transformer": {"single_phase_autotransformer": {"svr": {
+                    "bus_from": "s", "bus_to": "r",
+                    "terminal_map_from": ["1", "n"], "terminal_map_to": ["1", "n"],
+                    "s_rating": 1_666_000.0,
+                    "r_series_from": 0.001, "x_series_from": 0.002,
+                    "r_series_to": 0.003, "x_series_to": 0.004,
+                    "voltage_ratio": ratio, "voltage_ratio_min": 0.9, "voltage_ratio_max": 1.1,
+                    "regulator_type": kind
+                }}}
+            }),
+        );
+        prepare(net).transformers[0].clone()
+    };
+    for kind in ["A", "B"] {
+        for tap in [0.95, 1.0, 1.05] {
+            let tx = prepared(tap, kind);
+            let drop = &tx.equations[1].current;
+            assert_eq!(drop.len(), 1);
+            assert_eq!(drop[0].0, 0);
+            // (0.004 + j0.006) ohm on the default base of 230²/1000.
+            assert!((drop[0].1[0] + 0.004 / 52.9).abs() < 1e-12);
+            assert!((drop[0].1[1] + 0.006 / 52.9).abs() < 1e-12);
+            assert_eq!(tx.tap_equations[1].current, [] as [(usize, [f64; 2]); 0]);
+            assert!((tx.tap_equations[1].voltage[0].1[0] + 1.0 / tap).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn a_voltage_unbalance_cap_becomes_one_ratio_record() {
+    use powerio_matrix::build_mc_ac_opf_preparation_with_unbalance;
+    let options = McAcOpfAssemblyOptions::default();
+    let mut net = three_phase_source();
+    let plain = McAcOpfInstance::from_network(net.clone()).unwrap();
+    let enabled = build_mc_ac_opf_preparation_with_unbalance(&plain, &options).unwrap();
+    assert!(enabled.unbalance_limits.is_empty());
+    let ordinary = serde_json::to_value(prepare(net.clone())).unwrap();
+    assert!(ordinary.get("unbalance_limits").is_none());
+    assert_eq!(serde_json::to_value(enabled.preparation).unwrap(), ordinary);
+    net.buses_mut()[0]
+        .extras
+        .insert("vuf_max".into(), 0.02.into());
+    let capped = McAcOpfInstance::from_network(net.clone()).unwrap();
+    let err = build_mc_ac_opf_preparation(&capped, &options).unwrap_err();
+    assert!(
+        err.diagnostics()
+            .iter()
+            .any(|d| d.code() == "BUILD.MULTI.PHYSICS_UNSUPPORTED")
+    );
+    assert!(err.to_string().contains("vuf_max"));
+    let prep = build_mc_ac_opf_preparation_with_unbalance(&capped, &options).unwrap();
+    let [limit] = prep.unbalance_limits.as_slice() else {
+        panic!("one record expected");
+    };
+    assert_eq!(limit.identity, "b:sequence:unbalance");
+    assert!((limit.upper - 0.02).abs() < f64::EPSILON);
+    // On the balanced source the positive sequence voltage is the phase a
+    // voltage and the negative sequence voltage vanishes.
+    let measure = |combination: &[(usize, [f64; 2])]| {
+        combination
+            .iter()
+            .map(|&(n, [r, i])| {
+                num_complex::Complex64::new(r, i)
+                    * num_complex::Complex64::new(
+                        prep.preparation.terminals[n].start[0],
+                        prep.preparation.terminals[n].start[1],
+                    )
+            })
+            .sum::<num_complex::Complex64>()
+    };
+    assert!((measure(&limit.positive).norm() - 1.0).abs() < 1e-12);
+    assert!(measure(&limit.negative).norm() < 1e-12);
+    // Superpose a 3% negative sequence on the balanced terminal phasors.
+    // Positive and negative sequence must be distinguishable even when neither vanishes.
+    let mixed = |combination: &[(usize, [f64; 2])]| {
+        combination
+            .iter()
+            .map(|&(n, [r, i])| {
+                let [re, im] = prep.preparation.terminals[n].start;
+                let phase = num_complex::Complex64::new(re, im);
+                num_complex::Complex64::new(r, i) * (phase + 0.03 * phase.conj())
+            })
+            .sum::<num_complex::Complex64>()
+    };
+    let ratio = mixed(&limit.negative).norm() / mixed(&limit.positive).norm();
+    assert!((ratio - 0.03).abs() < 1e-12 && ratio > limit.upper);
+    // The neutral takes no part in either component.
+    assert_eq!(limit.positive.len(), 3);
+    assert_eq!(limit.negative.len(), 3);
+
+    // Unbounded or absent values leave no record; a bad one is refused.
+    for (value, records) in [
+        (serde_json::Value::Null, Some(0)),
+        (serde_json::json!(-0.1), None),
+        (serde_json::json!("two percent"), None),
+        (serde_json::json!(0.0), Some(1)),
+    ] {
+        let mut n = net.clone();
+        n.buses_mut()[0].extras.insert("vuf_max".into(), value);
+        let candidate = McAcOpfInstance::from_network(n).unwrap();
+        assert_eq!(
+            build_mc_ac_opf_preparation(&candidate, &options).is_ok(),
+            records == Some(0)
+        );
+        let built = build_mc_ac_opf_preparation_with_unbalance(&candidate, &options);
+        assert_eq!(built.ok().map(|p| p.unbalance_limits.len()), records);
+    }
+    // A bus without three phases cannot carry the cap.
+    let mut single = network();
+    single.buses_mut()[1]
+        .extras
+        .insert("vuf_max".into(), 0.02.into());
+    assert!(
+        build_mc_ac_opf_preparation_with_unbalance(
+            &McAcOpfInstance::from_network(single).unwrap(),
+            &options
+        )
+        .is_err()
+    );
+    // Deselecting the bus's voltage bounds removes it.
+    let instance = McAcOpfInstance::from_network(net).unwrap();
+    let mut constraints = instance.constraints().clone();
+    constraints.terminal_voltage_bounds = ConstraintSelection::None;
+    let deselected = instance.with_constraints(constraints);
+    build_mc_ac_opf_preparation(&deselected, &options).unwrap();
+    let prep = build_mc_ac_opf_preparation_with_unbalance(&deselected, &options).unwrap();
+    assert!(prep.unbalance_limits.is_empty());
 }

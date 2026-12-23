@@ -116,6 +116,20 @@ pub struct McOpfVoltageLimit {
     /// For sequence limits: (terminal index, complex coefficient) of the measured voltage; empty for ordinary differences.
     pub combination: Vec<(usize, [f64; 2])>,
 }
+/// A cap on the voltage unbalance factor of a three-phase bus: the magnitude
+/// of the negative sequence voltage over that of the positive sequence one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct McOpfUnbalanceLimit {
+    /// Stable diagnostic identity derived from the source limit.
+    pub identity: String,
+    /// (terminal index, complex coefficient) of the negative sequence voltage.
+    pub negative: Vec<(usize, [f64; 2])>,
+    /// (terminal index, complex coefficient) of the positive sequence voltage.
+    pub positive: Vec<(usize, [f64; 2])>,
+    /// Largest ratio of the two magnitudes, dimensionless and nonnegative.
+    pub upper: f64,
+}
 /// Centered angle of `V[first] * conj(V[second])`, in radians.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -503,6 +517,17 @@ pub struct McAcOpfPreparation {
     #[serde(default)]
     pub load_law_projections: Vec<McOpfLoadLawProjection>,
 }
+/// IVR preparation for consumers that enforce the voltage unbalance factor.
+/// Both fields must participate in solving and checking the same instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
+#[must_use]
+pub struct McAcOpfPreparationWithUnbalance {
+    /// Rectangular voltage and current coefficients, including ordinary voltage limits.
+    pub preparation: McAcOpfPreparation,
+    /// Additional selected voltage unbalance factor caps, indexed on the same terminals.
+    pub unbalance_limits: Vec<McOpfUnbalanceLimit>,
+}
 /// One load whose voltage-bounded law was replaced by its nominal law.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -669,6 +694,8 @@ fn unique(family: &str, names: impl Iterator<Item = String>) -> Result<()> {
 /// Initial points, unreferenced islands, floating source neutrals, ideal conductor
 /// cycles/paths between fixed references, and angle windows outside (-pi/2,pi/2)
 /// are unsupported by this profile. This is not a claim of infeasibility.
+/// This entry point rejects selected `vuf_max` caps. Use
+/// [`build_mc_ac_opf_preparation_with_unbalance`] only if the consumer enforces them.
 /// The caller owns expression compilation, differentiation and optimization.
 ///
 /// # Examples
@@ -691,6 +718,35 @@ pub fn build_mc_ac_opf_preparation(
     instance: &McAcOpfInstance,
     bases: &McAcOpfAssemblyOptions,
 ) -> Result<McAcOpfPreparation> {
+    prepare(instance, bases, None)
+}
+
+/// Prepare IVR data for a solver that also enforces each selected BMOPFTools
+/// `vuf_max` limit. Enforce `|V_negative|² ≤ upper² |V_positive|²`, including
+/// zero caps. Both combinations use the returned preparation's terminal axis.
+/// Deselected buses and absent or null caps contribute no row.
+///
+/// # Errors
+/// Returns the same errors as [`build_mc_ac_opf_preparation`] except that
+/// selected unbalance caps are accepted on three-phase buses. Malformed
+/// values or a capped bus without three phase terminals are invalid.
+pub fn build_mc_ac_opf_preparation_with_unbalance(
+    instance: &McAcOpfInstance,
+    bases: &McAcOpfAssemblyOptions,
+) -> Result<McAcOpfPreparationWithUnbalance> {
+    let mut unbalance_limits = Vec::new();
+    let preparation = prepare(instance, bases, Some(&mut unbalance_limits))?;
+    Ok(McAcOpfPreparationWithUnbalance {
+        preparation,
+        unbalance_limits,
+    })
+}
+
+fn prepare(
+    instance: &McAcOpfInstance,
+    bases: &McAcOpfAssemblyOptions,
+    unbalance: Option<&mut Vec<McOpfUnbalanceLimit>>,
+) -> Result<McAcOpfPreparation> {
     let (vb, sb, ib, zb, cost_weight) = validate_profile(instance, bases)?;
     let net = instance.network();
     let (mut terminals, positions) = prepare_terminals(net)?;
@@ -700,7 +756,7 @@ pub fn build_mc_ac_opf_preparation(
     };
     prepare_sources(&ctx, vb, &mut terminals)?;
     validate_selections(instance)?;
-    let voltage_limits = prepare_voltage_limits(&ctx, instance, vb)?;
+    let voltage_limits = prepare_voltage_limits(&ctx, instance, vb, unbalance)?;
     let mut branches = prepare_branches(&ctx, instance, ib, sb, zb)?;
     let mut shunts = prepare_shunts(&ctx, zb)?;
     let mut load_law_projections = Vec::new();
@@ -859,7 +915,7 @@ fn prepare_terminals(net: &MulticonductorNetwork) -> Result<(Vec<McOpfTerminal>,
         extras(
             &bus.id,
             &bus.extras,
-            &["va_diff_min", "va_diff_max", "va_nom"],
+            &["va_diff_min", "va_diff_max", "va_nom", "vuf_max"],
         )?;
         if bus.terminals.is_empty() {
             return Err(invalid(&bus.id, "no terminals"));
@@ -1053,6 +1109,7 @@ fn prepare_voltage_limits(
     ctx: &Context<'_>,
     instance: &McAcOpfInstance,
     vb: f64,
+    mut unbalance: Option<&mut Vec<McOpfUnbalanceLimit>>,
 ) -> Result<Vec<McOpfVoltageLimit>> {
     let net = ctx.net;
     let positions = ctx.positions;
@@ -1086,6 +1143,15 @@ fn prepare_voltage_limits(
             .map(|i| positions[&(bus.id.clone(), bus.terminals[*i].clone())])
             .collect();
         prepare_sequences(bus, &pids, neutral, vb, &mut voltage_limits)?;
+        if let Some(limit) = prepare_unbalance(bus, &pids)? {
+            let limits = unbalance.as_mut().ok_or_else(|| {
+                unsupported(
+                    &bus.id,
+                    "vuf_max requires build_mc_ac_opf_preparation_with_unbalance",
+                )
+            })?;
+            limits.push(limit);
+        }
         let mut add_limits = |family: &str, pairs, lo, hi| {
             push_voltage_limits(&mut voltage_limits, &bus.id, family, pairs, lo, hi, vb)
         };
@@ -1760,6 +1826,61 @@ fn prepare_angles(ctx: &Context<'_>, instance: &McAcOpfInstance) -> Result<Vec<M
     Ok(out)
 }
 
+/// Column `k`: the zero, positive and negative sequence components of a unit
+/// phasor on phase `k`.
+fn sequence_columns() -> [[num_complex::Complex64; 3]; 3] {
+    [0, 1, 2].map(|k| {
+        let mut unit = [num_complex::Complex64::default(); 3];
+        unit[k] = num_complex::Complex64::new(1.0, 0.0);
+        powerio_dist::sequence::calc_sequence_components(
+            unit,
+            powerio_dist::sequence::SequenceRotation::Fortescue,
+        )
+    })
+}
+
+/// The bus's `vuf_max`, a dimensionless cap on the ratio of the negative to
+/// the positive sequence voltage magnitude. BMOPFTools writes it; it is not a
+/// field of the bus model, so it arrives among the uninterpreted ones. Both
+/// components are free of the neutral, since their coefficients sum to zero.
+fn prepare_unbalance(
+    bus: &powerio_dist::DistBus,
+    pids: &[usize],
+) -> Result<Option<McOpfUnbalanceLimit>> {
+    let Some(value) = bus.extras.get("vuf_max") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(upper) = value.as_f64().filter(|u| !u.is_nan() && *u >= 0.0) else {
+        return Err(invalid(&bus.id, "vuf_max must be a nonnegative number"));
+    };
+    if upper == f64::INFINITY {
+        return Ok(None);
+    }
+    if pids.len() != 3 {
+        return Err(invalid(
+            &bus.id,
+            "sequence bounds require exactly three phases",
+        ));
+    }
+    let columns = sequence_columns();
+    let component = |sequence: usize| {
+        columns
+            .iter()
+            .zip(pids)
+            .map(|(column, &id)| (id, [column[sequence].re, column[sequence].im]))
+            .collect()
+    };
+    Ok(Some(McOpfUnbalanceLimit {
+        identity: format!("{}:sequence:unbalance", bus.id),
+        negative: component(2),
+        positive: component(1),
+        upper,
+    }))
+}
+
 fn prepare_sequences(
     bus: &powerio_dist::DistBus,
     pids: &[usize],
@@ -1777,16 +1898,7 @@ fn prepare_sequences(
                 "sequence bounds require exactly three phases",
             ));
         }
-        // Column `k` of the sequence transform: the zero, positive and
-        // negative components of a unit phasor on phase `k`.
-        let columns = [0, 1, 2].map(|k| {
-            let mut unit = [num_complex::Complex64::default(); 3];
-            unit[k] = num_complex::Complex64::new(1.0, 0.0);
-            powerio_dist::sequence::calc_sequence_components(
-                unit,
-                powerio_dist::sequence::SequenceRotation::Fortescue,
-            )
-        });
+        let columns = sequence_columns();
         for (name, sequence, lower, upper) in [
             ("positive", 1, bus.vpos_min, bus.vpos_max),
             ("negative", 2, None, bus.vneg_max),

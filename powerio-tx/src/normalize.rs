@@ -19,9 +19,8 @@ use crate::islands::{
 };
 use crate::merge::{BusMerge, BusMergeRule};
 use crate::network::{
-    BalancedNetwork, BalancedNetworkTables, Branch, Bus, BusId, BusType, GEN_EXTRA_KEYS, GenCost,
-    Generator, Hvdc, Load, LoadVoltageModel, Shunt, SourceFormat, StaticVarCompensator, Storage,
-    Switch, Transformer3W, TransformerControl, TransformerControlMode,
+    BalancedNetwork, BalancedNetworkTables, Branch, Bus, BusId, BusType, GenCost, Generator, Hvdc,
+    Load, Shunt, SourceFormat, StaticVarCompensator, Storage, Switch, Transformer3W,
 };
 use crate::{Error, Result};
 
@@ -33,39 +32,8 @@ pub(crate) const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
 /// source back into the neutral degree model.
 pub(crate) const RAD_TO_DEG: f64 = 180.0 / std::f64::consts::PI;
 
-fn norm_transformer_control(
-    control: &mut TransformerControl,
-    base_mva: f64,
-    map: &HashMap<BusId, BusId>,
-) {
-    control.controlled_bus = control
-        .controlled_bus
-        .and_then(|controlled_bus| remap(map, controlled_bus));
-    // Siemens defines RMA/RMI as phase shift angles only for |COD| 3 and 5.
-    // The values are unused for |COD| 0 and 4, so Fixed and DcLineQuantity
-    // retain their source values instead of assigning units they do not have.
-    if matches!(
-        control.mode,
-        TransformerControlMode::ActiveFlow | TransformerControlMode::AsymmetricActiveFlow
-    ) {
-        control.tap_min *= DEG_TO_RAD;
-        control.tap_max *= DEG_TO_RAD;
-    }
-    // Siemens defines VMA/VMI as Mvar for |COD| 2 and MW for |COD| 3 and 5.
-    // They are unused for |COD| 0 and 4.
-    if matches!(
-        control.mode,
-        TransformerControlMode::ReactiveFlow
-            | TransformerControlMode::ActiveFlow
-            | TransformerControlMode::AsymmetricActiveFlow
-    ) {
-        control.band_min /= base_mva;
-        control.band_max /= base_mva;
-    }
-    if let Some(angle) = &mut control.winding_connection_angle {
-        *angle *= DEG_TO_RAD;
-    }
-}
+mod units;
+use units::UnitChange;
 
 /// The gen capability columns that are per-unitized (the ramp rates). The PQ-curve
 /// points (`pc1`/`pc2`/`qc*`) and `apf` stay raw, exactly as PowerModels'
@@ -375,7 +343,7 @@ fn remap(map: &HashMap<BusId, BusId>, id: BusId) -> Option<BusId> {
 
 fn norm_loads(
     loads: &[Load],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<Load>, Vec<Option<usize>>) {
     loads
@@ -383,66 +351,17 @@ fn norm_loads(
         .enumerate()
         .filter(|(_, l)| l.in_service)
         .filter_map(|(row, l)| {
-            Some((
-                Load {
-                    bus: remap(map, l.bus)?,
-                    p: l.p / base,
-                    q: l.q / base,
-                    voltage_model: l
-                        .voltage_model
-                        .as_ref()
-                        .map(|m| norm_load_voltage_model(m, base)),
-                    ..l.clone()
-                },
-                Some(row),
-            ))
+            let mut load = l.clone();
+            load.bus = remap(map, l.bus)?;
+            units.load(&mut load);
+            Some((load, Some(row)))
         })
         .unzip()
 }
 
-fn norm_load_voltage_model(model: &LoadVoltageModel, base: f64) -> LoadVoltageModel {
-    match model {
-        LoadVoltageModel::ConstantPower => LoadVoltageModel::ConstantPower,
-        LoadVoltageModel::Zip {
-            p_constant_power,
-            q_constant_power,
-            p_constant_current,
-            q_constant_current,
-            p_constant_impedance,
-            q_constant_impedance,
-            v_nom,
-            load_type,
-            scaling,
-        } => LoadVoltageModel::Zip {
-            p_constant_power: p_constant_power / base,
-            q_constant_power: q_constant_power / base,
-            p_constant_current: p_constant_current / base,
-            q_constant_current: q_constant_current / base,
-            p_constant_impedance: p_constant_impedance / base,
-            q_constant_impedance: q_constant_impedance / base,
-            v_nom: *v_nom,
-            load_type: *load_type,
-            scaling: *scaling,
-        },
-        LoadVoltageModel::Exponential {
-            p,
-            q,
-            v_nom,
-            gamma_p,
-            gamma_q,
-        } => LoadVoltageModel::Exponential {
-            p: p / base,
-            q: q / base,
-            v_nom: *v_nom,
-            gamma_p: *gamma_p,
-            gamma_q: *gamma_q,
-        },
-    }
-}
-
 fn norm_shunts(
     shunts: &[Shunt],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<Shunt>, Vec<Option<usize>>) {
     shunts
@@ -452,17 +371,10 @@ fn norm_shunts(
         .filter_map(|(row, s)| {
             let mut shunt = s.clone();
             shunt.bus = remap(map, s.bus)?;
-            shunt.g = s.g / base;
-            shunt.b = s.b / base;
-            // Remap the switched-shunt control bus and drop it if its target was
-            // filtered out, so the normalized network has no dangling reference.
             if let Some(c) = &mut shunt.control {
                 c.control_bus = c.control_bus.and_then(|b| remap(map, b));
-                for block in &mut c.blocks {
-                    block.g /= base;
-                    block.b /= base;
-                }
             }
+            units.shunt(&mut shunt);
             Some((shunt, Some(row)))
         })
         .unzip()
@@ -470,7 +382,7 @@ fn norm_shunts(
 
 fn norm_static_var_compensators(
     compensators: &[StaticVarCompensator],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<StaticVarCompensator>, Vec<Option<usize>>) {
     compensators
@@ -480,8 +392,7 @@ fn norm_static_var_compensators(
         .filter_map(|(row, svc)| {
             let mut normalized = svc.clone();
             normalized.bus = remap(map, svc.bus)?;
-            normalized.p = svc.p / base;
-            normalized.q = svc.q / base;
+            units.compensator(&mut normalized);
             Some((normalized, Some(row)))
         })
         .unzip()
@@ -489,7 +400,7 @@ fn norm_static_var_compensators(
 
 fn norm_branches(
     branches: &[Branch],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> Result<(Vec<Branch>, Vec<Option<usize>>)> {
     branches
@@ -505,27 +416,13 @@ fn norm_branches(
                 };
                 branch.from = from;
                 branch.to = to;
-                branch.rate_a = crate::thermal_limit::scaled(br.rate_a, 1.0 / base)?;
-                branch.rate_b = crate::thermal_limit::scaled(br.rate_b, 1.0 / base)?;
-                branch.rate_c = crate::thermal_limit::scaled(br.rate_c, 1.0 / base)?;
-                for set in &mut branch.rating_sets {
-                    set.rate_mva = crate::thermal_limit::scaled(set.rate_mva, 1.0 / base)?;
-                }
                 branch.tap = br.calc_effective_tap();
-                branch.shift = br.shift * DEG_TO_RAD;
-                branch.angmin = br.angmin * DEG_TO_RAD;
-                branch.angmax = br.angmax * DEG_TO_RAD;
-                if let Some(s) = &mut branch.solution {
-                    s.pf /= base;
-                    s.qf /= base;
-                    s.pt /= base;
-                    s.qt /= base;
-                }
+                units.branch(&mut branch)?;
                 // Remap the regulated-bus reference through the id map and drop it
                 // if its target was filtered out (out of service / isolated), so the
                 // normalized network has no dangling control reference.
                 if let Some(c) = &mut branch.control {
-                    norm_transformer_control(c, base, map);
+                    c.controlled_bus = c.controlled_bus.and_then(|bus| remap(map, bus));
                 }
                 branches.push(branch);
                 rows.push(Some(row));
@@ -730,7 +627,7 @@ pub fn correct_angle_difference_bounds_with_pad(
 
 fn norm_gens(
     gens: &[Generator],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<Generator>, Vec<Option<usize>>) {
     gens.iter()
@@ -739,23 +636,7 @@ fn norm_gens(
         .filter_map(|(row, g)| {
             let mut generator = g.clone();
             generator.bus = remap(map, g.bus)?;
-            generator.pg = g.pg / base;
-            generator.qg = g.qg / base;
-            generator.pmax = g.pmax / base;
-            generator.pmin = g.pmin / base;
-            generator.qmax = g.qmax / base;
-            generator.qmin = g.qmin / base;
-            if let Some(c) = &mut generator.cost {
-                scale_coeffs_to_pu(&mut c.coeffs, c.ncost, c.model, base);
-            }
-            // `GenCaps` is indexed by `GEN_EXTRA_KEYS`, so the two zip exactly.
-            for (cap, key) in generator.caps.iter_mut().zip(GEN_EXTRA_KEYS) {
-                if GEN_PU_KEYS.contains(&key)
-                    && let Some(v) = cap
-                {
-                    *v /= base;
-                }
-            }
+            units.generator(&mut generator);
             // Remap the regulated bus through the same id map; drop it if its
             // target was filtered out so the normalized form stays consistent.
             generator.regulated_bus = g.regulated_bus.and_then(|b| remap(map, b));
@@ -766,23 +647,17 @@ fn norm_gens(
 
 fn norm_switches(
     switches: &[Switch],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<Switch>, Vec<Option<usize>>) {
     switches
         .iter()
         .enumerate()
         .filter_map(|(row, s)| {
-            let switch = Switch {
-                from: remap(map, s.from)?,
-                to: remap(map, s.to)?,
-                thermal_rating: s.thermal_rating.map(|v| v / base),
-                pf: s.pf.map(|v| v / base),
-                qf: s.qf.map(|v| v / base),
-                pt: s.pt.map(|v| v / base),
-                qt: s.qt.map(|v| v / base),
-                ..s.clone()
-            };
+            let mut switch = s.clone();
+            switch.from = remap(map, s.from)?;
+            switch.to = remap(map, s.to)?;
+            units.switch(&mut switch);
             Some((switch, Some(row)))
         })
         .unzip()
@@ -790,7 +665,7 @@ fn norm_switches(
 
 fn norm_storage(
     storage: &[Storage],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<Storage>, Vec<Option<usize>>) {
     storage
@@ -798,21 +673,9 @@ fn norm_storage(
         .enumerate()
         .filter(|(_, s)| s.in_service)
         .filter_map(|(row, s)| {
-            // ps/qs stay raw (PowerModels' make_per_unit! leaves the dispatch
-            // setpoint alone); the energy, ratings, limits, and losses scale.
-            let unit = Storage {
-                bus: remap(map, s.bus)?,
-                energy: s.energy / base,
-                energy_rating: s.energy_rating / base,
-                charge_rating: s.charge_rating / base,
-                discharge_rating: s.discharge_rating / base,
-                thermal_rating: s.thermal_rating / base,
-                qmin: s.qmin / base,
-                qmax: s.qmax / base,
-                p_loss: s.p_loss / base,
-                q_loss: s.q_loss / base,
-                ..s.clone()
-            };
+            let mut unit = s.clone();
+            unit.bus = remap(map, s.bus)?;
+            units.storage(&mut unit);
             Some((unit, Some(row)))
         })
         .unzip()
@@ -820,31 +683,17 @@ fn norm_storage(
 
 fn norm_hvdc(
     hvdc: &[Hvdc],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
 ) -> (Vec<Hvdc>, Vec<Option<usize>>) {
     hvdc.iter()
         .enumerate()
         .filter(|(_, d)| d.in_service)
         .filter_map(|(row, d)| {
-            // No sign flip: the writer's Pt/Qf/Qt negation is a PowerModels output
-            // convention, not part of per-unit normalization. The aggregate
-            // pmin/pmax stay raw, matching make_per_unit!.
             let mut link = d.clone();
             link.from = remap(map, d.from)?;
             link.to = remap(map, d.to)?;
-            link.pf = d.pf / base;
-            link.pt = d.pt / base;
-            link.qf = d.qf / base;
-            link.qt = d.qt / base;
-            link.qminf = d.qminf / base;
-            link.qmaxf = d.qmaxf / base;
-            link.qmint = d.qmint / base;
-            link.qmaxt = d.qmaxt / base;
-            link.loss0 = d.loss0 / base;
-            if let Some(c) = &mut link.cost {
-                scale_coeffs_to_pu(&mut c.coeffs, c.ncost, c.model, base);
-            }
+            units.hvdc(&mut link);
             Some((link, Some(row)))
         })
         .unzip()
@@ -852,7 +701,7 @@ fn norm_hvdc(
 
 fn norm_transformers_3w(
     xfmrs: &[Transformer3W],
-    base: f64,
+    units: UnitChange,
     map: &HashMap<BusId, BusId>,
     warnings: &mut crate::diagnostics::Diagnostics,
 ) -> Result<(Vec<Transformer3W>, Vec<Option<usize>>)> {
@@ -889,29 +738,14 @@ fn norm_transformers_3w(
                 if live.iter().filter(|&&on| on).count() < 2 {
                     return Ok((transformers, rows));
                 }
-                let mut windings = t.windings.clone();
-                for w in &mut windings {
+                let mut transformer = t.clone();
+                for w in &mut transformer.windings {
                     w.bus = remap(map, w.bus).unwrap_or(kept_bus);
-                    if let Some(control) = &mut w.control {
-                        norm_transformer_control(control, base, map);
+                    if let Some(c) = &mut w.control {
+                        c.controlled_bus = c.controlled_bus.and_then(|bus| remap(map, bus));
                     }
-                    w.shift *= DEG_TO_RAD;
-                    w.rate_a = crate::thermal_limit::scaled(w.rate_a, 1.0 / base)?;
-                    w.rate_b = crate::thermal_limit::scaled(w.rate_b, 1.0 / base)?;
-                    w.rate_c = crate::thermal_limit::scaled(w.rate_c, 1.0 / base)?;
                 }
-                let mut transformer = Transformer3W {
-                    windings,
-                    star_va: t.star_va * DEG_TO_RAD,
-                    ..t.clone()
-                };
-                for winding in 0..3 {
-                    let mut sets = t.winding_rating_sets(winding);
-                    for set in &mut sets {
-                        set.rate_mva = crate::thermal_limit::scaled(set.rate_mva, 1.0 / base)?;
-                    }
-                    transformer.set_winding_rating_sets(winding, sets);
-                }
+                units.transformer(&mut transformer)?;
                 if live != t.winding_in_service() {
                     transformer.set_winding_in_service(live);
                     taken_out.push(row);
@@ -1163,10 +997,11 @@ impl BalancedNetwork {
     ///   [`NormalizeSettings::island_references`] applies that rule per island
     ///   instead.
     ///
-    /// This is a derived product, not a source for write-back: `source` is dropped
-    /// and `source_format` is [`SourceFormat::Normalized`], so writing it serializes
-    /// the per-unit/radian model instead of echoing the raw bytes, and a consumer
-    /// can tell it apart from a raw in-memory network.
+    /// The derived network uses [`SourceFormat::Normalized`] and drops the
+    /// original bytes. PowerIO IR keeps its per-unit values and radians.
+    /// Fresh exchange writers convert the surviving rows to the target's
+    /// units. Normalization can remove equipment, so keep the original
+    /// module for exact source replay.
     ///
     /// Scope is the universal canonicalization only. It does not synthesize a
     /// missing `rate_a` or restrict the gen-cost model — those are solver
@@ -1379,6 +1214,7 @@ impl BalancedNetwork {
         validate_normalize_options(options)?;
         self.check_base_mva()?;
         let base = self.base_mva();
+        let units = UnitChange::normalizing(self);
         let mut warnings = crate::diagnostics::Diagnostics::new();
 
         // Per island references: an island no in-service generator supplies
@@ -1406,26 +1242,25 @@ impl BalancedNetwork {
                 continue;
             }
             id_map.insert(b.id, b.id);
-            buses.push(Bus {
-                va: b.va * DEG_TO_RAD,
-                ..b.clone()
-            });
+            let mut bus = b.clone();
+            units.angle(&mut bus.va);
+            buses.push(bus);
             bus_rows.push(Some(row));
         }
-        let (loads, load_rows) = norm_loads(self.loads(), base, &id_map);
-        let (shunts, shunt_rows) = norm_shunts(self.shunts(), base, &id_map);
+        let (loads, load_rows) = norm_loads(self.loads(), units, &id_map);
+        let (shunts, shunt_rows) = norm_shunts(self.shunts(), units, &id_map);
         let (static_var_compensators, static_var_compensator_rows) =
-            norm_static_var_compensators(self.static_var_compensators(), base, &id_map);
-        let (mut branches, branch_rows) = norm_branches(self.branches(), base, &id_map)?;
+            norm_static_var_compensators(self.static_var_compensators(), units, &id_map);
+        let (mut branches, branch_rows) = norm_branches(self.branches(), units, &id_map)?;
         if options.clamp_angle_bounds {
             clamp_angle_bounds(&mut branches, options.angle_bound_pad, &mut warnings);
         }
-        let (switches, switch_rows) = norm_switches(self.switches(), base, &id_map);
-        let (generators, generator_rows) = norm_gens(self.generators(), base, &id_map);
-        let (storage, storage_rows) = norm_storage(self.storage(), base, &id_map);
-        let (hvdc, hvdc_rows) = norm_hvdc(self.hvdc(), base, &id_map);
+        let (switches, switch_rows) = norm_switches(self.switches(), units, &id_map);
+        let (generators, generator_rows) = norm_gens(self.generators(), units, &id_map);
+        let (storage, storage_rows) = norm_storage(self.storage(), units, &id_map);
+        let (hvdc, hvdc_rows) = norm_hvdc(self.hvdc(), units, &id_map);
         let (transformers_3w, transformer_3w_rows) =
-            norm_transformers_3w(self.transformers_3w(), base, &id_map, &mut warnings)?;
+            norm_transformers_3w(self.transformers_3w(), units, &id_map, &mut warnings)?;
         let source_rows = NormalizeSourceRows {
             buses: bus_rows,
             loads: load_rows,
@@ -1482,6 +1317,7 @@ impl BalancedNetwork {
             solver: None,
             source_format: SourceFormat::Normalized,
         });
+        net.preserve_current_units(self.source_format());
         // Project source topology after all electrical filters have run, including
         // unsupplied islands, isolated buses, and out-of-service equipment.
         crate::operations::filter_connectivity(self, &mut net);
@@ -1620,11 +1456,11 @@ mod tests {
 
     #[test]
     fn transformer_control_normalization_follows_psse_field_units_for_every_mode() {
+        use crate::network::{TransformerControl, TransformerControlMode};
         // Siemens PSS/E 35.4.1 defines RMA/RMI as ratios for |COD| 1/2,
         // degrees for |COD| 3/5, and unused for |COD| 0/4. VMA/VMI are p.u.
         // voltage for |COD| 1, Mvar for |COD| 2, MW for |COD| 3/5, and unused
         // for |COD| 0/4. Preserve unused values rather than inventing units.
-        let map = HashMap::from([(BusId(7), BusId(7))]);
         let cases = [
             (TransformerControlMode::Fixed, false, false),
             (TransformerControlMode::Voltage, false, false),
@@ -1644,7 +1480,7 @@ mod tests {
             control.winding_connection_angle =
                 (mode == TransformerControlMode::AsymmetricActiveFlow).then_some(30.0);
 
-            norm_transformer_control(&mut control, 100.0, &map);
+            UnitChange::ToPerUnit(100.0).control(&mut control);
 
             let tap_scale = if angle_limits { DEG_TO_RAD } else { 1.0 };
             let band_scale = if power_band { 0.01 } else { 1.0 };

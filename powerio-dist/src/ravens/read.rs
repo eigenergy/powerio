@@ -2522,6 +2522,7 @@ impl Mapper<'_> {
                     .get("TransformerEndInfo.connectionKind")
                     .and_then(Value::as_str)
                     .map_or("Y", kind_suffix);
+                let independent = conn == "I";
                 let conn =
                     match conn {
                         "D" | "A" => DistWindingConn::Delta,
@@ -2557,9 +2558,9 @@ impl Mapper<'_> {
                     .iter()
                     .filter(|t| !crate::cim::is_wire_neutral(t))
                     .count();
-                // A delta end on two conductors is one phase to phase
-                // winding (an open delta tank's `AB`), not two phases.
-                let end_phases = if conn == DistWindingConn::Delta && hot == 2 {
+                // A two-conductor delta or independent end spans one
+                // phase-to-phase coil, including a split-phase primary.
+                let end_phases = if (independent || conn == DistWindingConn::Delta) && hot == 2 {
                     1
                 } else {
                     hot

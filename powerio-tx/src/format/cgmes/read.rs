@@ -2163,27 +2163,15 @@ fn build(
     let switches = read_switches(&mut mapper)?;
     read_equivalent_injections(&mut mapper, &mut loads, &mut generators)?;
 
-    // Reference bus: the island's angle reference, else the best candidate
-    // (lowest referencePriority, then an external injection, then the
-    // largest machine).
-    let mut reference: Option<BusId> = None;
+    // Retain every stated angle reference. The first island in the SV
+    // document says nothing about the reference on another AC component.
     for island in store.of_class("TopologicalIsland") {
         if let Some(bus) = store
             .refv(island, "TopologicalIsland.AngleRefTopologicalNode")
             .and_then(|tn| mapper.bus_of_topological_node(tn))
         {
-            reference = Some(bus);
-            break;
+            buses[bus.0 - 1].kind = BusType::Ref;
         }
-    }
-    let reference = reference.or(ref_candidates);
-    match reference {
-        Some(id) => buses[id.0 - 1].kind = BusType::Ref,
-        None => mapper.warnings.push(
-            "no angle reference in the set (no TopologicalIsland, reference \
-             priority, or external injection); matrix consumers will report \
-             the missing slack",
-        ),
     }
     for generator in &generators {
         let bus = &mut buses[generator.bus.0 - 1];
@@ -2229,6 +2217,7 @@ fn build(
     *net.source_format_mut() = SourceFormat::Cgmes;
     net.assign_missing_component_ids();
     net.check_references(FMT)?;
+    complete_angle_references(&mut net, &ref_candidates, mapper.warnings);
     warn_unmapped(store, mapper.warnings);
     Ok(net)
 }
@@ -5042,14 +5031,83 @@ fn generating_unit_energy_source(store: &Store, unit: &str) -> GeneratorEnergySo
     }
 }
 
+/// One entry per generator returned by `read_machines`, before equivalent
+/// injections are appended. Those injections cannot supply a reference.
+enum ReferenceCandidate {
+    Machine { priority: Option<f64> },
+    External,
+}
+
+fn complete_angle_references(
+    net: &mut BalancedNetwork,
+    candidates: &[ReferenceCandidate],
+    warnings: &mut CgmesDiagnostics,
+) {
+    for island in net.calc_islands().islands {
+        if !island.references.is_empty() {
+            if island.references.len() > 1 {
+                warnings.push_as(&codes::READ_CGMES_VALUE_APPROXIMATED, format!(
+                    "AC island at bus {} contains {} stated angle references; keeping all of them",
+                    island.buses[0], island.references.len()
+                ));
+            }
+            continue;
+        }
+        // Only generators in service on this component participate. A tie
+        // in the same category keeps the first source record.
+        let mut best = None;
+        let mut external = None;
+        let mut largest = None;
+        for index in island.generators {
+            let generator = &net.generators()[index];
+            match candidates.get(index) {
+                Some(ReferenceCandidate::Machine { priority }) => {
+                    if let Some(priority) = *priority
+                        && priority > 0.0
+                        && best.is_none_or(|(p, _)| priority < p)
+                    {
+                        best = Some((priority, generator.bus));
+                    }
+                    if largest.is_none_or(|(s, _)| generator.mbase > s) {
+                        largest = Some((generator.mbase, generator.bus));
+                    }
+                }
+                Some(ReferenceCandidate::External) => {
+                    external.get_or_insert(generator.bus);
+                }
+                None => {}
+            }
+        }
+        let choice = best
+            .map(|(_, bus)| bus)
+            .or(external)
+            .or(largest.map(|(_, bus)| bus));
+        if let Some(id) = choice {
+            // The CGMES mapper assigns contiguous, one-based bus identifiers.
+            net.buses_mut()[id.0 - 1].kind = BusType::Ref;
+            warnings.push_as(&codes::READ_CGMES_VALUE_DEFAULTED, format!(
+                "AC island at bus {} has no stated angle reference; using bus {id} from in-service equipment",
+                island.buses[0]
+            ));
+        } else {
+            warnings.push(format!(
+                "AC island at bus {} has no angle reference or eligible in-service machine or external injection",
+                island.buses[0]
+            ));
+        }
+    }
+}
+
 fn read_machines(
     mapper: &mut Mapper<'_>,
-) -> Result<(Vec<Generator>, Option<BusId>, Vec<EquipmentReactiveLimits>)> {
+) -> Result<(
+    Vec<Generator>,
+    Vec<ReferenceCandidate>,
+    Vec<EquipmentReactiveLimits>,
+)> {
     let mut generators = Vec::new();
     let mut equipment_reactive_limits = Vec::new();
-    let mut best: Option<(f64, BusId)> = None;
-    let mut external: Option<BusId> = None;
-    let mut largest: Option<(f64, BusId)> = None;
+    let mut candidates = Vec::new();
     for id in mapper.store.of_class("SynchronousMachine") {
         let Some(bus) = mapper.bus_of_equipment_terminal(id, 0) else {
             mapper.warnings.push(format!(
@@ -5096,15 +5154,9 @@ fn read_machines(
             generator.active_power_control = generating_unit_active_power_control(store, unit)?;
         }
         apply_regulation(mapper, id, &mut generator)?;
-        if let Some(priority) = mapper.store.f(id, "SynchronousMachine.referencePriority")?
-            && priority > 0.0
-            && best.is_none_or(|(p0, _)| priority < p0)
-        {
-            best = Some((priority, bus));
-        }
-        if largest.is_none_or(|(s, _)| generator.mbase > s) {
-            largest = Some((generator.mbase, bus));
-        }
+        candidates.push(ReferenceCandidate::Machine {
+            priority: mapper.store.f(id, "SynchronousMachine.referencePriority")?,
+        });
         generators.push(generator);
     }
     for id in mapper.store.of_class("ExternalNetworkInjection") {
@@ -5129,16 +5181,10 @@ fn read_machines(
         generator.in_service = mapper.in_service(id)?;
         generator.uid = Some(id.to_string());
         apply_regulation(mapper, id, &mut generator)?;
-        if external.is_none() {
-            external = Some(bus);
-        }
+        candidates.push(ReferenceCandidate::External);
         generators.push(generator);
     }
-    let reference = best
-        .map(|(_, bus)| bus)
-        .or(external)
-        .or(largest.map(|(_, b)| b));
-    Ok((generators, reference, equipment_reactive_limits))
+    Ok((generators, candidates, equipment_reactive_limits))
 }
 
 /// Voltage-mode `RegulatingControl` → `vg` (target over the regulated node's

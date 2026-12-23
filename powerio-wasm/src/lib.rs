@@ -286,6 +286,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hvdc_terminal_powers_follow_the_native_target_convention() {
+        let name = "terminal_powers.m";
+        let mut converter = Conversion::new(name.to_owned());
+        converter.add_file(
+            name.to_owned(),
+            include_bytes!("../../tests/data/hvdc/terminal_powers.m"),
+        );
+        let info: Value =
+            serde_json::from_str(&converter.inspect(Some(name.to_owned()), None)).unwrap();
+        assert_eq!(info["format"], "matpower");
+        let result: Value =
+            serde_json::from_str(&converter.emit("powermodels-json", "output".into())).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let doc: Value = serde_json::from_slice(&converter.take_artifact(0)).unwrap();
+        let line = &doc["dcline"]["1"];
+        assert_eq!(doc["per_unit"], true);
+        assert_eq!(line["f_bus"], 30);
+        assert_eq!(line["t_bus"], 4);
+        for (key, want) in [("pf", -0.97), ("pt", 1.), ("qf", 0.11), ("qt", -0.06)] {
+            assert!((line[key].as_f64().unwrap() - want).abs() < 1e-12, "{key}");
+        }
+        assert_eq!(doc["dcline"]["3"]["br_status"], 0);
+    }
+
+    #[test]
     fn explicit_reader_profiles_report_their_family_without_enabling_sincal_writing() {
         let mut connection = rusqlite::Connection::open_in_memory().unwrap();
         connection

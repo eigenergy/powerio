@@ -1000,6 +1000,10 @@ impl Writer {
                     .set("tm_lb", per_winding("tm_lb", w))
                     .set("tm_ub", per_winding("tm_ub", w))
                     .set("tm_step", per_winding("tm_step", w))
+                    // PMD's transformer passthrough copies each engineering
+                    // sm_nom without rebasing it. sm_ub is the distinct
+                    // per-unit emergency bound.
+                    .set("sm_nom", num(kw(winding.s_rating, &self.settings)))
                     .set("sm_ub", num(sm_ub))
                     .set("cm_ub", Value::Null)
                     .set("status", json!(status));

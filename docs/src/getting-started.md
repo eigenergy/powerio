@@ -17,7 +17,7 @@ SQLite, which a `wasm32-unknown-unknown` build needs a C compiler with a
 WebAssembly backend for. A browser build that never reads SINCAL leaves it out:
 
 ```toml
-powerio = { version = "0.11", default-features = false, features = ["matrix"] }
+powerio = { version = "0.12", default-features = false, features = ["matrix"] }
 ```
 
 Such a build lists no SINCAL format and refuses a SINCAL source or target with
@@ -53,71 +53,81 @@ cargo build -p powerio-capi --release --features gridfm
 # or powerio_capi.dll (Windows); header powerio-capi/include/powerio.h
 ```
 
-## Parse, inspect, emit
+## Run a two-bus conversion in Python
 
-Download [case9.m](https://github.com/eigenergy/powerio/blob/main/tests/data/case9.m)
-to your working directory for these examples. In a repository checkout, the
-same file is `tests/data/case9.m`; pass that path when running from the root.
+With the base Python package installed, paste this into a Python session.
+It compares retained MATPOWER input byte for byte, writes PowerModels JSON
+and reads the converted network. The last line prints `2 buses`.
 
-Rust. The example is a complete program; it imports only `parse`, `emit`, and
-the `PioValue` enum, and `?` hands any failure to `main`.
+{{#include ../../README.md:quickstart}}
 
-```rust,ignore
-use powerio::{PioValue, emit, parse};
+## Convert the nine-bus example
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let module = parse("case9.m")?;
-    let PioValue::BalancedNetwork(network) = module.value() else {
-        panic!("expected a balanced network");
-    };
-    println!("{} buses", network.buses().len());
-    for finding in module.diagnostics() {
-        eprintln!("{}: {}", finding.code(), finding.message());
-    }
-    emit(&module, "matpower", "copy.m")?;      // the source bytes, unchanged
-    let result = emit(&module, "psse", "case9.raw")?;
-    for finding in result.diagnostics() {
-        eprintln!("{}", finding.code());       // what PSS/E cannot carry
-    }
-    Ok(())
-}
+Run any one of the following examples in a fresh directory. Start with
+the [MATPOWER case](https://github.com/eigenergy/powerio/blob/main/tests/data/case9.m)
+from the repository or fetch it with this command.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/eigenergy/powerio/main/tests/data/case9.m -o case9.m
 ```
 
-Python:
+The [format catalog](format-catalog.md) lists alternative input and output
+profiles. Each example below uses PSS/E RAW revision 33 as its target.
 
-```python
-import powerio
+### Rust
 
-module = powerio.parse("case9.m")
-network = module.value                       # BalancedNetwork
-for finding in module.diagnostics:
-    print(finding.code, finding.message)
-powerio.emit(module, "matpower", "copy.m")   # the source bytes, unchanged
-result = powerio.emit(module, "psse")        # text in memory
-result.text
-result.diagnostics
-```
+Place this program in `src/main.rs` in a Cargo project with the `powerio`
+dependency. Run `cargo run` from the directory containing `case9.m`.
 
-Julia:
+{{#include ../../README.md:case9-rust}}
 
-```julia
-using PowerIO
+### Python
 
-module_ = parse("case9.m")
-net = module_.value                          # BalancedNetwork
-length(net.buses)                            # 9
-module_.diagnostics
-emit(module_, "matpower", "copy.m")          # the source bytes, unchanged
-result = emit(module_, "psse")               # text in memory
-result.diagnostics
-```
+{{#include ../../README.md:case9-python}}
 
-Command line:
+### Julia
+
+{{#include ../../README.md:case9-julia}}
+
+### Command line
 
 ```sh
 powerio convert case9.m --to psse -o case9.raw   # findings on stderr
 powerio summary case9.m                          # counts, bases, and findings as JSON
 ```
+
+## Edit a load and write a fresh MATPOWER file
+
+Call `value_mut()` before changing the network. It discards the retained
+bytes and the old source map. This example changes the load at bus 5 in
+`case9.m` from 90 MW to 107 MW.
+
+```rust,ignore
+use powerio::{BusId, PioValue, emit, parse};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut module = parse("case9.m")?;
+    let PioValue::BalancedNetwork(net) = module.value_mut() else {
+        return Err("expected a balanced network".into());
+    };
+    let load = net.loads_mut().iter_mut()
+        .find(|load| load.bus == BusId(5))
+        .ok_or("missing load at bus 5")?;
+    load.p = 107.0;
+    emit(&module, "matpower", "edited.m")?;
+    Ok(())
+}
+```
+
+Use `stage_edit()` to try changes and commit them together with a history
+entry. Dropping the candidate leaves the original module and replay intact.
+For a transformation that produces a new value, `derive_value` and
+`try_derive_value` record the operation and discard stale source bytes.
+
+Reserve `map_value` and `try_map_value` for a change of representation,
+such as wrapping an unchanged network in `PioValue`. They keep the source
+bytes. Editing the load inside either closure can leave the output at
+90 MW even when the in-memory load reads 107 MW.
 
 ## Keep a module for later
 

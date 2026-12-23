@@ -1713,7 +1713,10 @@ typedef struct {
 } PioTransformerControlView;
 
 /**
- * One balanced branch or two winding transformer.
+ * One balanced branch or two-winding transformer.
+ * The three current ratings keep their source units. IIDM uses amperes.
+ * PowerModels uses per unit when per_unit is true and equivalent MVA
+ * at nominal voltage otherwise. The rate fields are separate MVA limits.
  */
 typedef struct {
     PioStringView component_id;
@@ -1823,7 +1826,8 @@ typedef struct {
 } PioGeneratorCapabilityView;
 
 /**
- * One balanced storage element.
+ * One balanced storage element. The current_rating field keeps source units.
+ * For PowerModels, use the input per_unit flag as for PioBalancedBranchView.
  */
 typedef struct {
     PioStringView component_id;
@@ -1852,7 +1856,9 @@ typedef struct {
 } PioBalancedStorageView;
 
 /**
- * One balanced transmission switch.
+ * One balanced transmission switch. The current_rating_a field keeps source
+ * units. Check the input basis as for PioBalancedBranchView before treating
+ * the number as amperes.
  */
 typedef struct {
     PioStringView component_id;
@@ -1894,7 +1900,12 @@ typedef struct {
 } PioBalancedHvdcConverterView;
 
 /**
- * One balanced two terminal HVDC line.
+ * One balanced two terminal HVDC line in the stored MATPOWER signs.
+ *
+ * From active power is positive into the link. To active power and both
+ * reactive powers are positive into their buses. To obtain the powers
+ * drawn from each bus, use (from_active, -from_reactive) and
+ * (-to_active, -to_reactive). The active loss is from_active - to_active.
  */
 typedef struct {
     PioStringView component_id;
@@ -5550,6 +5561,20 @@ size_t pio_balanced_network_three_winding_transformer_count(const PioBalancedNet
  * Pointers and handles must satisfy the crate-level safety requirements.
  */
 size_t pio_balanced_network_area_count(const PioBalancedNetwork *network);
+
+/**
+ * Return the analysis network used by the AC and DC matrix builders.
+ * Each in-service three-winding transformer adds one star bus and three
+ * winding branches, with the service flags, tap ratios, phase shifts and
+ * magnetizing admittance of the original unit. Without a live transformer
+ * this retains the input handle. The original tables are unchanged.
+ * Release the returned handle with pio_balanced_network_release.
+ *
+ * # Safety
+ * Pointers and handles must satisfy the crate-level safety requirements.
+ */
+PioBalancedNetwork *pio_balanced_network_expand_transformers_3w(const PioBalancedNetwork *network,
+                                                                PioError **error);
 
 /**
  * Read one bus by zero based table position.
