@@ -406,6 +406,95 @@ fn zero_impedance_refuses_and_the_merge_resolves() {
 }
 
 #[test]
+fn case118_injection_batch_reuses_the_grounded_matrix_for_1000_scenarios() {
+    let network = case118();
+    let original = DcPfInstance::from_network(network.clone()).unwrap();
+    let mut operators = DcOperators::build(&original).unwrap();
+    let matrix_storage = operators
+        .reference_constrained_matrix()
+        .unwrap()
+        .data()
+        .as_ptr();
+    let matrix_before = dense(operators.reference_constrained_matrix().unwrap());
+    let rows_before = operators.reference_constrained_rows().unwrap().to_vec();
+    let original_rhs = operators.calc_reference_constrained_rhs().unwrap();
+
+    let mut last_instance = None;
+    let mut last_rhs = Vec::new();
+    for scenario in 0..1_000 {
+        let scale = 1.0 + (f64::from(scenario) + 1.0) * 1e-5;
+        let mut scenario_network = network.clone();
+        for load in scenario_network.loads_mut() {
+            load.p *= scale;
+        }
+        let instance = DcPfInstance::from_network(scenario_network).unwrap();
+        operators.update(&instance).unwrap();
+
+        let matrix = operators.reference_constrained_matrix().unwrap();
+        assert_eq!(
+            matrix.data().as_ptr(),
+            matrix_storage,
+            "scenario {scenario} rebuilt the grounded matrix"
+        );
+        assert_eq!(
+            operators.reference_constrained_rows().unwrap(),
+            rows_before,
+            "injection-only scenarios must preserve the reduced bus axis"
+        );
+        let rhs = operators.calc_reference_constrained_rhs().unwrap();
+        assert_ne!(
+            rhs, original_rhs,
+            "scenario {scenario} changed no injections"
+        );
+        if scenario == 999 {
+            last_rhs = rhs;
+            last_instance = Some(instance);
+        }
+    }
+
+    // A separately rebuilt operator is the oracle for the final scenario:
+    // both its matrix and right hand side must match the reused path.
+    let fresh = DcOperators::build(&last_instance.expect("the batch has 1,000 cases")).unwrap();
+    let fresh_system = fresh.calc_reference_constrained_system().unwrap();
+    assert_eq!(dense(&fresh_system.matrix), matrix_before);
+    assert_eq!(fresh_system.rhs, last_rhs);
+}
+
+#[test]
+fn update_rebuilds_grounded_matrix_when_reference_bus_set_changes() {
+    let network = case9();
+    let original = DcPfInstance::from_network(network.clone()).unwrap();
+    let mut operators = DcOperators::build(&original).unwrap();
+    let original_rows = operators.reference_constrained_rows().unwrap().to_vec();
+    let original_matrix = dense(operators.reference_constrained_matrix().unwrap());
+
+    let mut changed_network = network;
+    changed_network.buses_mut()[1].kind = BusType::Ref;
+    let changed = DcPfInstance::from_network(changed_network).unwrap();
+    operators.update(&changed).unwrap();
+
+    assert_ne!(
+        operators.reference_constrained_rows().unwrap(),
+        original_rows,
+        "a changed reference set changes the reduced bus axis"
+    );
+    let fresh = DcOperators::build(&changed).unwrap();
+    assert_eq!(
+        dense(operators.reference_constrained_matrix().unwrap()),
+        dense(fresh.reference_constrained_matrix().unwrap())
+    );
+    assert_eq!(
+        operators.calc_reference_constrained_rhs().unwrap(),
+        fresh.calc_reference_constrained_rhs().unwrap()
+    );
+    assert_ne!(
+        dense(operators.reference_constrained_matrix().unwrap()),
+        original_matrix,
+        "the old grounded matrix must not survive a reference-set change"
+    );
+}
+
+#[test]
 fn injection_updates_preserve_operator_storage() {
     let net = case9();
     let instance = DcPfInstance::from_network(net.clone()).unwrap();
