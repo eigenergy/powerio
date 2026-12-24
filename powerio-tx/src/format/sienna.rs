@@ -154,10 +154,11 @@ pub(super) fn branch_rating(row: &Value, k: &str, scale: f64) -> Result<f64> {
     )
 }
 fn thermal_limit(v: &Value, k: &str, scale: f64) -> Result<f64> {
-    match v.get(k) {
-        None | Some(Value::Null) => Ok(f64::INFINITY),
-        Some(_) => crate::thermal_limit::scaled(number(v, k)?, scale),
-    }
+    let value = match v.get(k) {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(number(v, k)?),
+    };
+    crate::thermal_limit::scaled(crate::thermal_limit::from_option(value)?, scale)
 }
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k)
@@ -1564,6 +1565,27 @@ mod tests {
     }
     fn decode(v: &Value) -> BalancedNetwork {
         read(v, None, 0, &mut Diagnostics::new()).unwrap()
+    }
+
+    #[test]
+    fn absent_null_zero_and_finite_ratings_share_the_common_codec() {
+        assert_eq!(
+            thermal_limit(&json!({}), "rating", 1.0).unwrap(),
+            f64::INFINITY
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": null}), "rating", 1.0).unwrap(),
+            f64::INFINITY
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": 0.0}), "rating", 1.0).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": 250.0}), "rating", 0.01).unwrap(),
+            2.5
+        );
+        assert!(thermal_limit(&json!({"rating": -1.0}), "rating", 1.0).is_err());
     }
     #[test]
     fn component_bases_and_natural_units_agree() {

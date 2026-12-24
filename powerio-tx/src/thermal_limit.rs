@@ -1,5 +1,7 @@
 //! Numeric rating checks and format-boundary conversions.
 
+use serde::Deserialize;
+
 use crate::{Error, Result};
 
 pub(crate) fn validate(value: f64) -> Result<f64> {
@@ -26,6 +28,18 @@ pub(crate) fn as_option(value: f64) -> Option<f64> {
 /// The inverse of [`as_option`]: an absent rating imposes no bound.
 pub(crate) fn from_option(value: Option<f64>) -> Result<f64> {
     value.map_or(Ok(f64::INFINITY), finite)
+}
+
+/// Decode the JSON spelling used by rating extensions: null means unlimited,
+/// while a numeric zero remains a finite zero rating. The field itself must
+/// still be present in the containing object.
+pub(crate) fn deserialize_unlimited_when_null<'de, D>(
+    deserializer: D,
+) -> std::result::Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
 }
 
 /// Formats such as MATPOWER use zero to mean no bound.
@@ -67,6 +81,27 @@ pub(crate) fn assert_close(actual: f64, expected: f64, tolerance: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_rating_deserialization_preserves_numeric_zero() {
+        #[derive(Deserialize)]
+        struct StatedRating {
+            #[serde(deserialize_with = "deserialize_unlimited_when_null")]
+            rate_mva: f64,
+        }
+
+        let unlimited: StatedRating = serde_json::from_str(r#"{"rate_mva":null}"#).unwrap();
+        let zero: StatedRating = serde_json::from_str(r#"{"rate_mva":0.0}"#).unwrap();
+        let finite: StatedRating = serde_json::from_str(r#"{"rate_mva":12.5}"#).unwrap();
+
+        assert_eq!(unlimited.rate_mva, f64::INFINITY);
+        assert_eq!(zero.rate_mva, 0.0);
+        assert_eq!(finite.rate_mva, 12.5);
+        assert_eq!(from_option(None).unwrap(), f64::INFINITY);
+        assert_eq!(from_option(Some(0.0)).unwrap(), 0.0);
+        assert!(from_option(Some(-1.0)).is_err());
+        assert!(serde_json::from_str::<StatedRating>(r#"{"rate_mva":"Infinity"}"#).is_err());
+    }
 
     #[test]
     fn zero_and_infinity_keep_their_meaning_when_scaled() {
