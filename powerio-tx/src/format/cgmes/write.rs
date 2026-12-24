@@ -6198,8 +6198,8 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
             mapped_regulating_control_metadata(detailed, "static_var_compensator", local_id);
         let source_control_mode = svc_metadata
             .and_then(|metadata| metadata.properties.get("RegulatingControl.mode"))
-            .map_or_else(
-                || match svc.regulation_mode {
+            .map_or(
+                match svc.regulation_mode {
                     StaticVarCompensatorRegulationMode::Voltage => {
                         "RegulatingControlModeKind.voltage"
                     }
