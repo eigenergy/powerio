@@ -4,8 +4,8 @@
 
 ## 0.12.9
 
-- PSLF EPC and PSS/E RAW and RAWX readers retain bus locations from
-  source coordinates and substation assignments (#1118, @klamike).
+- PSLF EPC, PSS/E RAW 34 and 35, and RAWX 35 readers retain bus locations
+  from source coordinates and substation assignments (#1118, @klamike).
 - Sparse matrices with more than 2³² possible positions can now be
   assembled on 32-bit targets such as WebAssembly without overflowing
   a 32-bit coordinate key (#1119, @klamike).
