@@ -422,7 +422,7 @@ fn case118_injection_batch_reuses_the_grounded_matrix_for_1000_scenarios() {
     let mut last_instance = None;
     let mut last_rhs = Vec::new();
     for scenario in 0..1_000 {
-        let scale = 1.0 + (scenario as f64 + 1.0) * 1e-5;
+        let scale = 1.0 + (f64::from(scenario) + 1.0) * 1e-5;
         let mut scenario_network = network.clone();
         for load in scenario_network.loads_mut() {
             load.p *= scale;
