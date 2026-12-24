@@ -47,10 +47,26 @@ model-aware generator linking below read the models with a PSS/E schema.
 
 ## Typed model views and generator linking
 
-`powerio::typed_model` reads a record through its PSS/E Model Library
-parameter schema for `GENCLS`, `GENROU`, `GENROE`, `GENSAL`, `GENSAE`,
-`SEXS`, `ESAC1A`, `EXST1`, `TGOV1`, `GAST`, `HYGOV` and `IEEEST`
-(`powerio::SUPPORTED_MODELS`). Parameters keep PSS/E names, order and the
+`powerio::typed_model` reads these PSS/E Model Library records. The count
+is the number of parameters after the device ID. Rust callers can inspect
+the same list in `powerio::SUPPORTED_MODELS`.
+
+| DYR model | Parameters |
+| --- | ---: |
+| `GENCLS` | 2 |
+| `GENROU` | 14 |
+| `GENROE` | 14 |
+| `GENSAL` | 12 |
+| `GENSAE` | 12 |
+| `SEXS` | 6 |
+| `ESAC1A` | 19 |
+| `EXST1` | 12 |
+| `TGOV1` | 7 |
+| `GAST` | 9 |
+| `HYGOV` | 12 |
+| `IEEEST` | 19 |
+
+Parameters keep PSS/E names, order and the
 machine base; a Fortran `D` exponent (`1.0D0`) reads as `E`. A record of
 another model, with the wrong parameter count, a non-numeric token, or an
 integer code (`IEEEST` `ICS` and `IB`) that is not an integer in range returns
