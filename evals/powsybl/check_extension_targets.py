@@ -1,7 +1,7 @@
 """Check XIIDM/JIIDM extension targets and element maps with native PowSybl (#837, #954).
 
 Run: python evals/powsybl/check_extension_targets.py /path/to/powerio
-Requires pypowsybl (tested with 1.16.1). Uses case4par.m and synthetic inputs.
+Requires pypowsybl (tested with 1.17.1). Uses case4par.m and synthetic inputs.
 IR edits represent partial hierarchy and disconnected equipment; output always
 uses fresh serialization. Negative controls restore the invalid references.
 """
@@ -134,13 +134,16 @@ def check(binary):
                     assert set(native.get_generators().index) == {"G"}
                     assert set(native.get_batteries().index) == {"BAT"}
                     controls = native.get_extensions("activePowerControl")
-                    # The Python 1.16.1 extension dataframe lists generators
-                    # only. Native IIDM serialization also exposes batteries.
-                    assert set(controls.index) == {"G"}
+                    assert set(controls.index) == {"G", "BAT"}
+                    assert not controls.loc["BAT", "participate"]
+                    assert controls.loc["BAT", "droop"] == 5
+                    assert controls.loc["BAT", "participation_factor"] == 3
                     assert controls.loc["G", "participate"]
                     assert controls.loc["G", "droop"] == 4
                     assert controls.loc["G", "participation_factor"] == 2
-                    native_xml = ET.fromstring(native.save_to_string("XIIDM"))
+                    native_xml = ET.fromstring(native.save_to_string(
+                        "XIIDM", {"iidm.export.xml.version": "1.17"}
+                    ))
                     battery_control = native_xml.find(f"{{{IIDM}}}extension[@id='BAT']/{{{APC}}}activePowerControl")
                     assert battery_control is not None
                     assert battery_control.attrib["participate"] == "false"
