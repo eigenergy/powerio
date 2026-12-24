@@ -232,6 +232,14 @@ def parse(source: Any, format: str, *, name: str | None = None):
             network.import_from_hdf5(_sanitized_hdf(path, directory / "safe.h5"))
         folder = directory / "csv"
         network.export_to_csv_folder(folder)
+        # PyPSA omits columns equal to the default throughout the series.
+        # For a solved voltage this loses information: an absent CSV column
+        # falls back to the bus setpoint, which can differ from 1 pu.
+        vm = network.components["buses"].dynamic["v_mag_pu"]
+        if vm.size > MAX_BYTES // 8:
+            raise ValueError("PyPSA temporal arrays exceed the 64 MiB acquisition limit")
+        if not vm.empty and vm.eq(1.0).all().any():
+            vm.reset_index(drop=True).to_csv(folder / "buses-v_mag_pu.csv")
         files: dict[str, bytes] = {}
         total = 0
         for entry in sorted(folder.iterdir()):
@@ -380,12 +388,33 @@ def _network(module, directory: Path):
     diagnostics = []
     dynamic: dict[tuple[str, str], list[Any]] = {}
     expanded_bytes = 0
+
+    def collect(name, column, row):
+        nonlocal expanded_bytes
+        values = row.to_numpy(copy=True)
+        expanded_bytes += values.nbytes
+        if expanded_bytes > MAX_BYTES:
+            raise ValueError("PyPSA temporal arrays exceed the 64 MiB acquisition limit")
+        dynamic.setdefault((name, column), []).append(values)
+
     bases = _fixed_rating_bases(series)
-    for point in series:
+    for index, point in enumerate(series):
         current, findings = _static_network(pio.PioModule.from_value(point), directory / "csv")
         diagnostics.extend(findings)
         _restate_ratings(current.components["lines"].static, bases, "line", impedance=False)
         _restate_ratings(current.components["transformers"].static, bases, "transformer", impedance=True)
+        # A fresh CSV contains one snapshot. A retained CSV can contain
+        # the entire original series, including no solved results at all.
+        # Read the point before set_snapshots reindexes the first frame.
+        buses = current.components["buses"]
+        for column in ("v_mag_pu", "v_ang"):
+            frame = buses.dynamic[column]
+            if frame.empty:
+                continue
+            if len(frame) not in (1, len(series)):
+                raise ValueError(f"Unexpected PyPSA snapshot count for buses.{column}")
+            row = frame.iloc[0 if len(frame) == 1 else index]
+            collect("buses", column, row.loc[buses.static.index])
         if network is None:
             network = current
             network.set_snapshots(snapshots)
@@ -397,11 +426,7 @@ def _network(module, directory: Path):
             for column in first.columns:
                 varying = column in component.defaults.index and bool(component.defaults.loc[column, "varying"])
                 if varying:
-                    values = following[column].to_numpy(copy=True)
-                    expanded_bytes += values.nbytes
-                    if expanded_bytes > MAX_BYTES:
-                        raise ValueError("PyPSA temporal arrays exceed the 64 MiB acquisition limit")
-                    dynamic.setdefault((name, column), []).append(values)
+                    collect(name, column, following[column])
                 elif not first[column].equals(following[column]):
                     # Restating a transformer on its fixed s_nom rescales its
                     # impedances, which can differ from the first point's in
@@ -417,11 +442,11 @@ def _network(module, directory: Path):
     assert network is not None
     for (name, column), values in dynamic.items():
         component = network.components[name]
-        # Store only an explicitly changing series. Static dispatch remains a
-        # scalar; a consumer still sees the complete declared snapshot axis.
+        # Constant dispatch can stay scalar. Bus results need a frame even
+        # when the solved voltage is identical across all snapshots.
         frame = pd.DataFrame(values, index=snapshots, columns=component.static.index)
         equal = frame.eq(frame.iloc[0]) | (frame.isna() & frame.iloc[0].isna())
-        if not equal.all().all():
+        if column not in component.static or not equal.all().all():
             component.dynamic[column] = frame
     for index, point in enumerate(series.time_points):
         if point.duration_seconds is not None:

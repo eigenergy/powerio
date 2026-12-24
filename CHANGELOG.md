@@ -9,13 +9,20 @@
 - Sparse matrices with more than 2³² possible positions can now be
   assembled on 32-bit targets such as WebAssembly without overflowing
   a 32-bit coordinate key (#1119, @klamike).
+- PyPSA voltage-only imports now store operating point angles in radians.
+  Reimport affected source files. Python keeps solved voltages across
+  snapshots when writing PyPSA NetCDF and HDF5 (#1124).
+- Balanced SINCAL line currents now reach PowerModels JSON in per unit
+  when both terminal voltages are known, positive and equal (#841, #1125).
 - On macOS, C clients can link the packaged library with an application
   runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
   on both Apple Silicon and Intel (#1117, #1120). Relink existing clients
   that recorded the build machine's absolute library path.
-
-- Balanced SINCAL line currents now reach PowerModels JSON in per unit
-  when both terminal voltages are known, positive and equal (#841).
+- Rust applications that use SINCAL and pin `rusqlite` 0.43 need to align
+  their SQLite dependencies with `rusqlite` 0.44. Applications without
+  SINCAL can disable the default feature (#1116).
+- The DYR guide lists all 12 typed models and explains which checks
+  link models to generators (#958, #1123).
 
 ## 0.12.8
 
