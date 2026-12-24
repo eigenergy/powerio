@@ -483,27 +483,34 @@ fn line_tokens(rec: &Record, line: usize) -> Vec<String> {
 
 /// Column positions for optional geographic and substation fields on `bus data`
 /// records, resolved from the section header when present.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct BusGeoColumns {
-    lat: usize,
-    lon: usize,
-    subst: usize,
+    lat: Option<usize>,
+    lon: Option<usize>,
+    subst: Option<usize>,
 }
 
 fn bus_geo_columns(doc: &EpcDocument) -> BusGeoColumns {
-    let mut cols = BusGeoColumns {
-        lat: 14,
-        lon: 15,
-        subst: 21,
-    };
-    if let Some(section) = doc.sections.get("bus data") {
-        for (idx, tok) in section.header.split_whitespace().enumerate() {
-            match tok.to_ascii_lowercase().as_str() {
-                "latitude" | "lat" => cols.lat = idx,
-                "longitude" | "lon" | "long" => cols.lon = idx,
-                "subst" | "substation" => cols.subst = idx,
-                _ => {}
-            }
+    let header = doc
+        .sections
+        .get("bus data")
+        .map_or("", |section| section.header.trim());
+    // Only an unlabeled layout uses the conventional offsets. In a named
+    // layout, island and sdmon can occupy the same slots as latitude and longitude.
+    if header.is_empty() {
+        return BusGeoColumns {
+            lat: Some(14),
+            lon: Some(15),
+            subst: Some(21),
+        };
+    }
+    let mut cols = BusGeoColumns::default();
+    for (idx, tok) in header.split_whitespace().enumerate() {
+        match tok.to_ascii_lowercase().as_str() {
+            "latitude" | "lat" => cols.lat = Some(idx),
+            "longitude" | "lon" | "long" => cols.lon = Some(idx),
+            "subst" | "substation" => cols.subst = Some(idx),
+            _ => {}
         }
     }
     cols
@@ -536,7 +543,7 @@ fn parse_signed_id(token: &str) -> Option<i64> {
         return Some(v);
     }
     let f = trimmed.parse::<f64>().ok()?;
-    if !f.is_finite() || f.fract() != 0.0 || f < i64::MIN as f64 || f > i64::MAX as f64 {
+    if !f.is_finite() || f.fract() != 0.0 || f < i64::MIN as f64 || f >= i64::MAX as f64 {
         return None;
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -548,14 +555,13 @@ fn bus_location(
     cols: BusGeoColumns,
     substations: &HashMap<i64, crate::geo::Location>,
 ) -> Option<crate::geo::Location> {
-    if let (Some(lat), Some(lon)) = (
-        rec.rhs.get(cols.lat).and_then(|t| t.parse::<f64>().ok()),
-        rec.rhs.get(cols.lon).and_then(|t| t.parse::<f64>().ok()),
-    ) && let Some(loc) = crate::geo::source_geographic_location(lon, lat)
+    let coordinate = |index: Option<usize>| rec.rhs.get(index?)?.parse::<f64>().ok();
+    if let (Some(lat), Some(lon)) = (coordinate(cols.lat), coordinate(cols.lon))
+        && let Some(loc) = crate::geo::source_geographic_location(lon, lat)
     {
         return Some(loc);
     }
-    let sid = rec.rhs.get(cols.subst).and_then(|t| parse_signed_id(t))?;
+    let sid = parse_signed_id(rec.rhs.get(cols.subst?)?)?;
     substations.get(&sid).copied()
 }
 
@@ -1175,7 +1181,12 @@ fn warn_unmodeled_sections(doc: &EpcDocument, warnings: &mut Diagnostics) {
         "dc converter data",
     ];
     for (name, section) in &doc.sections {
-        if section.declared_count > 0 && !MODELED.contains(&name.as_str()) {
+        if section.declared_count > 0 && name == "substation data" {
+            warnings.push(
+                &codes::READ_PSLF_RETAINED_SOURCE_ONLY,
+                format!("substation data: {} record(s) retained in source text only apart from coordinates used for bus locations", section.declared_count),
+            );
+        } else if section.declared_count > 0 && !MODELED.contains(&name.as_str()) {
             warnings.push(
                 &codes::READ_PSLF_RETAINED_SOURCE_ONLY,
                 format!(
@@ -2400,5 +2411,52 @@ end
         let b3 = net.buses().iter().find(|b| b.id == BusId(3)).unwrap();
         assert_eq!(b3.location, None);
         assert_eq!(net.geo(), &Some(crate::geo::source_geographic_meta()));
+    }
+
+    #[test]
+    fn geographic_offsets_follow_the_bus_header() {
+        let location = |header: &str, fields: &str| {
+            let epc = format!(
+                r#"
+title
+geo test
+!
+solution parameters
+sbase 100.0
+!
+substation data [1]
+  1 "AUBURN" : 43.976116 -70.221052
+!
+bus data [1] {header}
+  1 "BUS" 230.0 " " 0 : 0 1.0 1.0 0.0 1 1 1.1 0.9 400101 391231 0 0 1 0 {fields}
+end
+"#
+            );
+            let net = parse_pslf_source(&epc, None, &mut Diagnostics::new()).unwrap();
+            assert_eq!(net.geo().is_some(), net.buses()[0].location.is_some());
+            net.buses()[0].location
+        };
+        let prefix = "ty vsched volt angle ar zone vmax vmin date_in date_out pid L own st";
+        let station = crate::geo::source_geographic_location(-70.221_052, 43.976_116);
+        assert_eq!(
+            location(
+                &format!("{prefix} island sdmon vmax1 vmin1 dvmax subst"),
+                "1 0 1.1 0.9 0.0 1"
+            ),
+            station
+        );
+        assert_eq!(
+            location(
+                &format!("{prefix} lat lon island sdmon vmax1 vmin1 dvmax flag"),
+                "0 0 1 0 1.1 0.9 0.0 1"
+            ),
+            None
+        );
+        assert_eq!(location("", "0 0 1 0 1.1 0.9 0.0 1"), station);
+        assert_eq!(
+            location("", "42 -83 1 0 1.1 0.9 0.0 1"),
+            crate::geo::source_geographic_location(-83.0, 42.0)
+        );
+        assert_eq!(parse_signed_id("9223372036854775808"), None);
     }
 }

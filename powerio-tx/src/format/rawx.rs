@@ -1530,8 +1530,8 @@ fn read_detailed_connectivity(
             return Err(malformed(format!("RAWX substation {number} is repeated")));
         }
         if let (Some(lat), Some(lon)) = (
-            substation_table.value(row, "lati").and_then(Value::as_f64),
-            substation_table.value(row, "long").and_then(Value::as_f64),
+            numeric_value(substation_table.value(row, "lati"), "sub.lati", None).ok(),
+            numeric_value(substation_table.value(row, "long"), "sub.long", None).ok(),
         ) && let Some(loc) = crate::geo::source_geographic_location(lon, lat)
         {
             substation_locations.insert(number, loc);
@@ -2786,6 +2786,16 @@ fn metadata_text(
         .unwrap_or_else(default)
 }
 
+// Substation fields are stored as JSON text in the component metadata.
+// Accept both numbers and quoted numeric strings, including in older IR.
+// Filling one missing axis with zero would manufacture a location.
+fn substation_coordinate(metadata: Option<&ComponentMetadata>, property: &str) -> Value {
+    let value = metadata
+        .and_then(|row| row.properties.get(property))
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    numeric_value(value.as_ref(), property, None).map_or(Value::Null, jnum)
+}
+
 fn metadata_number(metadata: Option<&ComponentMetadata>, property: &str, default: f64) -> Value {
     metadata
         .and_then(|value| value.properties.get(property))
@@ -3295,8 +3305,8 @@ fn add_detailed_connectivity_output_tables(
                     .and_then(|value| value.name.clone())
                     .unwrap_or_else(|| substation.component.local_id().to_owned()),
             ),
-            metadata_number(row_metadata, "psse_lati", 0.0),
-            metadata_number(row_metadata, "psse_long", 0.0),
+            substation_coordinate(row_metadata, "psse_lati"),
+            substation_coordinate(row_metadata, "psse_long"),
             metadata_number(row_metadata, "psse_srg", 0.0),
         ]));
     }
@@ -4891,8 +4901,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rawx_substation_coordinates_populate_bus_locations() {
+    fn rawx_substation_case() -> Value {
         let mut root: Value = serde_json::from_str(MINIMAL).unwrap();
         let net_obj = root["network"].as_object_mut().unwrap();
         net_obj.insert(
@@ -4915,7 +4924,12 @@ mod tests {
                 ]
             }),
         );
-        let source = serde_json::to_string(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn rawx_substation_coordinates_populate_bus_locations() {
+        let source = serde_json::to_string(&rawx_substation_case()).unwrap();
         let net = parse_rawx_source(&source, None, &mut Diagnostics::new()).unwrap();
 
         let b1 = net.buses().iter().find(|b| b.id == BusId(1)).unwrap();
@@ -4930,6 +4944,45 @@ mod tests {
         let b2 = net.buses().iter().find(|b| b.id == BusId(2)).unwrap();
         assert_eq!(b2.location, None);
         assert_eq!(net.geo(), &Some(crate::geo::source_geographic_meta()));
+    }
+
+    #[test]
+    fn rawx_coordinate_strings_and_partial_pairs_survive_fresh_writes() {
+        use crate::format::psse::{parse_psse_source, write_psse_rev};
+        use crate::geo::{source_geographic_location, source_geographic_meta};
+        let mut root = rawx_substation_case();
+        for (lat, lon, expected) in [
+            (
+                Value::from("43.9761162"),
+                Value::from("-70.2210523"),
+                source_geographic_location(-70.221_052_3, 43.976_116_2),
+            ),
+            (
+                Value::from("0"),
+                Value::from(-70.0),
+                source_geographic_location(-70.0, 0.0),
+            ),
+            (
+                Value::from(43.0),
+                Value::from("0"),
+                source_geographic_location(0.0, 43.0),
+            ),
+            (Value::Null, Value::from(-70.0), None),
+            (Value::from("43"), Value::Null, None),
+        ] {
+            root["network"]["sub"]["data"][0][2] = lat;
+            root["network"]["sub"]["data"][0][3] = lon;
+            let net = parse_rawx_source(&root.to_string(), None, &mut Diagnostics::new()).unwrap();
+            let rawx = write_rawx(&net).unwrap();
+            let raw = write_psse_rev(&net, 35);
+            let from_rawx = parse_rawx_source(&rawx.text, None, &mut Diagnostics::new()).unwrap();
+            let from_raw = parse_psse_source(&raw.text, None, &mut Diagnostics::new()).unwrap();
+            for parsed in [&net, &from_rawx, &from_raw] {
+                assert_eq!(parsed.buses()[0].location, expected);
+                assert_eq!(parsed.buses()[1].location, None);
+                assert_eq!(parsed.geo(), &expected.map(|_| source_geographic_meta()));
+            }
+        }
     }
 
     #[test]
