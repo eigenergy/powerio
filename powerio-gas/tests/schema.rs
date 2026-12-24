@@ -1,6 +1,6 @@
 use powerio_gas::{
     CompressorReverse, Direction, Equipment, GasCase, Link, Node, Period, PeriodStart,
-    PipeInventory, Receipt, Schedule, diagnostics, read_json, write_json,
+    PipeInventory, Receipt, Schedule, Withdrawal, diagnostics, read_json, write_json,
 };
 
 fn scheduled() -> GasCase {
@@ -59,23 +59,18 @@ fn rejects(code: &str, edit: impl FnOnce(&mut Schedule)) {
 
 #[test]
 fn external_construction_and_schedule_round_trip() {
-    let gas = scheduled();
+    let mut gas = scheduled();
+    gas.deliveries
+        .push(Withdrawal::new("r", "b", 2., 3., 2., false));
+    gas.transfers
+        .push(Withdrawal::new("r", "b", -2., 3., -1., true));
     let encoded = write_json(&gas).unwrap();
     let parsed = read_json(encoded.clone()).unwrap();
-    assert_eq!(
-        parsed
-            .source()
-            .unwrap()
-            .primary_buffer()
-            .unwrap()
-            .content_bytes(),
-        encoded.as_slice()
-    );
+    let source = parsed.source().unwrap().primary_buffer().unwrap();
+    assert_eq!(source.content_bytes(), encoded);
     assert_eq!(parsed.value(), &gas);
-    assert_eq!(
-        powerio_core::check_registry(diagnostics::registry()),
-        Vec::<String>::new()
-    );
+    let findings = powerio_core::check_registry(diagnostics::registry());
+    assert_eq!(findings, Vec::<String>::new());
 }
 
 #[test]
@@ -104,6 +99,19 @@ fn reverse_flow_obeys_equipment_and_signed_bound() {
         reverse_bypass: false,
     };
     assert!(!link.allows_reverse());
+
+    let mut gas = scheduled();
+    let link = &mut gas.links[1];
+    let Equipment::Compressor { min_ratio, .. } = &mut link.equipment else {
+        unreachable!()
+    };
+    *min_ratio = 1.2;
+    link.min_flow = None;
+    assert!(!link.allows_reverse());
+    gas.validate().unwrap();
+    gas.links[1].min_flow = Some(-5.);
+    let error = gas.validate().unwrap_err();
+    assert_eq!(error.diagnostics()[0].code(), "VALIDATE.GAS.DIRECTION");
 }
 
 #[test]

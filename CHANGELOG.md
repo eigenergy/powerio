@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Add the `powerio-gas` crate with transmission networks and interval schedules.
+- Add the `powerio-gas` crate with transmission networks, optional link
+  bounds, dispatchable deliveries and signed transfers, and interval schedules.
   Pressures are in bar absolute, signed flows in kg/s, and inventories in kg.
 
 ## 0.12.8
