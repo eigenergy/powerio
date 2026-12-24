@@ -2414,7 +2414,7 @@ impl DssWriter {
             let conn = self.element_conn(&c.extras, c.configuration, &c.bus, &c.terminal_map);
             let nconds = nconds_for(conn, phases);
             self.warn_map_arity("capacitor", &c.name, c.terminal_map.len(), nconds);
-            let typed_kv = is_positive_finite(c.v_nom).then(|| c.v_nom / 1e3);
+            let typed_kv = is_positive_finite(c.v_nom).then_some(c.v_nom / 1e3);
             if typed_kv.is_none() {
                 self.warn(
                     &C::EMIT_DSS_VALUE_SUBSTITUTED,

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import pypowsybl as pp
+
 from check_outputs import (
     EUROSTAG_RELATIVE,
     IIDM_VERSIONS,
@@ -54,6 +56,13 @@ def main() -> None:
             {"iidm.export.xml.version": f"1.{version}"},
         )
 
+    # Core 7.4.3 cannot export a null tap regulation mode from the pinned
+    # Core 7.3.0 fixture to CGMES. Let the native writer supply its defaults
+    # for this export only. The PowerIO inputs above stay on XIIDM 1.12–1.17.
+    network = pp.network.load_from_string(
+        "remoteControl.xiidm",
+        network.save_to_string("XIIDM", {"iidm.export.xml.version": "1.18"}),
+    )
     for cim_version, label in (("16", "2415"), ("100", "30")):
         network.save(
             output_dir / f"powsybl-cgmes-{label}.zip",

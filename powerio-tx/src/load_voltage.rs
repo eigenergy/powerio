@@ -147,9 +147,11 @@ pub fn calc_load_nominal_voltage(
     }
     let plausible = |ratio: f64| (0.5..=2.0).contains(&ratio);
     let usual = |ratio: f64| (0.8..=1.25).contains(&ratio);
-    let mut as_kv = (base_kv.is_finite() && base_kv > 0.0)
-        .then(|| stated / base_kv)
-        .filter(|&ratio| plausible(ratio));
+    let mut as_kv = if base_kv.is_finite() && base_kv > 0.0 {
+        Some(stated / base_kv).filter(|&ratio| plausible(ratio))
+    } else {
+        None
+    };
     let mut as_pu = plausible(stated).then_some(stated);
     if let (Some(kv), Some(pu)) = (as_kv, as_pu) {
         match (usual(kv), usual(pu)) {

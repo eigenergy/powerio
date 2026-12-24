@@ -46,8 +46,9 @@ pub enum DcBusSpecification {
 }
 
 /// One bus of an AC power flow problem, the standard partial specification.
-/// Powers are MW and MVAr, voltage magnitudes per unit, angles degrees, as
-/// the network states them.
+/// A raw network uses MW, MVAr and degrees. A normalized network uses
+/// per unit and radians. Voltage magnitudes are always per unit.
+/// Use [`AcPfInstance::physical_specification`] for MW, MVAr and degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", tag = "kind")]

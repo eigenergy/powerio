@@ -23,8 +23,9 @@ serde_json.workspace = true
 wasm-bindgen = "=0.2.130"
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
-# sqlite-wasm-rs 0.6 requires the embedding host to select its host functions.
-sqlite-wasm-rs = { version = "0.6.2", default-features = false, features = ["wasm-bindgen"] }
+# Select the browser host functions through rusqlite so libsqlite3-sys
+# chooses a single compatible sqlite-wasm-rs version for the entire graph.
+rusqlite = { workspace = true, features = ["wasm-bindgen"] }
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
