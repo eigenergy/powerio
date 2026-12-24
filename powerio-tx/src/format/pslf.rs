@@ -44,10 +44,12 @@ pub(crate) fn parse_pslf_source(
     let name = doc.name(name_hint);
     let mut once = HashSet::new();
 
+    let substations = read_substations(&doc);
+    let bus_cols = bus_geo_columns(&doc);
     let mut buses = Vec::new();
     let mut bus_schedule = HashMap::new();
     for rec in doc.records("bus data") {
-        let bus = read_bus(rec)?;
+        let bus = read_bus(rec, bus_cols, &substations)?;
         bus_schedule.insert(
             bus.id,
             BusSchedule {
@@ -116,11 +118,16 @@ pub(crate) fn parse_pslf_source(
 
     warn_unmodeled_sections(&doc, warnings);
 
+    let geo = buses
+        .iter()
+        .any(|bus| bus.location.is_some())
+        .then(crate::geo::source_geographic_meta);
+
     let net = BalancedNetwork::from_tables(BalancedNetworkTables {
         name,
         base_mva,
         base_frequency: crate::network::DEFAULT_BASE_FREQUENCY,
-        geo: None,
+        geo,
         case_metadata: crate::network::CaseMetadata::default(),
         ac_dc_equivalent: None,
         detailed_connectivity: None,
@@ -474,8 +481,96 @@ fn line_tokens(rec: &Record, line: usize) -> Vec<String> {
     rec.raw.get(line).map_or_else(Vec::new, |line| tokens(line))
 }
 
+/// Column positions for optional geographic and substation fields on `bus data`
+/// records, resolved from the section header when present.
+#[derive(Clone, Copy, Default)]
+struct BusGeoColumns {
+    lat: Option<usize>,
+    lon: Option<usize>,
+    subst: Option<usize>,
+}
+
+fn bus_geo_columns(doc: &EpcDocument) -> BusGeoColumns {
+    let header = doc
+        .sections
+        .get("bus data")
+        .map_or("", |section| section.header.trim());
+    // Only an unlabeled layout uses the conventional offsets. In a named
+    // layout, island and sdmon can occupy the same slots as latitude and longitude.
+    if header.is_empty() {
+        return BusGeoColumns {
+            lat: Some(14),
+            lon: Some(15),
+            subst: Some(21),
+        };
+    }
+    let mut cols = BusGeoColumns::default();
+    for (idx, tok) in header.split_whitespace().enumerate() {
+        match tok.to_ascii_lowercase().as_str() {
+            "latitude" | "lat" => cols.lat = Some(idx),
+            "longitude" | "lon" | "long" => cols.lon = Some(idx),
+            "subst" | "substation" => cols.subst = Some(idx),
+            _ => {}
+        }
+    }
+    cols
+}
+
+/// Read substation geographic coordinates from `substation data` records
+/// (`id "name" : latitude longitude`).
+fn read_substations(doc: &EpcDocument) -> HashMap<i64, crate::geo::Location> {
+    let mut out = HashMap::new();
+    for rec in doc.records("substation data") {
+        let Some(id) = rec.lhs.first().and_then(|t| parse_signed_id(t)) else {
+            continue;
+        };
+        let Some(lat) = rec.rhs.first().and_then(|t| t.parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(lon) = rec.rhs.get(1).and_then(|t| t.parse::<f64>().ok()) else {
+            continue;
+        };
+        if let Some(loc) = crate::geo::source_geographic_location(lon, lat) {
+            out.insert(id, loc);
+        }
+    }
+    out
+}
+
+fn parse_signed_id(token: &str) -> Option<i64> {
+    let trimmed = token.trim();
+    if let Ok(v) = trimmed.parse::<i64>() {
+        return Some(v);
+    }
+    let f = trimmed.parse::<f64>().ok()?;
+    if !f.is_finite() || f.fract() != 0.0 || f < i64::MIN as f64 || f >= i64::MAX as f64 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(f as i64)
+}
+
+fn bus_location(
+    rec: &Record,
+    cols: BusGeoColumns,
+    substations: &HashMap<i64, crate::geo::Location>,
+) -> Option<crate::geo::Location> {
+    let coordinate = |index: Option<usize>| rec.rhs.get(index?)?.parse::<f64>().ok();
+    if let (Some(lat), Some(lon)) = (coordinate(cols.lat), coordinate(cols.lon))
+        && let Some(loc) = crate::geo::source_geographic_location(lon, lat)
+    {
+        return Some(loc);
+    }
+    let sid = parse_signed_id(rec.rhs.get(cols.subst?)?)?;
+    substations.get(&sid).copied()
+}
+
 /// Map one `bus data` record into a [`Bus`].
-fn read_bus(rec: &Record) -> Result<Bus> {
+fn read_bus(
+    rec: &Record,
+    cols: BusGeoColumns,
+    substations: &HashMap<i64, crate::geo::Location>,
+) -> Result<Bus> {
     let id = BusId(req_id(&rec.lhs, 0, "bus id", rec)?);
     // An empty token (what the writer emits for an unnamed bus) is no name.
     let name = rec
@@ -483,6 +578,7 @@ fn read_bus(rec: &Record) -> Result<Bus> {
         .get(1)
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty());
+    let location = bus_location(rec, cols, substations);
     Ok(Bus {
         id,
         kind: pslf_bus_type(int_at(&rec.rhs, 0, 1, "bus type", rec)?),
@@ -497,7 +593,7 @@ fn read_bus(rec: &Record) -> Result<Bus> {
         zone: id_at(&rec.rhs, 5, 1, "bus zone", rec)?,
         name,
         uid: None,
-        location: None,
+        location,
         extras: extras(rec, 3, 21),
     })
 }
@@ -1085,7 +1181,12 @@ fn warn_unmodeled_sections(doc: &EpcDocument, warnings: &mut Diagnostics) {
         "dc converter data",
     ];
     for (name, section) in &doc.sections {
-        if section.declared_count > 0 && !MODELED.contains(&name.as_str()) {
+        if section.declared_count > 0 && name == "substation data" {
+            warnings.push(
+                &codes::READ_PSLF_RETAINED_SOURCE_ONLY,
+                format!("substation data: {} record(s) retained in source text only apart from coordinates used for bus locations", section.declared_count),
+            );
+        } else if section.declared_count > 0 && !MODELED.contains(&name.as_str()) {
             warnings.push(
                 &codes::READ_PSLF_RETAINED_SOURCE_ONLY,
                 format!(
@@ -2262,5 +2363,100 @@ end
         assert_eq!(parse_id("12.9"), None);
         assert_eq!(parse_id("-1"), None);
         assert_eq!(parse_id("NaN"), None);
+    }
+
+    #[test]
+    fn bus_coordinates_from_substation_and_bus_fields() {
+        let epc = r#"
+title
+geo test
+!
+solution parameters
+sbase 100.0
+!
+substation data [2] no name
+  1 "AUBURN" : 43.976116 -70.221052
+  2 "ZERO"   : 0.000000 0.000000
+!
+bus data [3] ty vsched volt angle ar zone vmax vmin date_in date_out pid L own st latitude longitude island sdmon vmax1 vmin1 dvmax subst
+  1 "BUS1" 230.0 " " 0 : 0 1.0 1.0 0.0 1 1 1.1 0.9 400101 391231 0 0 1 0 0.0 0.0 0 0 1.1 0.9 0.0 1 "AUBURN" 1 -1 " "
+  2 "BUS2" 230.0 " " 0 : 1 1.0 1.0 0.0 1 1 1.1 0.9 400101 391231 0 0 1 0 42.2808 -83.7430 0 0 1.1 0.9 0.0 1 "AUBURN" 1 -1 " "
+  3 "BUS3" 230.0 " " 0 : 1 1.0 1.0 0.0 1 1 1.1 0.9 400101 391231 0 0 1 0 0.0 0.0 0 0 1.1 0.9 0.0 2 "ZERO" 1 -1 " "
+end
+"#;
+        let mut warnings = Diagnostics::new();
+        let net = parse_pslf_source(epc, Some("geo"), &mut warnings).expect("parse");
+
+        // Bus 1 has (0.0, 0.0) on the bus row -> falls back to substation 1.
+        let b1 = net.buses().iter().find(|b| b.id == BusId(1)).unwrap();
+        assert_eq!(
+            b1.location,
+            Some(crate::geo::Location {
+                x: -70.221_052,
+                y: 43.976_116,
+                kind: Some(crate::geo::CoordsKind::Source),
+            })
+        );
+        // Bus 2 carries explicit bus-level coordinates -> overrides substation 1.
+        let b2 = net.buses().iter().find(|b| b.id == BusId(2)).unwrap();
+        assert_eq!(
+            b2.location,
+            Some(crate::geo::Location {
+                x: -83.7430,
+                y: 42.2808,
+                kind: Some(crate::geo::CoordsKind::Source),
+            })
+        );
+        // Bus 3 and substation 2 both carry the (0.0, 0.0) sentinel -> None.
+        let b3 = net.buses().iter().find(|b| b.id == BusId(3)).unwrap();
+        assert_eq!(b3.location, None);
+        assert_eq!(net.geo(), &Some(crate::geo::source_geographic_meta()));
+    }
+
+    #[test]
+    fn geographic_offsets_follow_the_bus_header() {
+        let location = |header: &str, fields: &str| {
+            let epc = format!(
+                r#"
+title
+geo test
+!
+solution parameters
+sbase 100.0
+!
+substation data [1]
+  1 "AUBURN" : 43.976116 -70.221052
+!
+bus data [1] {header}
+  1 "BUS" 230.0 " " 0 : 0 1.0 1.0 0.0 1 1 1.1 0.9 400101 391231 0 0 1 0 {fields}
+end
+"#
+            );
+            let net = parse_pslf_source(&epc, None, &mut Diagnostics::new()).unwrap();
+            assert_eq!(net.geo().is_some(), net.buses()[0].location.is_some());
+            net.buses()[0].location
+        };
+        let prefix = "ty vsched volt angle ar zone vmax vmin date_in date_out pid L own st";
+        let station = crate::geo::source_geographic_location(-70.221_052, 43.976_116);
+        assert_eq!(
+            location(
+                &format!("{prefix} island sdmon vmax1 vmin1 dvmax subst"),
+                "1 0 1.1 0.9 0.0 1"
+            ),
+            station
+        );
+        assert_eq!(
+            location(
+                &format!("{prefix} lat lon island sdmon vmax1 vmin1 dvmax flag"),
+                "0 0 1 0 1.1 0.9 0.0 1"
+            ),
+            None
+        );
+        assert_eq!(location("", "0 0 1 0 1.1 0.9 0.0 1"), station);
+        assert_eq!(
+            location("", "42 -83 1 0 1.1 0.9 0.0 1"),
+            crate::geo::source_geographic_location(-83.0, 42.0)
+        );
+        assert_eq!(parse_signed_id("9223372036854775808"), None);
     }
 }

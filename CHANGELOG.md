@@ -5,6 +5,8 @@
 - On macOS, C clients can link the packaged library with an application
   runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
   on both Apple Silicon and Intel (#1117).
+- PSLF EPC and PSS/E RAW 34–35 and RAWX 35 imports now use available
+  bus and substation coordinates for maps (#1118).
 
 ## 0.12.8
 
