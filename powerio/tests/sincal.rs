@@ -56,6 +56,106 @@ fn balanced_profile_produces_the_existing_network_type_and_retained_binary_sourc
 }
 
 #[test]
+fn sincal_line_amperes_reach_powermodels_after_ir_normalization_and_a_cut() {
+    use powerio::PioModule;
+    let original = parsed();
+    let PioValue::BalancedNetwork(net) = original.value() else {
+        panic!("balanced")
+    };
+    let lines = net
+        .branches()
+        .iter()
+        .filter(|br| br.current_ratings.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 13);
+    let first = lines[0];
+    assert_eq!(first.current_ratings.unwrap().c_rating_a, 270.0);
+    let selected = [first.from, first.to].into_iter().collect();
+    let cut = net.subset_buses(&selected).network;
+    let module = |net| PioModule::new(PioValue::BalancedNetwork(net));
+    for (input, count) in [
+        (original.clone(), 13),
+        (module(net.to_normalized().unwrap()), 13),
+        (module(cut), 1),
+    ] {
+        let saved = helpers::serialize_module_text(&input).unwrap();
+        let restored = helpers::deserialize_module_text(&saved).unwrap();
+        for m in [&input, &restored] {
+            let out = powerio::emit(
+                m,
+                "powermodels-json",
+                Destination::memory("case.json").unwrap(),
+            )
+            .unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&bytes(out)).unwrap();
+            assert_eq!(doc["per_unit"], true);
+            let rows = doc["branch"].as_object().unwrap();
+            assert_eq!(
+                rows.values()
+                    .filter(|br| br.get("c_rating_a").is_some())
+                    .count(),
+                count
+            );
+            let row = rows
+                .values()
+                .find(|row| row["f_bus"] == first.from.0 && row["t_bus"] == first.to.0)
+                .unwrap();
+            let expected = 3.0_f64.sqrt() * 0.4 * 270.0 / 1000.0 / 100.0;
+            assert!((row["c_rating_a"].as_f64().unwrap() - expected).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn sincal_currents_require_known_matching_voltages_and_a_qualified_target() {
+    let mut m = parsed();
+    let surge = powerio::emit(&m, "surge-json", Destination::memory("case.json").unwrap()).unwrap();
+    assert!(
+        surge
+            .diagnostics()
+            .iter()
+            .any(|d| d.message().contains("Surge current units"))
+    );
+    assert!(
+        !String::from_utf8(bytes(surge))
+            .unwrap()
+            .contains("current_rating_a")
+    );
+    for kv in [0.0, 0.6] {
+        let PioValue::BalancedNetwork(net) = m.value_mut() else {
+            panic!("balanced")
+        };
+        let idx = net
+            .branches()
+            .iter()
+            .position(|br| br.current_ratings.is_some())
+            .unwrap();
+        let to = net.branches()[idx].to;
+        net.buses_mut()
+            .iter_mut()
+            .find(|bus| bus.id == to)
+            .unwrap()
+            .base_kv = kv;
+        net.branches_mut()[idx].rate_a = 5.0;
+        let out = powerio::emit(
+            &m,
+            "powermodels-json",
+            Destination::memory("case.json").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            out.diagnostics()
+                .iter()
+                .any(|d| d.message().contains("known current base"))
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&bytes(out)).unwrap();
+        let br = &doc["branch"][(idx + 1).to_string()];
+        assert!(br.get("c_rating_a").is_none());
+        assert_eq!(br["rate_a"], 0.05);
+    }
+}
+
+#[test]
 fn an_undeclared_family_is_refused_before_electrical_mapping() {
     for format in [None, Some("sincal")] {
         let options = match format {
