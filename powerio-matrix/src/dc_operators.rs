@@ -275,8 +275,7 @@ impl DcOperators {
 
         let incidence =
             crate::matrix::assemble_bus_branch_incidence(bus_ids.len(), endpoints.iter().copied());
-        let factor_weights: Vec<f64> =
-            branch_susceptance.iter().map(|value| -value).collect();
+        let factor_weights: Vec<f64> = branch_susceptance.iter().map(|value| -value).collect();
         let laplacian = crate::matrix::calc_weighted_laplacian(&incidence, &factor_weights);
         let mut operators = Self {
             bus_ids,

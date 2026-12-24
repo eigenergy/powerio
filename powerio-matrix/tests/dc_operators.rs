@@ -442,7 +442,10 @@ fn case118_injection_batch_reuses_the_grounded_matrix_for_1000_scenarios() {
             "injection-only scenarios must preserve the reduced bus axis"
         );
         let rhs = operators.calc_reference_constrained_rhs().unwrap();
-        assert_ne!(rhs, original_rhs, "scenario {scenario} changed no injections");
+        assert_ne!(
+            rhs, original_rhs,
+            "scenario {scenario} changed no injections"
+        );
         if scenario == 999 {
             last_rhs = rhs;
             last_instance = Some(instance);
