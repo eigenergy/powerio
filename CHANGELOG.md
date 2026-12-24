@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Python keeps solved bus voltage magnitudes and angles at every snapshot
+  when writing a time series to PyPSA NetCDF or HDF5. PyPSA operating
+  points now store voltage angles in radians.
 - On macOS, C clients can link the packaged library with an application
   runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
   on both Apple Silicon and Intel (#1117).
