@@ -98,10 +98,12 @@ def compare(direct, through_ravens, label: str) -> int:
         ).sort_index()
         if table == "generators":
             # The balanced converter profile has no generator setpoint slot.
-            # Its reader defaults to 1 pu; assert native target volts, rather
-            # than simply omitting this column from the comparison.
+            # These fixtures regulate locally. The reader defaults to 1 pu,
+            # so all three native target columns must equal nominal voltage.
             levels = direct.get_voltage_levels(all_attributes=True)
-            expected["target_v"] = expected["voltage_level_id"].map(levels["nominal_v"])
+            nominal = expected["voltage_level_id"].map(levels["nominal_v"])
+            for column in ("target_v", "local_target_v", "equivalent_local_target_v"):
+                expected[column] = nominal
         elif table == "operational_limits":
             # XIIDM/JIIDM carry all three ratings. The RAVENS converter profile
             # carries A/B; every missing C rating was checked above by code.

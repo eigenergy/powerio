@@ -1,7 +1,7 @@
 """Check generated phase-tap reactance with native PowSyBl (#829).
 
 Run: python evals/powsybl/check_phase_tap_base.py /path/to/powerio
-Requires pypowsybl (tested with 1.16.1). All input is synthetic and temporary.
+Requires pypowsybl (tested with 1.17.1). All input is synthetic and temporary.
 This checks imported parameters and tap steps; it does not run a power flow.
 """
 

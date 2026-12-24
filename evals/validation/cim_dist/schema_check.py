@@ -110,7 +110,11 @@ class Profile:
     """The classes, properties and enumerations of one CIM-Graph profile."""
 
     def __init__(self, name: str) -> None:
-        module = importlib.import_module(f"cimgraph.data_profile.{name}.{name}")
+        modules = {
+            VOCABULARY_PROFILE: "cimprofiles.cim17.cim17v40.cim17v40",
+            PROFILE: "cimprofiles.cim17.gridappsd_rc4_2021.rc4_2021",
+        }
+        module = importlib.import_module(modules[name])
         self.name = name
         self.namespace = module.ONTOLOGY_URI
         self.classes: dict[str, type] = {}
