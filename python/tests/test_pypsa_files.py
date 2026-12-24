@@ -236,6 +236,7 @@ def test_hdf_text_attribute_ending_in_a_period_is_kept(tmp_path):
 
 @pytest.mark.parametrize("format,suffix", [("pypsa-netcdf", ".nc"), ("pypsa-hdf5", ".h5")])
 def test_temporal_binary_roundtrip(format, suffix, tmp_path):
+    import math
     import pandas as pd
     import pypsa
     network = pypsa.Network()
@@ -243,6 +244,8 @@ def test_temporal_binary_roundtrip(format, suffix, tmp_path):
     network.add("Bus", "a", v_nom=110.0)
     network.add("Generator", "g", bus="a", p_nom=100.0, p_set=[10.0, 20.0, 30.0])
     network.add("Load", "d", bus="a", p_set=[10.0, 20.0, 30.0], q_set=[1.0, 2.0, 3.0])
+    network.buses_t.v_mag_pu = pd.DataFrame({"a": [1.01, 1.02, 1.03]}, index=network.snapshots)
+    network.buses_t.v_ang = pd.DataFrame({"a": [-0.12] * 3}, index=network.snapshots)
     source = tmp_path / ("sequence" + suffix)
     if format == "pypsa-netcdf":
         network.export_to_netcdf(source)
@@ -252,9 +255,16 @@ def test_temporal_binary_roundtrip(format, suffix, tmp_path):
     assert "TimeSeries" in module.type_name
     assert len(module.value) == 3
     emitted = pio.emit(module.sever_source(), format)
+    fresh = tmp_path / ("fresh" + suffix)
+    fresh.write_bytes(emitted.artifacts[0].data)
+    native = pypsa.Network(fresh)
+    assert native.buses_t.v_mag_pu.iloc[:, 0].tolist() == pytest.approx([1.01, 1.02, 1.03])
+    assert native.buses_t.v_ang.iloc[:, 0].tolist() == pytest.approx([-0.12] * 3)
     recovered = pio.parse(emitted.artifacts[0].data, format=format)
     assert len(recovered.value) == 3
     for index, expected in enumerate([10.0, 20.0, 30.0]):
         point = recovered.value[index]
         network_value = point.network if hasattr(point, "network") else point
         assert network_value.loads[0]["p"] == pytest.approx(expected)
+        assert network_value.buses[0]["vm"] == pytest.approx([1.01, 1.02, 1.03][index])
+        assert network_value.buses[0]["va"] == pytest.approx(math.degrees(-0.12))
