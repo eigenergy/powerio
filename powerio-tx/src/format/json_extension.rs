@@ -8,7 +8,7 @@
 //! with a key of the same name still reads.
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::network::{
@@ -161,12 +161,8 @@ pub(super) fn read_branch(branch: &mut Branch) {
 #[derive(Deserialize)]
 struct StatedRatingSet {
     name: String,
-    #[serde(deserialize_with = "unlimited_when_null")]
+    #[serde(deserialize_with = "crate::thermal_limit::deserialize_unlimited_when_null")]
     rate_mva: f64,
-}
-
-fn unlimited_when_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
 }
 
 pub(super) fn write_generator(generator: &Generator, row: &mut Map<String, Value>) {
