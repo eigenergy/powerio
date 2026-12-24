@@ -268,3 +268,50 @@ def test_temporal_binary_roundtrip(format, suffix, tmp_path):
         assert network_value.loads[0]["p"] == pytest.approx(expected)
         assert network_value.buses[0]["vm"] == pytest.approx([1.01, 1.02, 1.03][index])
         assert network_value.buses[0]["va"] == pytest.approx(math.degrees(-0.12))
+
+
+@pytest.mark.parametrize("format,suffix", [("pypsa-netcdf", ".nc"), ("pypsa-hdf5", ".h5")])
+def test_temporal_binary_operating_point_angles(format, suffix, tmp_path):
+    import pandas as pd
+    import pypsa
+    network = pypsa.Network()
+    network.set_snapshots(pd.date_range("2026-01-01", periods=2, freq="h"))
+    network.add("Bus", "a", v_nom=110.0)
+    network.buses_t.v_ang = pd.DataFrame({"a": [-0.1, 0.2]}, index=network.snapshots)
+    source = tmp_path / ("points" + suffix)
+    if format == "pypsa-netcdf":
+        network.export_to_netcdf(source)
+    else:
+        network.export_to_hdf5(source)
+    module = pio.parse(source)
+    assert "OperatingPoint" in module.type_name
+    fresh = tmp_path / ("fresh" + suffix)
+    pio.emit(module.sever_source(), format, destination=fresh)
+    native = pypsa.Network(fresh)
+    assert native.buses_t.v_ang.iloc[:, 0].tolist() == pytest.approx([-0.1, 0.2])
+
+
+@pytest.mark.parametrize("format,suffix", [("pypsa-netcdf", ".nc"), ("pypsa-hdf5", ".h5")])
+def test_binary_solved_magnitude_can_differ_from_its_setpoint(format, suffix, tmp_path):
+    import pandas as pd
+    import pypsa
+    network = pypsa.Network()
+    network.set_snapshots(pd.date_range("2026-01-01", periods=2, freq="h"))
+    network.add("Bus", "Z", v_nom=110.0, v_mag_pu_set=1.05)
+    network.add("Bus", "M", v_nom=110.0)
+    network.add("Generator", "g", bus="Z", control="Slack", p_nom=10.0)
+    network.buses_t.v_mag_pu = pd.DataFrame(
+        {"M": [0.92, 0.93], "Z": [1.0, 1.0]}, index=network.snapshots)
+    source = tmp_path / ("state" + suffix)
+    if format == "pypsa-netcdf":
+        network.export_to_netcdf(source)
+    else:
+        network.export_to_hdf5(source)
+    native = pypsa.Network(source)
+    assert native.buses_t.v_mag_pu["Z"].tolist() == pytest.approx([1.0, 1.0])
+    module = pio.parse(source)
+    fresh = tmp_path / ("copy" + suffix)
+    pio.emit(module.sever_source(), format, destination=fresh)
+    copy = pypsa.Network(fresh)
+    assert copy.buses_t.v_mag_pu["Z"].tolist() == pytest.approx([1.0, 1.0])
+    assert copy.buses_t.v_mag_pu["M"].tolist() == pytest.approx([0.92, 0.93])

@@ -1904,6 +1904,8 @@ mod tests {
             unreachable!();
         };
         assert!((later.bus_voltage_magnitude(powerio_tx::BusId(2)).unwrap() - 0.97).abs() < 1e-12);
+        let angle = later.bus_voltage_angle(powerio_tx::BusId(2)).unwrap();
+        assert!((angle - (-2.0_f64).to_radians()).abs() < 1e-12);
     }
 
     #[test]

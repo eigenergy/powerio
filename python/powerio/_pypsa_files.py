@@ -232,6 +232,14 @@ def parse(source: Any, format: str, *, name: str | None = None):
             network.import_from_hdf5(_sanitized_hdf(path, directory / "safe.h5"))
         folder = directory / "csv"
         network.export_to_csv_folder(folder)
+        # PyPSA omits columns equal to the default throughout the series.
+        # For a solved voltage this loses information: an absent CSV column
+        # falls back to the bus setpoint, which can differ from 1 pu.
+        vm = network.components["buses"].dynamic["v_mag_pu"]
+        if vm.size > MAX_BYTES // 8:
+            raise ValueError("PyPSA temporal arrays exceed the 64 MiB acquisition limit")
+        if not vm.empty and vm.eq(1.0).all().any():
+            vm.reset_index(drop=True).to_csv(folder / "buses-v_mag_pu.csv")
         files: dict[str, bytes] = {}
         total = 0
         for entry in sorted(folder.iterdir()):
