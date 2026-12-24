@@ -24,7 +24,7 @@ use crate::network::{
     BalancedNetwork, BalancedNetworkTables, Branch, BranchCurrentRatings, BranchRatingSet, Bus,
     BusId, BusType, Extras, IMPEDANCE_CORRECTION_APPLIED_EXTRA, IMPEDANCE_CORRECTION_NOMINAL_EXTRA,
     ImpedanceCorrectionVariable, SourceFormat, current_base, current_correction_nominal,
-    remember_current_base,
+    remember_current_base, uses_current_tags,
 };
 
 /// The nominal impedance an earlier impedance correction recorded in `extras`
@@ -753,10 +753,13 @@ impl BalancedNetwork {
         // Retain the basis of the rated section, without claiming that
         // either source row's identifiers describe the new branch.
         let mut extras = Extras::new();
-        if let Some(base) = sections
-            .iter()
-            .filter(|s| s.current_ratings.is_some())
-            .find_map(|s| current_base(self, &s.extras))
+        // A native ampere source still carries its basis after folding.
+        // Only copy per-row tags when the network relies on those tags.
+        if uses_current_tags(self.source_format())
+            && let Some(base) = sections
+                .iter()
+                .filter(|s| s.current_ratings.is_some())
+                .find_map(|s| current_base(self, &s.extras))
         {
             remember_current_base(&mut extras, base);
         }

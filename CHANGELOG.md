@@ -8,6 +8,9 @@
 - PSLF EPC and PSS/E RAW 34–35 and RAWX 35 imports now use available
   bus and substation coordinates for maps (#1118).
 
+- Balanced SINCAL line currents now reach PowerModels JSON in per unit
+  when both terminal voltages are known, positive and equal (#841).
+
 ## 0.12.8
 
 ### Network identity and units

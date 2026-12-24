@@ -62,7 +62,9 @@ Folding line sections through a passthrough bus keeps the current base
 of the rated section. If both PowerModels sections state currents,
 reduction requires a common known base before comparing their limits.
 
-For interchange with ampere limits, one compact rating can be converted
+Balanced SINCAL lines carry amperes after the reader scales the kA rating
+by the parallel circuit count and derating factor. As with other ampere
+limits, one compact rating can be converted
 when both nominal line-to-line voltages are known, positive and equal.
 At voltage `V` kV, `I` A corresponds to `√3 × V × I / 1000` MVA at
 nominal voltage. Unequal voltage levels need separate terminal limits.
