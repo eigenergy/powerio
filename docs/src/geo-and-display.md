@@ -74,16 +74,18 @@ identical. A branch can also have a polyline route (`Branch.route`,
 `DistLine.route`) when the source provides intermediate geometry. Without one,
 a renderer draws the branch endpoint to endpoint from the bus locations.
 
-The coordinate space belongs to the network, and a point sets its own `kind`
-only when its origin differs from the network default. For geographic
-coordinates, `x` is longitude and `y` is latitude, which is GeoJSON axis order,
+The network sets the coordinate space. A point inherits the network’s
+`kind` unless it specifies its own. For geographic coordinates, `x` is
+longitude and `y` is latitude, which is GeoJSON axis order,
 and a missing CRS means EPSG:4326. `kind` says whether the coordinates came
 from the source, a generated layout, a manual edit, or a derived transform.
 
 ## Harvest and emit
 
-A parser promotes source coordinates into `location`, sets the space, and
-removes the raw keys from `extras`. Writers read `location`.
+The table lists the fields readers use to populate `location` on import.
+Writers use `location` where the target supports it. PSS/E can retain
+substation coordinates separately, so editing a bus location does not
+update the original substation record.
 
 | Format | Fields | Space |
 | --- | --- | --- |
