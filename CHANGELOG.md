@@ -14,6 +14,9 @@
   on both Apple Silicon and Intel (#1117, #1120). Relink existing clients
   that recorded the build machine's absolute library path.
 
+- Balanced SINCAL line currents now reach PowerModels JSON in per unit
+  when both terminal voltages are known, positive and equal (#841).
+
 ## 0.12.8
 
 ### Network identity and units

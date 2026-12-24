@@ -46,7 +46,11 @@ pub(crate) enum CurrentBase {
 pub(crate) fn ampere_source(source: SourceFormat) -> bool {
     matches!(
         source,
-        SourceFormat::Xiidm | SourceFormat::Jiidm | SourceFormat::Cgmes | SourceFormat::Ucte
+        SourceFormat::Xiidm
+            | SourceFormat::Jiidm
+            | SourceFormat::Cgmes
+            | SourceFormat::Ucte
+            | SourceFormat::Sincal
     )
 }
 
