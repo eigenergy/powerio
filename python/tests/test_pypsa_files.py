@@ -235,7 +235,8 @@ def test_hdf_text_attribute_ending_in_a_period_is_kept(tmp_path):
 
 
 @pytest.mark.parametrize("format,suffix", [("pypsa-netcdf", ".nc"), ("pypsa-hdf5", ".h5")])
-def test_temporal_binary_roundtrip(format, suffix, tmp_path):
+@pytest.mark.parametrize("retain", [False, True])
+def test_temporal_binary_roundtrip(format, suffix, retain, tmp_path):
     import math
     import pandas as pd
     import pypsa
@@ -254,7 +255,7 @@ def test_temporal_binary_roundtrip(format, suffix, tmp_path):
     module = pio.parse(source)
     assert "TimeSeries" in module.type_name
     assert len(module.value) == 3
-    emitted = pio.emit(module.sever_source(), format)
+    emitted = pio.emit(module if retain else module.sever_source(), format)
     fresh = tmp_path / ("fresh" + suffix)
     fresh.write_bytes(emitted.artifacts[0].data)
     native = pypsa.Network(fresh)

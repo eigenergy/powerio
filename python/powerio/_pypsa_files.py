@@ -398,16 +398,23 @@ def _network(module, directory: Path):
         dynamic.setdefault((name, column), []).append(values)
 
     bases = _fixed_rating_bases(series)
-    for point in series:
+    for index, point in enumerate(series):
         current, findings = _static_network(pio.PioModule.from_value(point), directory / "csv")
         diagnostics.extend(findings)
         _restate_ratings(current.components["lines"].static, bases, "line", impedance=False)
         _restate_ratings(current.components["transformers"].static, bases, "transformer", impedance=True)
-        # Capture the CSV writer's single snapshot before set_snapshots
-        # reindexes it. These state variables have no static equivalent.
+        # A fresh CSV contains one snapshot. A retained CSV can contain
+        # the entire original series, including no solved results at all.
+        # Read the point before set_snapshots reindexes the first frame.
         buses = current.components["buses"]
         for column in ("v_mag_pu", "v_ang"):
-            collect("buses", column, buses.dynamic[column].loc[:, buses.static.index].iloc[0])
+            frame = buses.dynamic[column]
+            if frame.empty:
+                continue
+            if len(frame) not in (1, len(series)):
+                raise ValueError(f"Unexpected PyPSA snapshot count for buses.{column}")
+            row = frame.iloc[0 if len(frame) == 1 else index]
+            collect("buses", column, row.loc[buses.static.index])
         if network is None:
             network = current
             network.set_snapshots(snapshots)
