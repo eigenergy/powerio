@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On macOS, C clients can link the packaged library with an application
+  runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
+  on both Apple Silicon and Intel (#1117).
+
 ## 0.12.8
 
 ### Network identity and units
