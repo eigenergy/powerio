@@ -40,6 +40,13 @@ fn row_identity(uid: Option<&str>, table: &str, row: usize) -> String {
     uid.map_or_else(|| format!("{table}:{row}"), str::to_owned)
 }
 
+fn no_reference_bus_error() -> Error {
+    Error::new(
+        &codes::BUILD_INSTANCE_NO_REFERENCE_BUS,
+        "the instance states no reference bus to ground the system",
+    )
+}
+
 /// The reference constrained linear system: the positive definite matrix a
 /// sparse solver factors, its right hand side, and the mapping from reduced
 /// rows back to bus rows.
@@ -108,6 +115,14 @@ pub struct DcOperators {
     analysis_sources: Vec<AnalysisBranchSource>,
     /// `n × m`, `+1` at the from bus and `-1` at the to bus of each branch.
     incidence: SparseMatrix,
+    /// Positive bus Laplacian, assembled once from the topology-dependent
+    /// incidence and branch weights. Injection-only updates never rebuild it.
+    laplacian: SparseMatrix,
+    /// Grounded Laplacian for the current reference-bus row set. It is rebuilt
+    /// only when that set changes, not for ordinary operating-point updates.
+    reference_constrained_matrix: Option<SparseMatrix>,
+    /// Reduced matrix row to analysis bus row, aligned with the cached matrix.
+    retained_rows: Vec<usize>,
     /// Public per branch susceptance, PowerModels signs.
     branch_susceptance: Vec<f64>,
     /// Per branch phase shift, radians (zero when the formula carries
@@ -260,6 +275,9 @@ impl DcOperators {
 
         let incidence =
             crate::matrix::assemble_bus_branch_incidence(bus_ids.len(), endpoints.iter().copied());
+        let factor_weights: Vec<f64> =
+            branch_susceptance.iter().map(|value| -value).collect();
+        let laplacian = crate::matrix::calc_weighted_laplacian(&incidence, &factor_weights);
         let mut operators = Self {
             bus_ids,
             source_bus_ids,
@@ -272,6 +290,9 @@ impl DcOperators {
             options: *options,
             analysis_sources: active_analysis_sources,
             incidence,
+            laplacian,
+            reference_constrained_matrix: None,
+            retained_rows: Vec::new(),
             branch_susceptance,
             shift_radians,
             endpoints,
@@ -378,8 +399,19 @@ impl DcOperators {
             }
         }
         self.net_injection = net_injection;
-        self.reference_rows = reference_rows;
         self.reference_va_radians = reference_va_radians;
+        if reference_rows != self.reference_rows {
+            self.reference_rows = reference_rows;
+            if self.reference_rows.is_empty() {
+                self.reference_constrained_matrix = None;
+                self.retained_rows.clear();
+            } else {
+                let grounding = crate::matrix::Grounding::new(&self.reference_rows);
+                self.retained_rows = grounding.full_of_reduced(self.bus_ids.len());
+                self.reference_constrained_matrix =
+                    Some(crate::matrix::ground_with(&self.laplacian, &grounding));
+            }
+        }
         Ok(())
     }
 
@@ -534,48 +566,69 @@ impl DcOperators {
         ))
     }
 
-    /// Calculate the reference constrained linear system over the internal positive
-    /// factor weights: the reference grounded positive semidefinite matrix
-    /// `L = -B` with reference rows and columns removed, and the right hand
-    /// side at the retained buses is `p - p_shift` (from `p = -B va +
-    /// p_shift`) plus the coupling carried in from every eliminated
-    /// reference bus's stated angle, radians, so `L_grounded va = rhs`
-    /// solves the stated problem with each reference bus fixed at the angle
-    /// it states rather than at zero. Sign conversion from the public
-    /// susceptances is confined to this fill.
+    /// Borrow the reference-grounded positive Laplacian used by repeated DC
+    /// solves. It is assembled once during construction and retained across
+    /// injection-only updates. A change to the reference-bus row set rebuilds
+    /// this matrix; changes to branch data are rejected by [`Self::update`].
+    ///
+    /// A solver can factor this matrix once, then use
+    /// [`calc_reference_constrained_rhs`](Self::calc_reference_constrained_rhs)
+    /// after each injection update. The returned borrow prevents mutation of
+    /// the operators while the matrix is being accessed.
+    ///
+    /// # Errors
+    /// The instance has no reference row.
+    pub fn reference_constrained_matrix(&self) -> Result<&SparseMatrix, Error> {
+        self.reference_constrained_matrix
+            .as_ref()
+            .ok_or_else(no_reference_bus_error)
+    }
+
+    /// Reduced matrix row to analysis bus row for the current reference set.
+    ///
+    /// # Errors
+    /// The instance has no reference row.
+    pub fn reference_constrained_rows(&self) -> Result<&[usize], Error> {
+        if self.reference_constrained_matrix.is_none() {
+            return Err(no_reference_bus_error());
+        }
+        Ok(&self.retained_rows)
+    }
+
+    /// Calculate only the right hand side for the current operating point.
+    /// This is the scenario-batch path: the grounded matrix returned by
+    /// [`reference_constrained_matrix`](Self::reference_constrained_matrix)
+    /// is unchanged for injection-only updates, so an external sparse solver
+    /// can reuse its factorization.
+    ///
+    /// # Errors
+    /// The instance has no reference row.
+    pub fn calc_reference_constrained_rhs(&self) -> Result<Vec<f64>, Error> {
+        self.reference_constrained_matrix()?;
+        let shift_injection = self.calc_bus_phase_shift_injection();
+        let reference_load =
+            crate::matrix::calc_csr_product(&self.laplacian, &self.reference_va_radians);
+        Ok(self
+            .retained_rows
+            .iter()
+            .map(|&row| self.net_injection[row] - shift_injection[row] - reference_load[row])
+            .collect())
+    }
+
+    /// Calculate the complete reference constrained linear system for one
+    /// operating point. The matrix is cloned from the cached grounded matrix;
+    /// the Laplacian itself is not rebuilt. For repeated injections, prefer
+    /// [`reference_constrained_matrix`](Self::reference_constrained_matrix)
+    /// with [`calc_reference_constrained_rhs`](Self::calc_reference_constrained_rhs).
     ///
     /// # Errors
     /// An instance with no reference row.
     pub fn calc_reference_constrained_system(&self) -> Result<ReferenceConstrainedSystem, Error> {
-        if self.reference_rows.is_empty() {
-            return Err(Error::new(
-                &codes::BUILD_INSTANCE_NO_REFERENCE_BUS,
-                "the instance states no reference bus to ground the system",
-            ));
-        }
-        // The internal positive factor weights are the negated public
-        // susceptances; the grounded matrix is the crate's one weighted
-        // Laplacian with the reference rows and columns removed.
-        let weights: Vec<f64> = self.branch_susceptance.iter().map(|b| -b).collect();
-        let laplacian = crate::matrix::calc_weighted_laplacian(&self.incidence, &weights);
-        let shift_injection = self.calc_bus_phase_shift_injection();
-        let injection: Vec<f64> = self
-            .net_injection
-            .iter()
-            .zip(&shift_injection)
-            .map(|(p, shift)| p - shift)
-            .collect();
-        let reference_va: Vec<f64> = self
-            .reference_rows
-            .iter()
-            .map(|&row| self.reference_va_radians[row])
-            .collect();
-        Ok(calc_reference_constrained_system(
-            &laplacian,
-            &self.reference_rows,
-            &reference_va,
-            &injection,
-        ))
+        Ok(ReferenceConstrainedSystem {
+            matrix: self.reference_constrained_matrix()?.clone(),
+            rhs: self.calc_reference_constrained_rhs()?,
+            retained_rows: self.reference_constrained_rows()?.to_vec(),
+        })
     }
 }
 
