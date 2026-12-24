@@ -149,3 +149,26 @@ Q
         Some(powerio::DynamicModel::Sexs(s)) if (s.ta_tb - 0.2).abs() < 1e-12
     ));
 }
+
+#[test]
+fn dynamics_guide_matches_supported_models_and_parameter_counts() {
+    let (_, table) = include_str!("../../docs/src/dynamics.md")
+        .split_once("| DYR model | Parameters |")
+        .expect("DYR model table");
+    let mut documented = table
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let (model, count) = line.trim_matches('|').split_once('|').unwrap();
+            (
+                model.trim().trim_matches('`'),
+                count.trim().parse::<usize>().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut supported = powerio::SUPPORTED_MODELS.to_vec();
+    documented.sort_unstable();
+    supported.sort_unstable();
+    assert_eq!(documented, supported);
+}

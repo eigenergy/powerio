@@ -17,11 +17,13 @@
   IEEE Common Data Format are parse only, though a complete `AcScucSolution`
   does emit the official GO Challenge 3 solution file.
 - PowerIO does not solve anything; instances feed external solvers.
-- Transient-stability `.dyr` files parse into a loss-preserving `DynamicCase`
-  and pair with a steady-state `BalancedNetwork` through `DynamicStudy`. The
-  current link check validates bus references only; model-specific device
-  schemas, typed machine/control views, cross-format dynamics conversion, and
-  PowerWorld AUX dynamics views remain future work. See [Dynamics and DYR](dynamics.md).
+- Rust preserves PSS/E `.dyr` records in a `DynamicCase`.
+  `DynamicStudy::unresolved_buses()` checks bus numbers only.
+  `DynamicStudy::machines()` matches supported machine and control models
+  to generators by bus and machine ID and reports records it cannot link.
+  Other models remain available as raw records. PowerIO does not simulate
+  dynamics or convert them to DYD, SWI or PowerWorld AUX. See
+  [the supported models and linking rules](dynamics.md#typed-model-views-and-generator-linking).
 - Balanced to multiconductor construction, load linearized multiconductor
   admittance from an operating point, and a general multi period planning
   instance are not part of 0.12.
