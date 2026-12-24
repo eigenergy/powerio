@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "powerio"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "num-complex",
  "powerio-archive",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-archive"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "memchr",
  "powerio-core",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-core"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "errno",
  "libc",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-dist"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "memchr",
  "num-complex",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-matrix"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "faer",
  "num-complex",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-prob"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "powerio-core",
  "powerio-dist",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-synth"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "powerio-tx",
  "rand",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-tnd"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "num-complex",
  "powerio-archive",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-tx"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "lexical-core",
  "memchr",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "powerio-water"
-version = "0.12.8"
+version = "0.12.9"
 dependencies = [
  "powerio-core",
  "serde",

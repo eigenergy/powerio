@@ -2,17 +2,27 @@
 
 ## Unreleased
 
-- Python keeps solved bus voltage magnitudes and angles at every snapshot
-  when writing a time series to PyPSA NetCDF or HDF5. PyPSA operating
-  points now store voltage angles in radians.
+## 0.12.9
+
+- PSLF EPC, PSS/E RAW 34 and 35, and RAWX 35 readers retain bus locations
+  from source coordinates and substation assignments (#1118, @klamike).
+- Sparse matrices with more than 2³² possible positions can now be
+  assembled on 32-bit targets such as WebAssembly without overflowing
+  a 32-bit coordinate key (#1119, @klamike).
+- PyPSA voltage-only imports now store operating point angles in radians.
+  Reimport affected source files. Python keeps solved voltages across
+  snapshots when writing PyPSA NetCDF and HDF5 (#1124).
+- Balanced SINCAL line currents now reach PowerModels JSON in per unit
+  when both terminal voltages are known, positive and equal (#841, #1125).
 - On macOS, C clients can link the packaged library with an application
   runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
-  on both Apple Silicon and Intel (#1117).
-- PSLF EPC and PSS/E RAW 34–35 and RAWX 35 imports now use available
-  bus and substation coordinates for maps (#1118).
-
-- Balanced SINCAL line currents now reach PowerModels JSON in per unit
-  when both terminal voltages are known, positive and equal (#841).
+  on both Apple Silicon and Intel (#1117, #1120). Relink existing clients
+  that recorded the build machine's absolute library path.
+- Rust applications that use SINCAL and pin `rusqlite` 0.43 need to align
+  their SQLite dependencies with `rusqlite` 0.44. Applications without
+  SINCAL can disable the default feature (#1116).
+- The DYR guide lists all 12 typed models and explains which checks
+  link models to generators (#958, #1123).
 
 ## 0.12.8
 
