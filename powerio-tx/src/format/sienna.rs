@@ -1569,13 +1569,22 @@ mod tests {
 
     #[test]
     fn absent_null_zero_and_finite_ratings_share_the_common_codec() {
-        assert_eq!(thermal_limit(&json!({}), "rating", 1.0).unwrap(), f64::INFINITY);
+        assert_eq!(
+            thermal_limit(&json!({}), "rating", 1.0).unwrap(),
+            f64::INFINITY
+        );
         assert_eq!(
             thermal_limit(&json!({"rating": null}), "rating", 1.0).unwrap(),
             f64::INFINITY
         );
-        assert_eq!(thermal_limit(&json!({"rating": 0.0}), "rating", 1.0).unwrap(), 0.0);
-        assert_eq!(thermal_limit(&json!({"rating": 250.0}), "rating", 0.01).unwrap(), 2.5);
+        assert_eq!(
+            thermal_limit(&json!({"rating": 0.0}), "rating", 1.0).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": 250.0}), "rating", 0.01).unwrap(),
+            2.5
+        );
         assert!(thermal_limit(&json!({"rating": -1.0}), "rating", 1.0).is_err());
     }
     #[test]

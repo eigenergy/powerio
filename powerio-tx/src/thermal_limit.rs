@@ -33,7 +33,9 @@ pub(crate) fn from_option(value: Option<f64>) -> Result<f64> {
 /// Decode the JSON spelling used by rating extensions: null means unlimited,
 /// while a numeric zero remains a finite zero rating. The field itself must
 /// still be present in the containing object.
-pub(crate) fn deserialize_unlimited_when_null<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+pub(crate) fn deserialize_unlimited_when_null<'de, D>(
+    deserializer: D,
+) -> std::result::Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -88,12 +90,9 @@ mod tests {
             rate_mva: f64,
         }
 
-        let unlimited: StatedRating =
-            serde_json::from_str(r#"{"rate_mva":null}"#).unwrap();
-        let zero: StatedRating =
-            serde_json::from_str(r#"{"rate_mva":0.0}"#).unwrap();
-        let finite: StatedRating =
-            serde_json::from_str(r#"{"rate_mva":12.5}"#).unwrap();
+        let unlimited: StatedRating = serde_json::from_str(r#"{"rate_mva":null}"#).unwrap();
+        let zero: StatedRating = serde_json::from_str(r#"{"rate_mva":0.0}"#).unwrap();
+        let finite: StatedRating = serde_json::from_str(r#"{"rate_mva":12.5}"#).unwrap();
 
         assert_eq!(unlimited.rate_mva, f64::INFINITY);
         assert_eq!(zero.rate_mva, 0.0);
