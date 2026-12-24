@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+## 0.12.9
+
+- PSLF EPC and PSS/E RAW and RAWX readers retain bus locations from
+  source coordinates and substation assignments (#1118, @klamike).
+- Sparse matrices with more than 2³² possible positions can now be
+  assembled on 32-bit targets such as WebAssembly without overflowing
+  a 32-bit coordinate key (#1119, @klamike).
 - On macOS, C clients can link the packaged library with an application
   runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
-  on both Apple Silicon and Intel (#1117).
+  on both Apple Silicon and Intel (#1117, #1120). Relink existing clients
+  that recorded the build machine's absolute library path.
 
 ## 0.12.8
 

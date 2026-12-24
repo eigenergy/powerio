@@ -81,6 +81,11 @@ change in the linked pull request.
   revision-34 node-column and two-winding magnetizing-admittance corrections
   in [#593](https://github.com/eigenergy/powerio/pull/593). The wider issue
   remains open for its other findings.
+- [samtalki](https://github.com/samtalki) reproduced the absolute library
+  path in both macOS C archives in
+  [#1117](https://github.com/eigenergy/powerio/issues/1117). The packaging
+  fix and relocated client tests are in
+  [#1120](https://github.com/eigenergy/powerio/pull/1120).
 
 These are selected merged contributions for each listed person, not a complete
 catalog of their work. See [Contributor credit](CONTRIBUTING.md#contributor-credit)
