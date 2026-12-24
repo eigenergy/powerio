@@ -238,6 +238,7 @@ def test_hdf_text_attribute_ending_in_a_period_is_kept(tmp_path):
 @pytest.mark.parametrize("retain", [False, True])
 def test_temporal_binary_roundtrip(format, suffix, retain, tmp_path):
     import math
+
     import pandas as pd
     import pypsa
     network = pypsa.Network()
