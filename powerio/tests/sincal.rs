@@ -107,6 +107,36 @@ fn sincal_line_amperes_reach_powermodels_after_ir_normalization_and_a_cut() {
 }
 
 #[test]
+fn folding_sincal_lines_keeps_amperes_without_exporting_internal_tags() {
+    let mut m = parsed();
+    let PioValue::BalancedNetwork(net) = m.value_mut() else {
+        panic!("balanced")
+    };
+    // With its only load removed, bus 10 joins the 3–10 and 10–11 lines.
+    net.loads_mut().retain(|load| load.bus.0 != 10);
+    assert_eq!(net.reduce_passthrough_buses(), 1);
+    for network in [net.clone(), net.to_normalized().unwrap()] {
+        let out = powerio::emit(
+            &powerio::PioModule::new(PioValue::BalancedNetwork(network)),
+            "powermodels-json",
+            Destination::memory("case.json").unwrap(),
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes(out)).unwrap();
+        assert!(!text.contains("org.eigenergy.powerio.powermodels.current"));
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let folded = doc["branch"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|br| br["f_bus"] == 3 && br["t_bus"] == 11)
+            .unwrap();
+        let expected = 3.0_f64.sqrt() * 0.4 * 270.0 / 1000.0 / 100.0;
+        assert!((folded["c_rating_a"].as_f64().unwrap() - expected).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn sincal_currents_require_known_matching_voltages_and_a_qualified_target() {
     let mut m = parsed();
     let surge = powerio::emit(&m, "surge-json", Destination::memory("case.json").unwrap()).unwrap();

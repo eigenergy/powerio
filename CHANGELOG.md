@@ -5,6 +5,7 @@
 - On macOS, C clients can link the packaged library with an application
   runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
   on both Apple Silicon and Intel (#1117).
+
 - Balanced SINCAL line currents now reach PowerModels JSON in per unit
   when both terminal voltages are known, positive and equal (#841).
 
