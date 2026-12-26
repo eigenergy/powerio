@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add the `powerio-gas` crate with transmission networks, optional link
+  bounds, dispatchable deliveries and signed transfers, and interval schedules.
+  Pressures are in bar absolute, signed flows in kg/s, and inventories in kg.
+
 ## 0.12.9
 
 - PSLF EPC, PSS/E RAW 34 and 35, and RAWX 35 readers retain bus locations

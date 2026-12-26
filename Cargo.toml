@@ -13,6 +13,7 @@ members = [
     "powerio-capi",
     "powerio-dist",
     "powerio-water",
+    "powerio-gas",
     "powerio-wasm",
     "tests/facade-only",
 ]
@@ -34,6 +35,7 @@ default-members = [
     "powerio-cli",
     "powerio-dist",
     "powerio-water",
+    "powerio-gas",
     "tests/facade-only",
 ]
 # The fuzz harnesses need nightly + cargo-fuzz; they build on their own (see
