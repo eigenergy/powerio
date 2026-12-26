@@ -4,9 +4,7 @@ SHA-256 of the fixture: `b04a6e8bd9b003aa44a21fae8f25f654fe2f2317b0c3fb2ebf0f320
 
 The integration test checks values obtained with `GasModels.parse_matgas(path)` in GasModels.jl 0.13.5. For the first SI pipe the expected coefficient in bar²/(kg/s)² is `1e-10 / GasModels._calc_pipe_resistance(pipe, 1.0, 1.0, 1.0, data["sound_speed"])`. All five transfers are dispatchable with zero nominal withdrawal. Their ranges, nominations and prices are checked individually in the typed projection.
 
-## Scope of the field comparison
-
-The following comparison used Julia 1.12.6 and the pinned GasModels.jl 0.13.5 source above. `GasModels.parse_matgas` read each original file. For a successful PowerIO projection, the comparison checked node IDs, endpoint orientation, absolute pressures after equipment bounds, pipe coefficients, compressor limits, and the bounds, nominations, dispatch flags and prices of active terminals. Each accepted case also retained its original bytes and round-tripped through gas JSON.
+Reproduce these results with the [evaluation runner](../../../../evals/matgas/README.md), Julia 1.12.6, and the pinned source above. `GasModels.parse_matgas` read each original file. For a successful PowerIO projection, the comparison checked node IDs, endpoint orientation, absolute pressures after equipment bounds, pipe coefficients, compressor limits, and the bounds, nominations, dispatch flags and prices of active terminals. Each accepted case also retained its original bytes and round-tripped through gas JSON.
 
 | Original case | PowerIO result |
 | --- | --- |

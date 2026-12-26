@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 const SOURCE_LIMIT: usize = 8 * 1024 * 1024;
 
 use crate::diagnostics::codes::{
-    MATGAS_DEVICE, MATGAS_INVALID, MATGAS_OMITTED, MATGAS_PRESSURE, MATGAS_PRICE,
+    MATGAS_BOUND, MATGAS_DEVICE, MATGAS_INVALID, MATGAS_OMITTED, MATGAS_PRESSURE, MATGAS_PRICE,
     MATGAS_UNSUPPORTED,
 };
 
@@ -76,6 +76,76 @@ fn separator(s: &str) -> bool {
     matches!(s, "\n" | ";")
 }
 
+// The field order is the projected prefix of GasModels' standard tables.
+fn projected_columns(name: &str) -> Option<(usize, &'static str)> {
+    Some(match name {
+        "junction" => (6, "id p_min p_max p_nominal junction_type status"),
+        "pipe" => (
+            9,
+            "id fr_junction to_junction diameter length friction_factor p_min p_max status is_bidirectional",
+        ),
+        "compressor" => (
+            13,
+            "id fr_junction to_junction c_ratio_min c_ratio_max power_max flow_min flow_max inlet_p_min inlet_p_max outlet_p_min outlet_p_max status operating_cost directionality",
+        ),
+        "regulator" => (
+            8,
+            "id fr_junction to_junction reduction_factor_min reduction_factor_max flow_min flow_max status directionality",
+        ),
+        "valve" => (4, "id fr_junction to_junction status"),
+        "short_pipe" => (4, "id fr_junction to_junction status is_bidirectional"),
+        "receipt" => (
+            7,
+            "id junction_id injection_min injection_max injection_nominal is_dispatchable status offer_price",
+        ),
+        "delivery" => (
+            7,
+            "id junction_id withdrawal_min withdrawal_max withdrawal_nominal is_dispatchable status bid_price",
+        ),
+        "transfer" => (
+            7,
+            "id junction_id withdrawal_min withdrawal_max withdrawal_nominal is_dispatchable status bid_price offer_price",
+        ),
+        _ => return None,
+    })
+}
+
+fn check_header(name: &str, names: &[&str], rows: &mut [Vec<&str>]) -> Result<(), Error> {
+    let Some((required, columns)) = projected_columns(name) else {
+        return Ok(());
+    };
+    let fields: Vec<_> = columns.split_whitespace().collect();
+    let indices: Vec<_> = fields
+        .iter()
+        .map(|field| names.iter().position(|n| n == field))
+        .collect();
+    if indices[..required]
+        .iter()
+        .copied()
+        .ne((0..required).map(Some))
+        || !indices.iter().flatten().is_sorted()
+    {
+        return Err(bad(format!(
+            "mgc.{name}: expected canonical columns starting with {}",
+            fields[..required].join(" ")
+        )));
+    }
+    for row in rows {
+        if row.len() != names.len() {
+            return Err(bad(format!(
+                "mgc.{name} row {}: header and row have different column counts",
+                row[0]
+            )));
+        }
+        let width = indices.iter().rposition(Option::is_some).unwrap_or(0) + 1;
+        *row = indices[..width]
+            .iter()
+            .map(|i| i.map_or("", |i| row[i]))
+            .collect();
+    }
+    Ok(())
+}
+
 impl<'a> Tables<'a> {
     fn parse(data: &'a str) -> Result<Self, Error> {
         let mut tables = Self::default();
@@ -116,25 +186,6 @@ impl<'a> Tables<'a> {
             }
             match next.next() {
                 Some("[") => {
-                    if let Some(names) = header.take() {
-                        if matches!(
-                            name,
-                            "junction"
-                                | "pipe"
-                                | "compressor"
-                                | "regulator"
-                                | "valve"
-                                | "short_pipe"
-                                | "receipt"
-                                | "delivery"
-                                | "transfer"
-                        ) {
-                            return Err(bad(format!(
-                                "mgc.{name}: named columns are unsupported on this standard table"
-                            )));
-                        }
-                        tables.headers.insert(name, names);
-                    }
                     let mut rows = Vec::new();
                     let mut row = Vec::new();
                     loop {
@@ -154,6 +205,10 @@ impl<'a> Tables<'a> {
                         } else {
                             row.push(value);
                         }
+                    }
+                    if let Some(names) = header.take() {
+                        check_header(name, &names, &mut rows)?;
+                        tables.headers.insert(name, names);
                     }
                     tables.rows.insert(name, rows);
                 }
@@ -199,6 +254,10 @@ fn flag(row: &[&str], index: usize) -> Result<bool, Error> {
         1.0 => Ok(true),
         _ => Err(bad(format!("invalid binary flag in row {}", row[0]))),
     }
+}
+
+fn optional<'a>(row: &[&'a str], index: usize) -> Option<&'a str> {
+    row.get(index).copied().filter(|s| !s.is_empty())
 }
 
 fn col(row: &[&str], index: usize) -> Result<f64, Error> {
@@ -405,7 +464,7 @@ fn project_terminals(
             let dispatchable = flag(row, 5)?;
             // GasModels scales bid and offer inversely to mass flow.
             let price = |i| {
-                if row.len() > i {
+                if optional(row, i).is_some() {
                     Ok(Some(col(row, i)? / u.flow))
                 } else {
                     Ok::<_, Error>(None)
@@ -589,20 +648,28 @@ fn compressor(
 ) -> Result<(f64, f64, Equipment), Error> {
     let mut min = col(row, 6)? * u.flow;
     let max = col(row, 7)? * u.flow;
-    let reverse = match row.get(14).copied().unwrap_or("0") {
+    let reverse = match optional(row, 14).unwrap_or("0") {
         "0" => CompressorReverse::Boost,
         "1" => CompressorReverse::Blocked,
         "2" => CompressorReverse::Bypass,
         _ => return Err(bad(format!("unknown compressor type in row {}", row[0]))),
     };
-    if reverse == CompressorReverse::Blocked {
-        min = min.max(0.0);
+    if reverse == CompressorReverse::Blocked && min < 0.0 {
+        findings.push(Diagnostic::of(
+            &MATGAS_BOUND,
+            format!("{id}: tightened flow_min from {min} to 0 kg/s for forward-only compression"),
+        ));
+        min = 0.0;
     }
-    findings.push(Diagnostic::of(
-        &MATGAS_DEVICE,
-        format!("{id}: omitted shaft power limit {}", col(row, 5)?),
-    ));
-    if let Some(cost) = row.get(13) {
+    let power = col(row, 5)?;
+    // GasLib uses 1e100 as an unlimited shaft-power sentinel.
+    if power < 1e100 {
+        findings.push(Diagnostic::of(
+            &MATGAS_DEVICE,
+            format!("{id}: omitted shaft power limit {power:e}"),
+        ));
+    }
+    if let Some(cost) = optional(row, 13) {
         findings.push(Diagnostic::of(
             &MATGAS_PRICE,
             format!("{id}: operating_cost {cost} retained in source only"),
@@ -617,6 +684,43 @@ fn compressor(
         max_fuel_kg_s: None,
     };
     Ok((min, max, equipment))
+}
+
+fn regulator(
+    row: &[&str],
+    u: &Scales,
+    id: &str,
+    findings: &mut Vec<Diagnostic>,
+) -> Result<(f64, Equipment), Error> {
+    let mut lower = col(row, 5)? * u.flow;
+    let reverse_bypass = match optional(row, 8) {
+        None => lower < 0.0,
+        Some("0" | "2") => true,
+        Some("1") => false,
+        Some(flag) => {
+            return Err(bad(format!(
+                "{id}: invalid regulator directionality {flag}"
+            )));
+        }
+    };
+    if !reverse_bypass && lower < 0.0 {
+        findings.push(Diagnostic::of(
+            &MATGAS_DEVICE,
+            format!(
+                "{id}: directionality is forward only; tightened flow_min from {lower} to 0 kg/s"
+            ),
+        ));
+        lower = 0.0;
+    }
+    Ok((
+        lower,
+        Equipment::Regulator {
+            min_ratio: col(row, 3)?,
+            max_ratio: col(row, 4)?,
+            outlet_pressure: None,
+            reverse_bypass,
+        },
+    ))
 }
 
 fn project_links(
@@ -682,18 +786,10 @@ fn project_links(
                     equipment
                 }
                 "regulator" => {
-                    let lower = col(row, 5)? * u.flow;
+                    let (lower, equipment) = regulator(row, u, &id, findings)?;
                     min = Some(lower);
                     max = Some(col(row, 6)? * u.flow);
-                    if let Some(dir) = row.get(8) {
-                        findings.push(Diagnostic::of(&MATGAS_DEVICE,format!("{id}: source directionality {dir} retained only; reverse bypass inferred from flow_min {lower}")));
-                    }
-                    Equipment::Regulator {
-                        min_ratio: col(row, 3)?,
-                        max_ratio: col(row, 4)?,
-                        outlet_pressure: None,
-                        reverse_bypass: lower < 0.0,
-                    }
+                    equipment
                 }
                 _ => {
                     if kind == "valve" {

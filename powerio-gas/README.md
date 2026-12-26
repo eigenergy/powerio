@@ -25,7 +25,8 @@ equals R T / M, with source `R` or 8.314 J/(mol K).
 
 * Active resistors, storage and expansion candidates cause a refusal with the
   table and element ID. A junction must have positive minimum absolute pressure.
-* Named columns on standard projected tables are refused. Named `pipe_data`
+* Standard tables accept canonical GasModels headers and reject reordered
+  projected columns. Named `pipe_data`
   extensions can supply `flow_min`, `flow_max`, and `flow_direction`. Rows
   align with source pipes, including inactive pipes. Each missing bound stays
   unspecified. Explicit zero and direction restrictions are preserved.
@@ -33,9 +34,11 @@ equals R T / M, with source `R` or 8.314 J/(mol K).
   bids and offers. Positive terminal flow withdraws gas. SI bid and offer values
   are currency/kg. Explicit per-unit prices are divided by the mass-flow base.
   Compressor operating cost is retained in the source with a diagnostic because
-  it prices compression power. Shaft power, valve control and regulator directionality are
-  reported per device. A regulator's reverse bypass currently follows its
-  signed lower flow limit.
+  it prices compression power. Finite shaft-power limits and valve control are
+  reported per device. The regulator direction flag takes precedence over a
+  conflicting lower flow bound: 1 is forward-only and 0 or 2 permits reverse
+  bypass. Without a flag, the sign of the lower bound determines the bypass.
+  Raising a forward-only device's minimum flow to zero produces a diagnostic.
 * Pressure adjustments identify the affected junction. A zero equipment limit
   leaves that side of the junction interval unconstrained by the equipment.
   An out-of-range fixed pressure is refused.

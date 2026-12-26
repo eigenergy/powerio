@@ -82,7 +82,6 @@ fn directional_bounds_follow_source_rows_including_inactive_pipes() {
 #[test]
 fn refuses_ambiguous_columns_and_active_unsupported_equipment() {
     for table in [
-        "\n%column_names% id to_junction fr_junction\nmgc.pipe=[4 1 2];",
         "mgc.pipe_data=[1];",
         "\n%column_names% flow_max flow_max\nmgc.pipe_data=[1 2];",
     ] {
@@ -120,7 +119,7 @@ fn fallback_matches_gasmodels_despite_nonunit_compressibility() {
 #[test]
 fn traces_device_simplifications_and_pressure_changes() {
     let input = format!(
-        "{}{}mgc.valve=[2 1 2 1;9 1 2 0];mgc.regulator=[3 1 2 .7 1 -5 5 1 1];",
+        "{}{}mgc.valve=[2 1 2 1;9 1 2 0];mgc.regulator=[3 1 2 .7 1 -5 5 1 1;4 1 2 .7 1 -5 5 1 2];",
         TINY.replace("2e5 0", "9e5 0"),
         PIPE.replace("0 0 1", "2e5 0 1")
     );
@@ -140,20 +139,25 @@ fn traces_device_simplifications_and_pressure_changes() {
         .unwrap();
     assert_eq!(
         (regulator.min_flow, regulator.max_flow),
-        (Some(-5.), Some(5.))
+        (Some(0.), Some(5.))
     );
-    assert!(matches!(
-        regulator.equipment,
-        Equipment::Regulator {
-            reverse_bypass: true,
-            ..
-        }
-    ));
+    assert!(!regulator.allows_reverse());
+    assert!(
+        m.value()
+            .links
+            .iter()
+            .any(|l| l.id == "regulator:4" && l.allows_reverse())
+    );
+    assert!(
+        !m.diagnostics()
+            .iter()
+            .any(|d| d.message().starts_with("regulator:4:"))
+    );
     for label in [
         "junction:2: clamped",
         "pipe:10: tightened",
         "valve:2: modeled as an open",
-        "regulator:3: source directionality",
+        "regulator:3: directionality is forward only",
     ] {
         assert!(
             m.diagnostics().iter().any(|d| d.message().contains(label)),
@@ -196,4 +200,42 @@ fn explicit_zero_and_one_sided_bounds_survive_json() {
         let link = &readback.value().links[0];
         assert_eq!((link.min_flow, link.max_flow), bounds);
     }
+}
+
+#[test]
+fn reads_canonical_headers_and_rejects_reordered_columns() {
+    let header = "%column_names% id fr_junction to_junction diameter length friction_factor p_min p_max status";
+    let good = format!("{TINY}\n{header}\n{PIPE}");
+    let expected = read_matgas(format!("{TINY}{PIPE}").into_bytes()).unwrap();
+    assert_eq!(
+        read_matgas(good.into_bytes()).unwrap().value(),
+        expected.value()
+    );
+    let bad = header.replace("fr_junction to_junction", "to_junction fr_junction");
+    let error = read_matgas(format!("{TINY}\n{bad}\n{PIPE}").into_bytes()).unwrap_err();
+    assert!(error.to_string().contains("expected canonical columns"));
+}
+
+#[test]
+fn reports_changed_compressor_bounds_and_omitted_finite_power() {
+    let source = format!(
+        "{TINY}mgc.compressor=[3 1 2 1 2 1200 -5 5 0 0 0 0 1 0 1;4 1 2 1 2 1e100 0 5 0 0 0 0 1 0 1];"
+    );
+    let m = read_matgas(source.into_bytes()).unwrap();
+    assert_eq!(m.value().links[0].min_flow, Some(0.));
+    for (code, text) in [
+        ("READ.MATGAS.BOUND", "compressor:3: tightened"),
+        ("READ.MATGAS.DEVICE", "shaft power limit 1.2e3"),
+    ] {
+        assert!(
+            m.diagnostics()
+                .iter()
+                .any(|d| d.code() == code && d.message().contains(text))
+        );
+    }
+    assert!(
+        !m.diagnostics()
+            .iter()
+            .any(|d| d.message().starts_with("compressor:4:") && d.code() != "READ.MATGAS.PRICE")
+    );
 }
