@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reading and writing PowerIO IR no longer builds a second copy of a case when
+  no record points inside it, which lowers the peak memory of reading large
+  cases (#1128, @klamike).
+
 ## 0.12.9
 
 - PSLF EPC, PSS/E RAW 34 and 35, and RAWX 35 readers retain bus locations
