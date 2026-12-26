@@ -327,42 +327,6 @@ pub fn electrical_change_up_to_relabeling(
     None
 }
 
-#[cfg(test)]
-mod relabeling_tests {
-    use super::{BusRow, bus_rows_match, unmatched_multiset_item};
-
-    #[test]
-    fn near_equal_rows_pair_by_all_electrical_values() {
-        let before = [
-            BusRow {
-                diagonal: (1.0, 0.0),
-                injections: [0.0; 4],
-            },
-            BusRow {
-                diagonal: (1.000_001, 0.0),
-                injections: [5.0, 0.0, 0.0, 0.0],
-            },
-        ];
-        let after = [
-            BusRow {
-                diagonal: (1.0, 0.0),
-                injections: [5.0, 0.0, 0.0, 0.0],
-            },
-            BusRow {
-                diagonal: (1.000_001, 0.0),
-                injections: [0.0; 4],
-            },
-        ];
-
-        assert_eq!(
-            unmatched_multiset_item(&before, &after, |before, after| {
-                bus_rows_match(before, after, 1e-3)
-            }),
-            None
-        );
-    }
-}
-
 /// Why a `Y_bus` comparison produced no answer.
 ///
 /// Distinguished from "the matrices agree" on purpose: a network the matrix
@@ -986,5 +950,41 @@ fn diff_values(
             before: DiffSide::Value(x.to_string()),
             after: DiffSide::Value(y.to_string()),
         }),
+    }
+}
+
+#[cfg(test)]
+mod relabeling_tests {
+    use super::{BusRow, bus_rows_match, unmatched_multiset_item};
+
+    #[test]
+    fn near_equal_rows_pair_by_all_electrical_values() {
+        let before = [
+            BusRow {
+                diagonal: (1.0, 0.0),
+                injections: [0.0; 4],
+            },
+            BusRow {
+                diagonal: (1.000_001, 0.0),
+                injections: [5.0, 0.0, 0.0, 0.0],
+            },
+        ];
+        let after = [
+            BusRow {
+                diagonal: (1.0, 0.0),
+                injections: [5.0, 0.0, 0.0, 0.0],
+            },
+            BusRow {
+                diagonal: (1.000_001, 0.0),
+                injections: [0.0; 4],
+            },
+        ];
+
+        assert_eq!(
+            unmatched_multiset_item(&before, &after, |before, after| {
+                bus_rows_match(before, after, 1e-3)
+            }),
+            None
+        );
     }
 }

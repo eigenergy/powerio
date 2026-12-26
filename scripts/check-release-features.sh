@@ -30,20 +30,25 @@ for feature in ${expected//,/ }; do
     fi
 done
 
-# The Unix and Windows release smoke test steps each need a properly
+# The Linux, macOS and Windows release smoke test steps each need a properly
 # prefixed preprocessor define per release feature (PIO_<FEATURE>), or the
 # packaged binary is smoke tested against the wrong build.
-unix_defs=$(grep -oE 'defs=\([^)]*\)' .github/workflows/release-binaries.yml | head -1)
+linux_defs=$(grep -oE 'defs=\([^)]*\)' .github/workflows/release-binaries.yml | head -1)
 win_defs=$(grep -oE '\$defines = @\([^)]*\)' .github/workflows/release-binaries.yml | head -1)
-if [ -z "$unix_defs" ] || [ -z "$win_defs" ]; then
-    echo "could not find the Unix or Windows smoke test define list in release-binaries.yml" >&2
+mac_defs=$(grep -E '^[[:space:]]+cc -arch ' scripts/check-macos-archive.sh)
+if [ -z "$linux_defs" ] || [ -z "$win_defs" ] || [ -z "$mac_defs" ]; then
+    echo "could not find all three release smoke test define lists" >&2
     exit 1
 fi
 for feature in ${expected//,/ }; do
     define="PIO_$(printf '%s' "$feature" | tr '[:lower:]' '[:upper:]')"
-    case "$unix_defs" in
+    case "$linux_defs" in
         *"-D$define"*) ;;
-        *) echo "release-binaries.yml's Unix smoke test defines are missing -D$define" >&2; exit 1 ;;
+        *) echo "release-binaries.yml's Linux smoke test defines are missing -D$define" >&2; exit 1 ;;
+    esac
+    case " $mac_defs " in
+        *" -D$define "*) ;;
+        *) echo "check-macos-archive.sh is missing -D$define" >&2; exit 1 ;;
     esac
     case "$win_defs" in
         *"'/D$define'"*) ;;

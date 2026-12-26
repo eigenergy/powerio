@@ -27,6 +27,16 @@ class VocabularyTests(unittest.TestCase):
             path.write_text(RDF.format(body))
             return sc.check_document(path, self.vocab, self.profile).counts
 
+    def test_inverse_association_uses_vocabulary_for_type_and_rc4_for_membership(self):
+        # RC4 changed the metadata type for this inverse in cim-profiles.
+        # cim17v40 still requires a reference.
+        got = self.findings(
+            '<cim:RatioTapChanger rdf:ID="tap">'
+            '<cim:RatioTapChanger.TransformerEnd>end</cim:RatioTapChanger.TransformerEnd>'
+            '</cim:RatioTapChanger>'
+        )
+        self.assertEqual(got, {f"{sc.EXPECTED_REFERENCE} RatioTapChanger.TransformerEnd": 1})
+
     def test_nested_primitive_is_rejected(self):
         got = self.findings('<cim:PowerTransformerEnd rdf:ID="end"><cim:PowerTransformerEnd.ratedU><cim:Unknown/></cim:PowerTransformerEnd.ratedU></cim:PowerTransformerEnd>')
         self.assertEqual(got[f"{sc.NESTED_VALUE} PowerTransformerEnd.ratedU"], 1)

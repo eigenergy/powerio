@@ -66,7 +66,7 @@ note in its `notes` block saying why.
 
 | | |
 |---|---|
-| Oracle | CIM-Graph 0.5.0a12 (PNNL, BSD-3), profiles `cim17v40` (vocabulary) and `rc4_2021` (profile); pinned in `requirements-cim.txt` |
+| Oracle | CIM-Graph 0.6.2a1 and cim-profiles 0.2.0 (PNNL, BSD-3-Clause), profiles `cim17v40` (vocabulary) and `rc4_2021` (profile); pinned in `requirements-cim.txt` |
 | Settings | PowerIO CLI from the working tree (`POWERIO`); CIM100 namespace `http://iec.ch/TC57/CIM100#` |
 | Identity mapping | None needed: each document is checked on its own; findings are keyed by code and CIM qualified name, with up to three example mRIDs |
 | Tolerances | Exact: finding counts per key equal the expected counts |

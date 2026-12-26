@@ -74,19 +74,23 @@ identical. A branch can also have a polyline route (`Branch.route`,
 `DistLine.route`) when the source provides intermediate geometry. Without one,
 a renderer draws the branch endpoint to endpoint from the bus locations.
 
-The coordinate space belongs to the network, and a point sets its own `kind`
-only when its origin differs from the network default. For geographic
-coordinates, `x` is longitude and `y` is latitude, which is GeoJSON axis order,
+The network sets the coordinate space. A point inherits the network’s
+`kind` unless it specifies its own. For geographic coordinates, `x` is
+longitude and `y` is latitude, which is GeoJSON axis order,
 and a missing CRS means EPSG:4326. `kind` says whether the coordinates came
 from the source, a generated layout, a manual edit, or a derived transform.
 
 ## Harvest and emit
 
-A parser promotes source coordinates into `location`, sets the space, and
-removes the raw keys from `extras`. Writers read `location`.
+The table lists the fields readers use to populate `location` on import.
+Writers use `location` where the target supports it. PSS/E can retain
+substation coordinates separately, so editing a bus location does not
+update the original substation record.
 
 | Format | Fields | Space |
 | --- | --- | --- |
+| PSLF EPC | Bus latitude and longitude, falling back to the bus's substation | geographic |
+| PSS/E RAW 34 and 35, RAWX 35 | Substation latitude and longitude associated with the bus through a substation node | geographic |
 | PowerWorld PWB | Validated bus latitude/longitude fields in supported 425/537 record layouts | geographic |
 | PowerWorld aux | `Latitude:1`/`Longitude:1` bus columns, else the bare `Latitude`/`Longitude` pair (`SubNum` stays in extras: it is identity rather than geometry) | geographic |
 | pandapower | bus `geo` GeoJSON Point strings | geographic |
@@ -95,10 +99,10 @@ removes the raw keys from `extras`. Writers read `location`.
 | OpenDSS | `Buscoords` | unknown; a diagnostic identifies values within longitude and latitude bounds |
 | BMOPF JSON | the schema's `bus[id].geo` Point and `line[id].geo` LineString with `meta.crs`; the `geo` of every other located element as a component location (a switch or transformer LineString reads as the midpoint of its end positions); on read also the `extras.geojson` FeatureCollection PowerIO 0.11 wrote and pre-schema `longitude`/`latitude` | declared CRS, geographic when omitted |
 
-MATPOWER, PSS/E, PowerModels, egret, PSLF, and Surge have no place for
-geometry. Emitting a located case to one of them reports the dropped locations,
-in the same way it reports a dropped `base_frequency`. If you need the
-coordinates to survive, `powerio geo extract` writes them as a separate layer
+PowerModels and Egret JSON carry locations in PowerIO extensions. Fresh
+MATPOWER, PSS/E, PSLF and Surge exports can drop locations and routes.
+Check the export diagnostics. To keep the coordinates independently of
+the exported case, use `powerio geo extract` to write a separate layer
 document.
 
 ## The geographic document
