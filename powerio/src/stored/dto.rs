@@ -2013,11 +2013,17 @@ fn validate_records<'a, V: Serialize>(
     extensions: &BTreeMap<String, serde_json::Value>,
 ) -> Result<(), String> {
     // Pointer existence checks re-inflate the value only when something
-    // actually targets it.
-    let needs_targets = !source_map.is_empty()
-        || module_diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.target.is_some());
+    // targets a part of it. The empty pointer is the value itself, which
+    // exists: every parsed case has one such entry.
+    let needs_targets = source_map
+        .iter()
+        .map(|entry| entry.target.as_str())
+        .chain(
+            module_diagnostics
+                .iter()
+                .filter_map(|diagnostic| diagnostic.target.as_deref()),
+        )
+        .any(|target| !target.is_empty());
     // One generic representation, borrowed by every target check: the tagged
     // value serializes with its `data` key, so targets resolve under a `/data`
     // prefix instead of cloning the subtree out.
@@ -2779,6 +2785,58 @@ mod decode_bound_tests {
                     .unwrap_err()
                     .contains("kV range that does not run low to high on finite ends")
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    /// A value that cannot be copied into a `serde_json::Value`, so a check
+    /// that builds the copy fails.
+    struct Uncopyable;
+
+    impl Serialize for Uncopyable {
+        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("the value was copied"))
+        }
+    }
+
+    fn check<V: Serialize>(
+        value: &V,
+        map_target: &str,
+        diagnostic_target: Option<&str>,
+    ) -> Result<(), String> {
+        let entry = SourceMapEntry {
+            target: map_target.to_owned(),
+            relation: SourceRelation::Synthetic,
+            spans: Vec::new(),
+        };
+        let diagnostic: Diagnostic = serde_json::from_value(serde_json::json!({
+            "id": "d1",
+            "severity": "warning",
+            "code": "TEST.TARGET",
+            "message": "test",
+            "target": diagnostic_target,
+        }))
+        .unwrap();
+        validate_records(value, &[], &[entry], &[diagnostic], [], &BTreeMap::new())
+    }
+
+    #[test]
+    fn root_targets_are_accepted_without_copying_the_value() {
+        assert_eq!(check(&Uncopyable, "", None), Ok(()));
+        assert_eq!(check(&Uncopyable, "", Some("")), Ok(()));
+    }
+
+    #[test]
+    fn targets_inside_the_value_are_still_checked() {
+        let value = serde_json::json!({"data": {"buses": [1]}});
+        assert_eq!(check(&value, "/buses/0", Some("/buses")), Ok(()));
+        for (map, diagnostic) in [("/buses/1", None), ("", Some("/buses/1"))] {
+            let error = check(&value, map, diagnostic).unwrap_err();
+            assert!(error.contains("does not identify a field"), "{error}");
         }
     }
 }
