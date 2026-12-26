@@ -57,14 +57,8 @@ fn pinned_case_matches_gasmodels_0135() {
             .iter()
             .any(|d| d.message().contains("compressor:1: operating_cost 10"))
     );
-    assert_eq!(
-        m.source()
-            .unwrap()
-            .primary_buffer()
-            .unwrap()
-            .content_bytes(),
-        bytes
-    );
+    let source = m.source().unwrap().primary_buffer().unwrap();
+    assert_eq!(source.content_bytes(), bytes);
     assert_eq!(read_json(write_json(gas).unwrap()).unwrap().value(), gas);
 }
 
@@ -80,12 +74,29 @@ fn directional_bounds_follow_source_rows_including_inactive_pipes() {
 }
 
 #[test]
-fn refuses_ambiguous_columns_and_active_unsupported_equipment() {
-    for table in [
-        "mgc.pipe_data=[1];",
-        "\n%column_names% flow_max flow_max\nmgc.pipe_data=[1 2];",
+fn diagnoses_malformed_rows_and_unsupported_equipment() {
+    for (table, context) in [
+        (
+            "mgc.pipe_data=[1];",
+            "mgc.pipe_data requires %column_names%",
+        ),
+        (
+            "\n%column_names% flow_max flow_max\nmgc.pipe_data=[1 2];",
+            "duplicate",
+        ),
+        ("mgc.valve=[7 1 2 broken];", "mgc.valve row 7, column 4"),
+        (
+            "mgc.delivery=[7 2 x 5 2 0 1];",
+            "mgc.delivery row 7, column 3",
+        ),
+        (
+            "\n%column_names% flow_min\nmgc.pipe_data=[x];",
+            "mgc.pipe_data row pipe:10, column 1",
+        ),
     ] {
-        assert!(read_matgas(format!("{TINY}{PIPE}{table}").into_bytes()).is_err());
+        let error = read_matgas(format!("{TINY}{PIPE}{table}").into_bytes()).unwrap_err();
+        assert_eq!(error.diagnostics()[0].code(), "PARSE.MATGAS.INVALID");
+        assert!(error.to_string().contains(context), "{error}");
     }
     for (table, record) in [
         ("resistor", "42 1 2 .1 .5 1"),
@@ -93,14 +104,15 @@ fn refuses_ambiguous_columns_and_active_unsupported_equipment() {
         ("storage", "3 1 0 0 0 0 0 0 0 0 0 1"),
     ] {
         let error = read_matgas(format!("{TINY}mgc.{table}=[{record}];").into_bytes()).unwrap_err();
-        assert_eq!(
-            error.diagnostics()[0].code(),
-            "READ.MATGAS.UNSUPPORTED_EQUIPMENT"
-        );
+        let code = error.diagnostics()[0].code();
+        assert_eq!(code, "READ.MATGAS.UNSUPPORTED_EQUIPMENT");
         assert!(error.to_string().contains(table));
     }
-    let result = read_matgas(format!("{TINY}mgc.resistor=[42 1 2 .1 .5 0];").into_bytes()).unwrap();
-    assert_eq!(result.diagnostics(), []);
+    let inactive = format!("{TINY}mgc.resistor=[42 1 2 .1 .5 0];");
+    assert_eq!(
+        read_matgas(inactive.into_bytes()).unwrap().diagnostics(),
+        []
+    );
 }
 
 #[test]
@@ -124,45 +136,24 @@ fn traces_device_simplifications_and_pressure_changes() {
         PIPE.replace("0 0 1", "2e5 0 1")
     );
     let m = read_matgas(input.into_bytes()).unwrap();
-    assert!(
-        m.value()
-            .links
-            .iter()
-            .any(|l| l.id == "valve:2" && matches!(l.equipment, Equipment::EqualPressure))
-    );
-    assert!(!m.value().links.iter().any(|l| l.id == "valve:9"));
-    let regulator = m
-        .value()
-        .links
-        .iter()
-        .find(|l| l.id == "regulator:3")
-        .unwrap();
-    assert_eq!(
-        (regulator.min_flow, regulator.max_flow),
-        (Some(0.), Some(5.))
-    );
+    let find_link = |id: &str| m.value().links.iter().find(|l| l.id == id);
+    let valve = find_link("valve:2").unwrap();
+    assert!(matches!(valve.equipment, Equipment::EqualPressure));
+    assert!(find_link("valve:9").is_none());
+    let regulator = find_link("regulator:3").unwrap();
+    let bounds = (regulator.min_flow, regulator.max_flow);
+    assert_eq!(bounds, (Some(0.), Some(5.)));
     assert!(!regulator.allows_reverse());
-    assert!(
-        m.value()
-            .links
-            .iter()
-            .any(|l| l.id == "regulator:4" && l.allows_reverse())
-    );
-    assert!(
-        !m.diagnostics()
-            .iter()
-            .any(|d| d.message().starts_with("regulator:4:"))
-    );
+    assert!(find_link("regulator:4").unwrap().allows_reverse());
+    let note = |text: &str| m.diagnostics().iter().any(|d| d.message().contains(text));
+    assert!(!note("regulator:4:"));
     for label in [
         "junction:2: clamped",
         "pipe:10: tightened",
         "valve:2: modeled as an open",
         "regulator:3: directionality is forward only",
     ] {
-        assert!(
-            m.diagnostics().iter().any(|d| d.message().contains(label)),
-            "{label}"
-        );
+        assert!(note(label), "{label}");
     }
 }
 
