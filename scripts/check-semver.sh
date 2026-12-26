@@ -43,7 +43,7 @@ echo "comparing the publishable crates at $version against $baseline"
 # on both sides of the comparison; neither the real checkout nor the published
 # API is changed by this workaround.
 # Compare the new crate once the selected release baseline contains it.
-excluded=(--exclude powerio-py --exclude powerio-capi)
+excluded=(--exclude powerio-py --exclude powerio-capi --exclude powerio-gas)
 if [ -f powerio-archive/Cargo.toml ] \
     && ! git cat-file -e "$baseline:powerio-archive/Cargo.toml" 2>/dev/null; then
     echo "powerio-archive is new since $baseline; no previous API to compare"
@@ -63,11 +63,6 @@ if [ -f powerio-water/Cargo.toml ] \
     && ! git cat-file -e "$baseline:powerio-water/Cargo.toml" 2>/dev/null; then
     echo "powerio-water is new since $baseline; no previous API to compare"
     excluded+=(--exclude powerio-water)
-fi
-if [ -f powerio-gas/Cargo.toml ] \
-    && ! git cat-file -e "$baseline:powerio-gas/Cargo.toml" 2>/dev/null; then
-    echo "powerio-gas is new since $baseline; no previous API to compare"
-    excluded+=(--exclude powerio-gas)
 fi
 baseline_root=$(mktemp -d)
 current_root=$(mktemp -d)

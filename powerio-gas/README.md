@@ -1,16 +1,15 @@
 # powerio-gas
 
-The typed gas network records junctions, directed equipment, receipts, and an
-optional schedule. Rates are kg/s in case orientation, pressure is bar absolute,
-and inventory is kg. The explicit JSON reader retains source provenance in a
-typed PowerIO module. Gas case handling stays separate from the electrical
-facade and its portable value registry.
+PowerIO gas cases use bar absolute, kg/s, kg and seconds. Link limits are
+independently optional. Both JSON entry points validate the case, and the
+reader retains source provenance. The gas schema is tested in the workspace
+with crates.io publication disabled.
 
-Use `GasCase::new` with the node, link, and receipt constructors to build a
-snapshot from Rust. Use `Period::new` and `Schedule::default` to assemble a
-schedule. Validate the completed case before solving. Both JSON entry points
-use the same checks. Errors identify the field or reference and carry a code
-from `powerio_gas::diagnostics::registry()`.
+During a period, a node withdrawal override replaces its base withdrawal.
+Add explicit delivery nominations and signed transfer nominations separately
+when evaluating the prescribed boundary. Positive transfer flow withdraws gas.
+Receipt, delivery and transfer IDs each have their own namespace. Set
+`dispatchable` explicitly on deliveries and transfers or use `Withdrawal::new`.
 
 Period withdrawals are nonnegative. Receipt nominations and compressor ratios
 respect the corresponding equipment bounds. A numerical start is a guess:

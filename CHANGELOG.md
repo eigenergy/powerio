@@ -2,10 +2,33 @@
 
 ## Unreleased
 
-- Add the `powerio-gas` crate with transmission networks and interval schedules.
+- Add the `powerio-gas` crate with transmission networks, optional link
+  bounds, dispatchable deliveries and signed transfers, and interval schedules.
   Pressures are in bar absolute, signed flows in kg/s, and inventories in kg.
 - Add a fixed-topology MATGAS reader for gas snapshots with conversion diagnostics
   and retained source bytes.
+
+## 0.12.9
+
+- PSLF EPC, PSS/E RAW 34 and 35, and RAWX 35 readers retain bus locations
+  from source coordinates and substation assignments (#1118, @klamike).
+- Sparse matrices with more than 2³² possible positions can now be
+  assembled on 32-bit targets such as WebAssembly without overflowing
+  a 32-bit coordinate key (#1119, @klamike).
+- PyPSA voltage-only imports now store operating point angles in radians.
+  Reimport affected source files. Python keeps solved voltages across
+  snapshots when writing PyPSA NetCDF and HDF5 (#1124).
+- Balanced SINCAL line currents now reach PowerModels JSON in per unit
+  when both terminal voltages are known, positive and equal (#841, #1125).
+- On macOS, C clients can link the packaged library with an application
+  runpath. The library now identifies itself as `@rpath/libpowerio_capi.dylib`
+  on both Apple Silicon and Intel (#1117, #1120). Relink existing clients
+  that recorded the build machine's absolute library path.
+- Rust applications that use SINCAL and pin `rusqlite` 0.43 need to align
+  their SQLite dependencies with `rusqlite` 0.44. Applications without
+  SINCAL can disable the default feature (#1116).
+- The DYR guide lists all 12 typed models and explains which checks
+  link models to generators (#958, #1123).
 
 ## 0.12.8
 

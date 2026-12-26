@@ -17,11 +17,13 @@
   IEEE Common Data Format are parse only, though a complete `AcScucSolution`
   does emit the official GO Challenge 3 solution file.
 - PowerIO does not solve anything; instances feed external solvers.
-- Transient-stability `.dyr` files parse into a loss-preserving `DynamicCase`
-  and pair with a steady-state `BalancedNetwork` through `DynamicStudy`. The
-  current link check validates bus references only; model-specific device
-  schemas, typed machine/control views, cross-format dynamics conversion, and
-  PowerWorld AUX dynamics views remain future work. See [Dynamics and DYR](dynamics.md).
+- Rust preserves PSS/E `.dyr` records in a `DynamicCase`.
+  `DynamicStudy::unresolved_buses()` checks bus numbers only.
+  `DynamicStudy::machines()` matches supported machine and control models
+  to generators by bus and machine ID and reports records it cannot link.
+  Other models remain available as raw records. PowerIO does not simulate
+  dynamics or convert them to DYD, SWI or PowerWorld AUX. See
+  [the supported models and linking rules](dynamics.md#typed-model-views-and-generator-linking).
 - Balanced to multiconductor construction, load linearized multiconductor
   admittance from an operating point, and a general multi period planning
   instance are not part of 0.12.
@@ -65,7 +67,7 @@ implementation. For example, `SparseMatrix` is `sprs::CsMat<f64>`,
 | `num_complex` | 0.4 | `Complex64` | `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-tnd`, `powerio-tx` |
 | `schemars` | 1 | `schema::Schema` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
 | `schemars` | 1 | `JsonSchema`, `generate::SchemaGenerator` | `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
-| `serde_core` | 1 | `de::Deserialize`, `de::Deserializer`, `ser::Serialize`, `ser::Serializer` | `powerio`, `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-gas`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
+| `serde_core` | 1 | `de::Deserialize`, `de::Deserializer`, `ser::Serialize`, `ser::Serializer` | `powerio`, `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tnd`, `powerio-tx`, `powerio-water` |
 | `serde_core` | 1 | `de::DeserializeSeed`, `de::Error`, `de::MapAccess`, `de::Visitor`, `de::value::MapAccessDeserializer` | `powerio-core` |
 | `serde_json` | 1 | `value::Value` | `powerio-cli`, `powerio-core`, `powerio-dist`, `powerio-tx` |
 | `serde_json` | 1 | `map::Map` | `powerio-core`, `powerio-tx` |

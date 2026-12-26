@@ -32,6 +32,35 @@ pub fn calc_haversine_km(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     2.0 * EARTH_RADIUS_KM * a.sqrt().min(1.0).asin()
 }
 
+/// Validate a source-provided geographic `(longitude, latitude)` pair in
+/// decimal degrees, rejecting non-finite, out-of-range, and `(0.0, 0.0)`
+/// unpopulated sentinel coordinates.
+#[must_use]
+pub(crate) fn source_geographic_location(lon: f64, lat: f64) -> Option<Location> {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
+        return None;
+    }
+    Some(Location {
+        x: lon,
+        y: lat,
+        kind: Some(CoordsKind::Source),
+    })
+}
+
+/// Geographic metadata for coordinates read directly from a source case.
+#[must_use]
+pub(crate) fn source_geographic_meta() -> GeoMeta {
+    GeoMeta {
+        space: CoordinateSpace::Geographic { crs: None },
+        kind: Some(CoordsKind::Source),
+    }
+}
+
 /// A point attached to one model element.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

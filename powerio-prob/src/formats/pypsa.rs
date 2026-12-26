@@ -69,7 +69,7 @@ pub fn __decode_pypsa_sequence(
     let mut load_q = Vec::with_capacity(points * loads);
     for point in series.values() {
         bus_vm.extend(point.buses().iter().map(|bus| bus.vm));
-        bus_va.extend(point.buses().iter().map(|bus| bus.va));
+        bus_va.extend(point.buses().iter().map(|bus| bus.va.to_radians()));
         gen_p.extend(point.generators().iter().map(|g| g.pg));
         gen_q.extend(point.generators().iter().map(|g| g.qg));
         load_p.extend(point.loads().iter().map(|l| l.p));

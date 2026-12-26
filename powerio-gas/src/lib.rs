@@ -119,12 +119,28 @@ pub enum CompressorReverse {
 }
 
 impl Equipment {
-    /// Whether reverse flow is permitted.
+    /// Whether the equipment and its pressure ratios permit reverse flow.
     pub fn allows_reverse(&self) -> bool {
         match self {
-            Self::Compressor { reverse, .. } => *reverse != CompressorReverse::Blocked,
-            Self::Regulator { reverse_bypass, .. } => *reverse_bypass,
-            Self::Pipe { .. } | Self::EqualPressure => true,
+            Self::Pipe { .. }
+            | Self::EqualPressure
+            | Self::Compressor {
+                reverse: CompressorReverse::Boost,
+                ..
+            } => true,
+            Self::Compressor {
+                reverse: CompressorReverse::Bypass,
+                min_ratio,
+                max_ratio,
+                ..
+            }
+            | Self::Regulator {
+                reverse_bypass: true,
+                min_ratio,
+                max_ratio,
+                ..
+            } => (*min_ratio..=*max_ratio).contains(&1.0),
+            _ => false,
         }
     }
 
@@ -168,7 +184,7 @@ pub struct Receipt {
 /// A delivery or signed transfer in kg/s. Positive withdrawal earns the bid;
 /// negative transfer flow buys gas at the offer. Both prices are currency/kg.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Withdrawal {
     pub id: String,
@@ -210,7 +226,8 @@ pub struct Period {
     pub label: String,
     /// Elapsed interval duration in seconds.
     pub duration_seconds: f64,
-    /// Withdrawal overrides by node, in kg/s.
+    /// Replaces each named node's base withdrawal in kg/s. Explicit deliveries and
+    /// signed transfers are additional and keep their own nominations.
     #[serde(default)]
     pub withdrawals: BTreeMap<String, f64>,
     /// Injection nominations by receipt, in kg/s.
@@ -340,6 +357,29 @@ impl Receipt {
             dispatchable: true,
             balancing: false,
             cost_per_kg: None,
+        }
+    }
+}
+
+impl Withdrawal {
+    /// Construct a delivery or signed transfer with an explicit dispatch flag.
+    pub fn new(
+        id: impl Into<String>,
+        node: impl Into<String>,
+        min_flow: f64,
+        max_flow: f64,
+        nomination: f64,
+        dispatchable: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            node: node.into(),
+            min_flow,
+            max_flow,
+            nomination,
+            dispatchable,
+            bid_per_kg: None,
+            offer_per_kg: None,
         }
     }
 }

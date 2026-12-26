@@ -196,7 +196,7 @@ release on its own.
    its platform. Only then does it stage a **draft** GitHub release with the
    five assets.
 4. A human inspects and publishes the draft. Publishing starts `python.yml`
-   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-water`, `powerio-gas`,
+   (PyPI), `crates.yml` (crates.io: `powerio-core`, `powerio-water`,
    `powerio-archive`, `powerio-tx`, `powerio-dist`, `powerio-tnd`, `powerio-prob`,
    `powerio-synth`, `powerio-matrix`, `powerio`, and
    `powerio-cli`, in dependency order), and `npm.yml` (npm: the
@@ -354,7 +354,7 @@ docs/                         the mdBook guide, the schema archive, release note
   meanings stay unchanged; older readers reject types they do not implement.
   The DTOs in `powerio/src/stored/dto.rs` define the document layout.
   Regenerate the schema named by `IR_SCHEMA_ID`, currently
-  `docs/schema/pio-ir/0.12.8/schema.json`. Every release adds its own
+  `docs/schema/pio-ir/0.12.9/schema.json`. Every release adds its own
   `pio-ir/<release>/schema.json`; `IR_VERSION` is at or after the workspace
   version and equals it in a release. Published schema files, including all
   of `pio-ir/2/`, remain byte-exact.

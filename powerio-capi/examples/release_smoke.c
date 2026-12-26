@@ -23,15 +23,21 @@ int main(int argc, char **argv) {
     char header_version[32];
     snprintf(header_version, sizeof header_version, "%d.%d.%d", PIO_VERSION_MAJOR,
              PIO_VERSION_MINOR, PIO_VERSION_PATCH);
+    PioVersionView release = pio_version_numbers();
+#ifdef PIO_PREVIOUS_HEADER
+    CHECK(release.major == PIO_VERSION_MAJOR && release.minor == PIO_VERSION_MINOR &&
+              release.patch == PIO_VERSION_PATCH + 1,
+          "expected the previous patch header");
+#else
     /* A prerelease such as 1.0.0-rc.1 states its core release in the header. */
     size_t core_len = strlen(header_version);
     CHECK(strncmp(header_version, argv[1], core_len) == 0 &&
               (argv[1][core_len] == '\0' || argv[1][core_len] == '-'),
           "packaged header states another release");
-    PioVersionView release = pio_version_numbers();
     CHECK(release.major == PIO_VERSION_MAJOR && release.minor == PIO_VERSION_MINOR &&
               release.patch == PIO_VERSION_PATCH,
           "library release numbers differ from the header");
+#endif
 
     PioError *error = NULL;
     PioString *schema = pio_schema_report(&error);

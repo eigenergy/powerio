@@ -27,14 +27,14 @@ EXPECTED_BUSES = 9
 EXPECTED_BRANCHES = 9
 EXPECTED_GENERATORS = 3
 EXPECTED_LOADS = 3
-EXPECTED_PYPOWSYBL_VERSION = "1.16.1"
-EXPECTED_POWSYBL_CORE_VERSION = "7.3.0"
-EXPECTED_POWSYBL_CORE_COMMIT = "0939bfcc2c0c094de907dc818dd688b4cbfb7281"
+EXPECTED_PYPOWSYBL_VERSION = "1.17.1"
+EXPECTED_POWSYBL_CORE_VERSION = "7.4.3"
+EXPECTED_POWSYBL_CORE_COMMIT = "81c0a002e8e6d789b579a554bf574022d757ec95"
 EXPECTED_RUNTIME_VERSIONS = {
-    "pandas": "3.1.1",
+    "pandas": "3.1.2",
     "numpy": "2.5.5",
     "networkx": "3.7",
-    "prettytable": "3.18.0",
+    "prettytable": "3.19.0",
 }
 
 CGMES_2415_RELATIVE = Path(
@@ -118,7 +118,7 @@ UCTE_FIXTURE_ROOTS = (
     Path("ucte/ucte-util/src/test/resources"),
 )
 EXPECTED_UCTE_FIXTURE_COUNT = 43
-# The fixtures PowSybl Core 7.3.0 refuses, with the start of its message.
+# The fixtures PowSybl Core 7.4.3 refuses, with the start of its message.
 # PowerIO refuses the first for the same reason; the other two describe
 # cross border topologies PowSybl's tie line pairing cannot represent, which
 # the balanced network holds as ordinary buses and branches.
@@ -1179,7 +1179,7 @@ def check_powsybl_version() -> None:
     require(
         version_rows.get("powsybl-core")
         == (EXPECTED_POWSYBL_CORE_VERSION, EXPECTED_POWSYBL_CORE_COMMIT),
-        "PyPowSybl does not contain the pinned PowSybl Core 7.3.0 build",
+        "PyPowSybl does not contain the pinned PowSybl Core 7.4.3 build",
     )
     for distribution, expected in EXPECTED_RUNTIME_VERSIONS.items():
         actual = distribution_version(distribution)
@@ -1509,12 +1509,12 @@ def check_pow_sybl_rejects_raw_revision_34(path: Path) -> None:
         )
     else:
         raise AssertionError(
-            "PowSybl Core 7.3.0 unexpectedly accepted PSS/E RAW revision 34; "
+            "PowSybl Core 7.4.3 unexpectedly accepted PSS/E RAW revision 34; "
             "update its declared revision coverage and this check"
         )
     print(
         "case9 PSS/E RAW revision 34: PowerIO output written; "
-        "PowSybl Core 7.3.0 does not support revision 34"
+        "PowSybl Core 7.4.3 does not support revision 34"
     )
 
 

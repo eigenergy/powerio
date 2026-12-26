@@ -1,7 +1,7 @@
 # PowSybl interoperability check
 
 `check_phase_tap_base.py POWERIO_BINARY` checks generated CGMES phase taps
-using native PowSyBl (tested with pypowsybl 1.16.1). Its 24 synthetic cases
+using native PowSyBl (tested with pypowsybl 1.17.1). Its 24 synthetic cases
 vary winding voltage, tap ratio and signed phase shift. It checks all three
 tap steps and the winding impedance, and recreates the old writer's base
 mismatch as a negative control. `run.sh` includes this parameter check;
@@ -35,7 +35,7 @@ those files with a sparse checkout of `powsybl/powsybl-core` at
 `0939bfcc2c0c094de907dc818dd688b4cbfb7281`; no PowSybl case is copied into
 this repository.
 
-PowSybl Core 7.3.0 reads RAW revisions 32, 33, and 35, but not revision 34.
+PowSybl Core 7.4.3 reads RAW revisions 32, 33, and 35, but not revision 34.
 The gate loads fresh PowerIO RAW 33, RAW 35, and RAWX 35 output with PowSybl
 and records PowSybl's expected rejection of fresh RAW 34. PowerIO's parser,
 writer, and round trip tests cover revision 34 directly. PowerIO reads RAW 32
@@ -372,11 +372,11 @@ branches, and the 30 and 57 bus files place their interchange record after
 the `-9` terminator) are reported as `READ.IEEE_CDF.SOURCE_MALFORMED` and
 printed with each case.
 
-The Python environment pins PyPowSybl 1.16.1, pandas 3.0.6, numpy 2.5.4,
-networkx 3.7, and prettytable 3.18.0. PyPowSybl's PowSybl Dependencies
-2026.1.0 release pins PowSybl Core 7.3.0. The checker asserts every runtime
-version, the Core version, and the exact Core commit rather than printing them
-for information.
+The checker requires PyPowSybl 1.17.1, pandas 3.1.2, numpy 2.5.5,
+networkx 3.7, prettytable 3.19.0 and PowSybl Core 7.4.3 at
+`81c0a002e8e6d789b579a554bf574022d757ec95`. The reference files stay at
+the 7.3.0 commit above because the newer checkout moves three XIIDM
+fixtures to 1.18, beyond the versions this check covers.
 
 Run it from the repository root after installing the requirements:
 

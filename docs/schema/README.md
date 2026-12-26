@@ -155,6 +155,9 @@ serves the archive paths and published identifiers.
 IR 0.12.8 clarifies the units of AC power flow specifications on
 normalized networks. The layout and accepted versions stay unchanged.
 
+IR 0.12.9 updates the schema identifier and document version. The field
+layout is unchanged from 0.12.8.
+
 ## Regenerating the current schema
 
 ```text
@@ -162,7 +165,7 @@ cargo run -p powerio --example generate_schemas --features schema -- docs/schema
 ```
 
 The generator writes the path named by `powerio::IR_SCHEMA_ID`,
-`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.8/schema.json`. It
+`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.9/schema.json`. It
 leaves every other file untouched.
 
 `IR_VERSION` runs ahead of the workspace version between releases, and a

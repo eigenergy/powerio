@@ -192,6 +192,12 @@ jobs:
               cp "$built" "$stage/lib/${{ matrix.lib }}"
               ;;
           esac
+          if [[ "${{ runner.os }}" == macOS ]]; then
+            # Only modify the staged copy, before the archive and its hashes exist.
+            dylib="$stage/lib/libpowerio_capi.dylib"
+            install_name_tool -id @rpath/libpowerio_capi.dylib "$dylib"
+            codesign --force --sign - "$dylib"
+          fi
           mkdir -p "$stage/include"
           cp powerio-capi/include/powerio.h "$stage/include/"
           cp LICENSE-MIT LICENSE-APACHE "$stage/"
@@ -204,8 +210,8 @@ jobs:
           # informational; gen/update_artifacts.jl recomputes from the release assets
           shasum -a 256 "libpowerio_capi.${{ matrix.triplet }}.tar.gz" \
             || sha256sum "libpowerio_capi.${{ matrix.triplet }}.tar.gz"
-      - name: Runtime smoke test packaged Unix library
-        if: matrix.triplet != 'x86_64-w64-mingw32'
+      - name: Runtime smoke test packaged Linux library
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           version="$(cargo metadata --no-deps --format-version 1 \
@@ -227,23 +233,6 @@ jobs:
                 -L "$stage/lib" -lpowerio_capi \
                 -Wl,-rpath,'$ORIGIN/stage/libpowerio_capi/lib' -o release-smoke
               qemu-aarch64 -L /usr/aarch64-linux-gnu ./release-smoke "$version"
-              ;;
-            x86_64-apple-darwin)
-              /usr/sbin/softwareupdate --install-rosetta --agree-to-license
-              cc -arch x86_64 "${defs[@]}" -I "$stage/include" \
-                powerio-capi/examples/release_smoke.c \
-                -L "$stage/lib" -lpowerio_capi \
-                -Wl,-rpath,@executable_path/stage/libpowerio_capi/lib \
-                -o release-smoke
-              arch -x86_64 ./release-smoke "$version"
-              ;;
-            aarch64-apple-darwin)
-              cc -arch arm64 "${defs[@]}" -I "$stage/include" \
-                powerio-capi/examples/release_smoke.c \
-                -L "$stage/lib" -lpowerio_capi \
-                -Wl,-rpath,@executable_path/stage/libpowerio_capi/lib \
-                -o release-smoke
-              arch -arm64 ./release-smoke "$version"
               ;;
           esac
       - name: Runtime smoke test packaged Windows library
@@ -369,6 +358,10 @@ jobs:
       - name: Install Rosetta
         if: matrix.julia_arch == 'x64'
         run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+      - name: Link and run C clients from the downloaded macOS archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/check-macos-archive.sh "${{ matrix.platform }}"
       - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
           version: '1'
