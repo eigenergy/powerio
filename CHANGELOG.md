@@ -4,6 +4,9 @@
 
 ## 0.12.9
 
+- PowerIO IR reads and writes skip a second JSON copy when all source map
+  and diagnostic targets refer to the whole case. This lowers peak memory
+  when reading large cases (#1128, #1129, @klamike, @frederikgeth).
 - PSLF EPC, PSS/E RAW 34 and 35, and RAWX 35 readers retain bus locations
   from source coordinates and substation assignments (#1118, @klamike).
 - Sparse matrices with more than 2³² possible positions can now be
