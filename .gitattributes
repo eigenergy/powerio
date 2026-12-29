@@ -44,3 +44,7 @@ python/powerio/schemas/bmopf/**/*.json -text linguist-vendored
 
 # Native SimBench CSV fixtures retain upstream CRLF bytes verbatim.
 tests/data/sincal/simbench-csv/*.csv -text whitespace=cr-at-eol
+
+# Pin the upstream GasModels fixture and its redistribution notice byte for byte.
+powerio-gas/tests/data/gasmodels/case-6.m -text linguist-vendored
+powerio-gas/tests/data/gasmodels/LICENSE.md -text -whitespace linguist-vendored

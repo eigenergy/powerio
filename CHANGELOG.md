@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add the `powerio-gas` crate with transmission networks, optional link
+  bounds, dispatchable deliveries and signed transfers, and interval schedules.
+  Pressures are in bar absolute, signed flows in kg/s, and inventories in kg.
+- Add a fixed-topology MATGAS reader for gas snapshots with conversion diagnostics
+  and retained source bytes.
+
 ## 0.12.9
 
 - PowerIO IR reads and writes skip a second JSON copy when all source map

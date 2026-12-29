@@ -35,6 +35,7 @@ check the current source, tests, and release notes.
   distribution CIM (`cim-dist`) converters. It does **not** depend on the transmission crate; both share
   `powerio-core`. BMOPF network decoding lives here; construction of the
   resulting `McAcOpfInstance` lives in `powerio-prob`.
+- **`powerio-gas`**: typed transmission gas networks, schedules and JSON validation over `powerio-core`. Gas solvers live downstream.
 - **`powerio-water`**: water distribution networks: `WaterNetwork`, the
   lossless EPANET `.inp` reader and writer (`epanet-inp`), typed
   `[CONTROLS]` and `[ENERGY]`, and `hydraulics::HydraulicSnapshot`, the SI
@@ -258,6 +259,7 @@ powerio-dist/src              model.rs, convert.rs, dss/, pmd/ (read, write,
                               ravens/ (multiconductor MG-RAVENS), graph.rs,
                               geo.rs, kron.rs, lindist3flow.rs, readiness.rs,
                               collect.rs, diagnostics.rs, error.rs
+powerio-gas/src               network and schedule types, JSON I/O, validation and diagnostics
 powerio-water/src             model.rs (WaterNetwork), inp.rs (reader, writer),
                               hydraulics.rs (HydraulicSnapshot), controls.rs,
                               energy.rs, map.rs (coordinates, backdrop),
