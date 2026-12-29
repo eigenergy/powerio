@@ -1,6 +1,6 @@
 # Crate graph and architecture map
 
-The balanced, multiconductor and water models share source handling,
+The balanced, multiconductor, water and gas models share source handling,
 diagnostics and provenance in `powerio-core`. Each has its own types and
 readers. `powerio-tnd` connects the two electrical models. `powerio-prob`
 defines calculation instances and solutions without a sparse matrix
@@ -24,6 +24,7 @@ test that imports just `powerio`.
 | `powerio-cli` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-synth`, `powerio-tx` | — |
 | `powerio-core` | — | — |
 | `powerio-dist` | `powerio-core` | — |
+| `powerio-gas` | `powerio-core` | — |
 | `powerio-matrix` | `powerio-core`, `powerio-dist`, `powerio-prob`, `powerio-synth`, `powerio-tx` | — |
 | `powerio-prob` | `powerio-core`, `powerio-dist`, `powerio-tx` | — |
 | `powerio-py` | `powerio`, `powerio-core`, `powerio-dist`, `powerio-matrix`, `powerio-prob`, `powerio-tnd`, `powerio-tx` | — |
