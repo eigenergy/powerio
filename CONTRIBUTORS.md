@@ -61,6 +61,10 @@ change in the linked pull request.
   led to [#1084](https://github.com/eigenergy/powerio/pull/1084).
   The same report reproduced [colliding BMOPF equipment names](https://github.com/eigenergy/powerio/issues/1069),
   corrected in [#1090](https://github.com/eigenergy/powerio/pull/1090).
+  The [WebAssembly measurements](https://github.com/eigenergy/powerio/issues/1128)
+  identified an unnecessary copy during IR validation. Frederik added the
+  regression tests for [Michael Klamkin](https://github.com/klamike)'s fix
+  in [#1129](https://github.com/eigenergy/powerio/pull/1129).
 - [jd-foster](https://github.com/jd-foster) reported that the same PSS/E file
   parsed with a lowercase suffix but failed with an uppercase suffix
   ([#97](https://github.com/eigenergy/powerio/issues/97)), leading to
