@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os as _os
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -20,6 +21,7 @@ from typing import (
     Union,
     overload,
 )
+from typing import Protocol as _Protocol
 
 from ._sincal import SincalBalancedReadOptions as SincalBalancedReadOptions
 
@@ -1385,8 +1387,13 @@ def apply_bus_load_active_power(
     allocation: Literal["equal", "proportional_to_current_active_power"] = ...,
 ) -> UpdateReport: ...
 
+class _Readable(_Protocol):
+    def read(self) -> str | bytes | bytearray | memoryview: ...
+
+
 def parse(
-    source: Any, *, format: Optional[Format] = ..., name: Optional[str] = ...,
+    source: str | _os.PathLike[str] | bytes | bytearray | memoryview | _Readable,
+    *, format: Optional[Format] = ..., name: Optional[str] = ...,
     sincal_multiconductor: Optional[dist.SincalReadOptions] = ...,
     sincal_balanced: Optional[SincalBalancedReadOptions] = ...,
     acquisition_root: Optional[Any] = ...,

@@ -42,6 +42,20 @@ julia -e 'using Pkg; Pkg.add("PowerIO")'
 cargo install powerio-cli         # the powerio command
 ```
 
+## Convert a file
+
+Pass a filename or a `pathlib.Path` directly. For this example, download
+[case9.m](https://github.com/eigenergy/powerio/blob/main/tests/data/case9.m). PowerIO detects MATPOWER from
+the input and writes the requested format to the destination.
+
+```python
+import powerio
+
+src = powerio.parse("case9.m")
+result = powerio.emit(src, "powersystems-json", "case9.ps.json")
+print(result.id_map["bus"])
+```
+
 ## Convert a two-bus case
 
 Install `powerio` with Python 3.11 or newer. Run this example without
