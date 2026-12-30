@@ -171,6 +171,11 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    # Four feature sets link hundreds of test binaries. Even line tables
+    # filled the hosted runner before the last GridFM tests could finish.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
     # This job builds every test binary of the workspace in four feature sets,
     # which outgrew the free space of the hosted runner image: the linker died
