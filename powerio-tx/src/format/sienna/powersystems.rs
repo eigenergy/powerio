@@ -322,11 +322,21 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
     }
     let mut next = i64::try_from(components.len() + 1).map_err(|_| error("too many components"))?;
     for original in components {
-        let mut row = original.clone();
-        let mut kind = type_name(&row)?.to_owned();
-        if kind == "TwoTerminalHVDCLine" {
-            kind = "TwoTerminalGenericHVDCLine".into();
-        }
+        // Keep the kind borrowed and skip the UUID wrapper and metadata
+        // that the temporary schema would immediately discard.
+        let mut kind = match type_name(original)? {
+            "TwoTerminalHVDCLine" => "TwoTerminalGenericHVDCLine",
+            other => other,
+        };
+        let mut row = Value::Object(
+            original
+                .as_object()
+                .expect("typed component")
+                .iter()
+                .filter(|(field, _)| !matches!(field.as_str(), "internal" | "__metadata__"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
         let key = original["internal"]["uuid"]["value"]
             .as_str()
             .expect("validated UUID");
@@ -359,31 +369,28 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
             });
         }
         strip_metadata(&mut row);
-        row.as_object_mut()
-            .expect("component object")
-            .remove("internal");
-        doc["ext"][id.to_string()] = row
+        // Resolve the extension once, then move it into the document.
+        let mut ext = row
             .as_object_mut()
-            .expect("object")
+            .expect("component object")
             .remove("ext")
-            .unwrap_or(json!({}));
-        if doc["ext"][id.to_string()].is_null() {
-            doc["ext"][id.to_string()] = json!({});
+            .unwrap_or(Value::Null);
+        if ext.is_null() {
+            ext = json!({});
         }
-        if !doc["ext"][id.to_string()].is_object()
-            || doc["ext"][id.to_string()]
-                .get("org.eigenergy.powerio")
+        if !ext.is_object()
+            || ext
+                .get(super::metadata::KEY)
                 .is_some_and(|v| !v.is_object())
         {
             return Err(error("PowerSystems component ext must contain objects"));
         }
-        if super::metadata::ext(&doc, id).get("uid").is_none() {
-            super::metadata::ext_mut(&mut doc, id)["uid"] = json!(format!("powersystems:{key}"));
+        let metadata = &mut ext[super::metadata::KEY];
+        if metadata.get("uid").is_none() {
+            metadata["uid"] = json!(format!("powersystems:{key}"));
         }
-        super::metadata::ext_mut(&mut doc, id)["native_uuid"] = json!(key);
-        let extra = super::metadata::ext_mut(&mut doc, id)
-            .as_object_mut()
-            .expect("validated ext");
+        metadata["native_uuid"] = json!(key);
+        let extra = metadata.as_object_mut().expect("validated ext");
         if let Some(target) = extra.remove("regulated_bus_uuid") {
             let number = target
                 .as_str()
@@ -393,14 +400,11 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
         }
         // A transformer's secondary-terminal shunt names its transformer by
         // UUID in PowerSystems output; the Sienna reader expects the circuit id.
-        if let Some(uuid) = super::metadata::ext(&doc, id)["transformer_uuid"]
-            .as_str()
-            .map(str::to_owned)
-            && let Some(circuit) = ids.get(uuid.as_str())
+        if let Some(circuit) = extra
+            .get("transformer_uuid")
+            .and_then(Value::as_str)
+            .and_then(|u| ids.get(u))
         {
-            let extra = super::metadata::ext_mut(&mut doc, id)
-                .as_object_mut()
-                .expect("ext object");
             extra.remove("transformer_uuid");
             extra.insert("transformer_circuit".into(), json!(circuit));
         }
@@ -415,7 +419,7 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
                 row.as_object_mut().expect("row").remove(field);
             }
         }
-        if super::metadata::ext(&doc, id)["branch_flow_absent"] == true
+        if metadata["branch_flow_absent"] == true
             && row["active_power_flow"] == 0.0
             && row["reactive_power_flow"] == 0.0
         {
@@ -427,7 +431,7 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
                 .remove("reactive_power_flow");
         }
         row["base_power"] = json!(if matches!(
-            kind.as_str(),
+            kind,
             "Line" | "MonitoredLine" | "TwoTerminalGenericHVDCLine"
         ) {
             system_base
@@ -436,7 +440,7 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
         });
         row["power_units"] = json!("COMPONENT_BASE");
         row["parameter_units"] = json!("COMPONENT_BASE");
-        match kind.as_str() {
+        match kind {
             "ACBus" => {
                 if row.get("available").is_none() {
                     row["available"] = json!(row["bustype"] != "ISOLATED");
@@ -454,22 +458,21 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
                 row["loss"] = json!({"power_units":"COMPONENT_BASE","value_curve":curve});
             }
             "Line" => {
-                super::metadata::ext_mut(&mut doc, id)
+                metadata
                     .as_object_mut()
                     .expect("validated extension object")
                     .remove("native_kind");
             }
             "MonitoredLine" => {
-                super::metadata::ext_mut(&mut doc, id)["native_kind"] = json!("MonitoredLine");
-                kind = "Line".into();
+                metadata["native_kind"] = json!("MonitoredLine");
+                kind = "Line";
             }
             "SwitchedAdmittance" => {
                 // Older format-5 runtimes omit these fields on serialization.
                 // Explicit native fields always take precedence over the fallback.
                 for field in ["control_mode", "regulated_bus_number"] {
                     if row.get(field).is_none()
-                        && let Some(value) =
-                            super::metadata::ext(&doc, id)["switched_control_fields"].get(field)
+                        && let Some(value) = metadata["switched_control_fields"].get(field)
                     {
                         row[field] = value.clone();
                     }
@@ -477,7 +480,7 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
                 scale(&mut row["Y"], system_base);
                 let y = row["Y"].clone();
                 row["solved_admittance"] = y["imag"].clone();
-                super::metadata::ext_mut(&mut doc, id)["solved_conductance"] = y["real"].clone();
+                metadata["solved_conductance"] = y["real"].clone();
                 if let Some(values) = row["Y_increase"].as_array_mut() {
                     for y in values {
                         scale(y, system_base);
@@ -525,13 +528,13 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
                 }
                 rename(&mut row, "tap_limits", "tap_ratio_limits");
                 if let Some(setpoint) = row.get("voltage_setpoint").and_then(Value::as_f64) {
-                    let offset = &super::metadata::ext(&doc, id)["voltage_band_offsets"];
+                    let offset = &metadata["voltage_band_offsets"];
                     row["controlled_voltage_limits"] = minmax(
                         setpoint + optional(offset, "min", 0.0)?,
                         setpoint + optional(offset, "max", 0.0)?,
                     );
                 }
-                if let Some(extra) = super::metadata::ext(&doc, id)["control_fields"].as_object() {
+                if let Some(extra) = metadata["control_fields"].as_object() {
                     for (field, value) in extra {
                         if row.get(field).is_none() {
                             row[field] = value.clone();
@@ -542,16 +545,17 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
                 let parent = json!({"id":next,"name":name,"circuit":id,"magnetizing_shunt":shunt,"admittance_units":"COMPONENT_BASE","shunt_location":"PRIMARY"});
                 next += 1;
                 push(&mut doc, "TwoWindingTransformer", parent);
-                kind = "TransformerCircuit".into();
+                kind = "TransformerCircuit";
             }
             "Transformer3W" | "PhaseShiftingTransformer3W" => {
                 super::powersystems_three_winding::decode(
                     &mut row,
+                    metadata,
                     &mut doc,
                     &mut next,
                     system_base,
                 )?;
-                kind = "ThreeWindingTransformer".into();
+                kind = "ThreeWindingTransformer";
             }
             "EnergyReservoirStorage" => {
                 let capacity = number(&row, "storage_capacity")? * base(&row)?;
@@ -560,7 +564,8 @@ pub(in crate::format) fn to_schema(root: &Value) -> Result<Value> {
             }
             _ => {}
         }
-        push(&mut doc, &kind, row);
+        doc["ext"][id.to_string()] = ext;
+        push(&mut doc, kind, row);
     }
     Ok(doc)
 }

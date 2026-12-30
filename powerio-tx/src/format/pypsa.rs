@@ -24,6 +24,8 @@ use crate::network::{
 };
 use crate::{Error, Result};
 
+pub(super) mod series;
+
 const FMT: &str = "PyPSA CSV";
 
 #[cfg(test)]
@@ -714,7 +716,7 @@ pub(crate) fn pypsa_csv_artifacts(
     Vec<crate::diagnostics::Diagnostic>,
 ) {
     let (files, diagnostics, _) =
-        pypsa_csv_artifacts_with_map(net, super::normalized_tap_warning(net));
+        pypsa_csv_artifacts_with_map(net, super::normalized_tap_warning(net), &[]);
     (files, diagnostics)
 }
 
@@ -727,6 +729,7 @@ pub(crate) fn pypsa_csv_artifacts(
 pub(crate) fn pypsa_csv_artifacts_with_map(
     net: &BalancedNetwork,
     tap_warning: Option<String>,
+    bases: &[Option<f64>],
 ) -> (
     Vec<(&'static str, String)>,
     Vec<crate::diagnostics::Diagnostic>,
@@ -787,6 +790,52 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             displaced.join(", ")
         ));
     }
+    projection_warnings(net, tap_warning, &mut warnings);
+    // The v_nom per bus, shared by buses.csv and the writers that rebase
+    // impedances, so a substituted base stays consistent across them.
+    let kv_of = nominal_voltages(net, &mut warnings);
+    let v_set = bus_voltage_setpoints(net, &mut warnings);
+    write_file("network.csv", network_csv(net));
+    write_file("snapshots.csv", ",snapshot\n0,now\n".to_owned());
+    write_file(
+        "buses.csv",
+        buses_csv(net, &key_of, &kv_of, &v_set, &mut map),
+    );
+    write_file(
+        "generators.csv",
+        generators_csv(net, &key_of, &mut warnings, &mut map),
+    );
+    write_file("loads.csv", loads_csv(net, &key_of));
+    write_file(
+        "lines.csv",
+        lines_csv(net, &key_of, &kv_of, &mut map, bases),
+    );
+    // A case without transformers writes no transformers.csv and records no
+    // row in it.
+    let transformers = transformers_csv(net, &key_of, &mut map, bases);
+    if transformers.lines().count() > 1 {
+        write_file("transformers.csv", transformers);
+    }
+    if !net.shunts().is_empty() {
+        write_file("shunt_impedances.csv", shunts_csv(net, &key_of, &kv_of));
+    }
+    if !net.storage().is_empty() {
+        write_file("storage_units.csv", storage_csv(net, &key_of));
+    }
+    // The case's bus voltage state for the one snapshot, the files PyPSA's
+    // `pf(use_seed=True)` starts from and the reader takes vm/va from.
+    let (v_mag, v_ang) = bus_state_csvs(net, &key_of);
+    write_file(BUS_VM_FILE, v_mag);
+    write_file(BUS_VA_FILE, v_ang);
+    (files, warnings.into_records(), map)
+}
+
+#[allow(clippy::too_many_lines)]
+fn projection_warnings(
+    net: &BalancedNetwork,
+    tap_warning: Option<String>,
+    warnings: &mut Diagnostics,
+) {
     if let Some(message) = super::static_var_compensator_loss(net) {
         warnings.push(&F.record_dropped, message);
     }
@@ -881,8 +930,8 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             "{current_ratings} branch current rating record(s) dropped: a PyPSA lines.csv row states s_nom in MVA and no current rating"
         ));
     }
-    warn_extra_branch_rating_sets(&F, "PyPSA CSV", net, &mut warnings);
-    super::warn_dropped_areas(&F, "PyPSA CSV", false, net, &mut warnings);
+    warn_extra_branch_rating_sets(&F, "PyPSA CSV", net, warnings);
+    super::warn_dropped_areas(&F, "PyPSA CSV", false, net, warnings);
     let branch_solutions = net
         .branches()
         .iter()
@@ -932,41 +981,6 @@ pub(crate) fn pypsa_csv_artifacts_with_map(
             "{lossy} storage units lose fields PyPSA storage_units cannot carry (asymmetric charge/discharge ratings collapse to p_nom = max; thermal_rating, qmin/qmax, r/x, p_loss/q_loss dropped)"
         ));
     }
-
-    // The v_nom per bus, shared by buses.csv and the writers that rebase
-    // impedances, so a substituted base stays consistent across them.
-    let kv_of = nominal_voltages(net, &mut warnings);
-    let v_set = bus_voltage_setpoints(net, &mut warnings);
-    write_file("network.csv", network_csv(net));
-    write_file("snapshots.csv", ",snapshot\n0,now\n".to_owned());
-    write_file(
-        "buses.csv",
-        buses_csv(net, &key_of, &kv_of, &v_set, &mut map),
-    );
-    write_file(
-        "generators.csv",
-        generators_csv(net, &key_of, &mut warnings, &mut map),
-    );
-    write_file("loads.csv", loads_csv(net, &key_of));
-    write_file("lines.csv", lines_csv(net, &key_of, &kv_of, &mut map));
-    // A case without transformers writes no transformers.csv and records no
-    // row in it.
-    let transformers = transformers_csv(net, &key_of, &mut map);
-    if transformers.lines().count() > 1 {
-        write_file("transformers.csv", transformers);
-    }
-    if !net.shunts().is_empty() {
-        write_file("shunt_impedances.csv", shunts_csv(net, &key_of, &kv_of));
-    }
-    if !net.storage().is_empty() {
-        write_file("storage_units.csv", storage_csv(net, &key_of));
-    }
-    // The case's bus voltage state for the one snapshot, the files PyPSA's
-    // `pf(use_seed=True)` starts from and the reader takes vm/va from.
-    let (v_mag, v_ang) = bus_state_csvs(net, &key_of);
-    write_file(BUS_VM_FILE, v_mag);
-    write_file(BUS_VA_FILE, v_ang);
-    (files, warnings.into_records(), map)
 }
 
 /// The snapshot local bus voltage state files: magnitude per unit and angle
@@ -1114,11 +1128,6 @@ fn buses_csv(
     s
 }
 
-#[allow(clippy::too_many_lines)]
-// one column expression per PyPSA generator attribute
-// The exact mbase compare is the point: any deviation from the system base is
-// information the PyPSA table cannot carry.
-#[allow(clippy::float_cmp)]
 fn generators_csv(
     net: &BalancedNetwork,
     key_of: &HashMap<BusId, String>,
@@ -1129,36 +1138,9 @@ fn generators_csv(
         "name,bus,control,p_nom,p_set,q_set,p_min_pu,p_max_pu,marginal_cost,marginal_cost_quadratic,active,v_mag_pu_set\n",
     );
     let bus_kind: HashMap<BusId, BusType> = net.buses().iter().map(|b| (b.id, b.kind)).collect();
-    let mut dropped = 0usize;
-    let mut truncated = 0usize;
-    let mut empty = 0usize;
-    let mut unbounded = 0usize;
+    let mut findings = GeneratorFindings::default();
     for (i, g) in net.generators().iter().enumerate() {
-        let p_nom = if g.pmax.is_finite() && g.pmax > 0.0 {
-            g.pmax
-        } else {
-            g.pg.abs().max(1.0)
-        };
-        // Keep the LOWEST order terms: a polynomial's coeffs run high to low.
-        let (c2, c1) = match g.cost.as_ref() {
-            Some(c) if c.model == 2 => {
-                let n = c.coeffs.len();
-                if n == 0 {
-                    empty += 1;
-                } else if n > 3 {
-                    truncated += 1;
-                }
-                (
-                    if n >= 3 { c.coeffs[n - 3] } else { 0.0 },
-                    if n >= 2 { c.coeffs[n - 2] } else { 0.0 },
-                )
-            }
-            Some(_) => {
-                dropped += 1;
-                (0.0, 0.0)
-            }
-            None => (0.0, 0.0),
-        };
+        let [p_nom, p_min_pu, p_max_pu, c1, c2] = findings.columns(g);
         map.generator(
             i,
             RowRef::new("generators", i).with_key(format!("gen_{}", i + 1)),
@@ -1176,9 +1158,58 @@ fn generators_csv(
             p_nom,
             g.pg,
             g.qg,
+            p_min_pu,
+            p_max_pu,
+            c1,
+            c2,
+            g.in_service,
+            g.vg
+        );
+    }
+    findings.report(net, warnings);
+    s
+}
+
+#[derive(Default)]
+struct GeneratorFindings {
+    dropped: usize,
+    truncated: usize,
+    empty: usize,
+    unbounded: usize,
+}
+
+impl GeneratorFindings {
+    fn columns(&mut self, g: &Generator) -> [f64; 5] {
+        let p_nom = if g.pmax.is_finite() && g.pmax > 0.0 {
+            g.pmax
+        } else {
+            g.pg.abs().max(1.0)
+        };
+        // Keep the LOWEST order terms: a polynomial's coeffs run high to low.
+        let (c2, c1) = match g.cost.as_ref() {
+            Some(c) if c.model == 2 => {
+                let n = c.coeffs.len();
+                if n == 0 {
+                    self.empty += 1;
+                } else if n > 3 {
+                    self.truncated += 1;
+                }
+                (
+                    if n >= 3 { c.coeffs[n - 3] } else { 0.0 },
+                    if n >= 2 { c.coeffs[n - 2] } else { 0.0 },
+                )
+            }
+            Some(_) => {
+                self.dropped += 1;
+                (0.0, 0.0)
+            }
+            None => (0.0, 0.0),
+        };
+        [
+            p_nom,
             if p_nom == 0.0 || !g.pmin.is_finite() {
                 if !g.pmin.is_finite() {
-                    unbounded += 1;
+                    self.unbounded += 1;
                 }
                 0.0
             } else {
@@ -1186,7 +1217,7 @@ fn generators_csv(
             },
             if p_nom == 0.0 || !g.pmax.is_finite() {
                 if !g.pmax.is_finite() {
-                    unbounded += 1;
+                    self.unbounded += 1;
                 }
                 1.0
             } else {
@@ -1194,55 +1225,62 @@ fn generators_csv(
             },
             c1,
             c2,
-            g.in_service,
-            g.vg
-        );
+        ]
     }
-    if dropped > 0 {
-        warnings.push(&F.field_dropped, format!(
-            "{dropped} generator costs dropped: PyPSA carries marginal_cost/marginal_cost_quadratic (model 2) only"
-        ));
+
+    #[allow(clippy::float_cmp)]
+    fn report(self, net: &BalancedNetwork, warnings: &mut Diagnostics) {
+        let Self {
+            dropped,
+            truncated,
+            empty,
+            unbounded,
+        } = self;
+        if dropped > 0 {
+            warnings.push(&F.field_dropped, format!(
+                "{dropped} generator costs dropped: PyPSA carries marginal_cost/marginal_cost_quadratic (model 2) only"
+            ));
+        }
+        if truncated > 0 {
+            warnings.push(
+                &F.value_truncated,
+                format!(
+                    "{truncated} generator costs truncated to quadratic for PyPSA marginal cost columns"
+                ),
+            );
+        }
+        if empty > 0 {
+            warnings.push(
+                &F.value_defaulted,
+                format!("{empty} generator costs had no coefficients and were written as zero"),
+            );
+        }
+        if unbounded > 0 {
+            warnings.push(&F.value_defaulted, format!(
+                "{unbounded} non-finite generator p limit(s) written as the PyPSA defaults (p_min_pu 0, p_max_pu 1)"
+            ));
+        }
+        let q_limited = net
+            .generators()
+            .iter()
+            .filter(|g| g.qmin.is_finite() || g.qmax.is_finite())
+            .count();
+        if q_limited > 0 {
+            warnings.push(&F.field_dropped, format!(
+                "{q_limited} generator reactive limit(s) dropped: PyPSA generators carry no q bounds"
+            ));
+        }
+        let off_base = net
+            .generators()
+            .iter()
+            .filter(|g| g.mbase != 0.0 && g.mbase != net.base_mva())
+            .count();
+        if off_base > 0 {
+            warnings.push(&F.field_dropped, format!(
+                "{off_base} generator machine base(s) (mbase) dropped: PyPSA carries no per generator MVA base"
+            ));
+        }
     }
-    if truncated > 0 {
-        warnings.push(
-            &F.value_truncated,
-            format!(
-                "{truncated} generator costs truncated to quadratic for PyPSA marginal cost columns"
-            ),
-        );
-    }
-    if empty > 0 {
-        warnings.push(
-            &F.value_defaulted,
-            format!("{empty} generator costs had no coefficients and were written as zero"),
-        );
-    }
-    if unbounded > 0 {
-        warnings.push(&F.value_defaulted, format!(
-            "{unbounded} non-finite generator p limit(s) written as the PyPSA defaults (p_min_pu 0, p_max_pu 1)"
-        ));
-    }
-    let q_limited = net
-        .generators()
-        .iter()
-        .filter(|g| g.qmin.is_finite() || g.qmax.is_finite())
-        .count();
-    if q_limited > 0 {
-        warnings.push(&F.field_dropped, format!(
-            "{q_limited} generator reactive limit(s) dropped: PyPSA generators carry no q bounds"
-        ));
-    }
-    let off_base = net
-        .generators()
-        .iter()
-        .filter(|g| g.mbase != 0.0 && g.mbase != net.base_mva())
-        .count();
-    if off_base > 0 {
-        warnings.push(&F.field_dropped, format!(
-            "{off_base} generator machine base(s) (mbase) dropped: PyPSA carries no per generator MVA base"
-        ));
-    }
-    s
 }
 
 fn loads_csv(net: &BalancedNetwork, key_of: &HashMap<BusId, String>) -> String {
@@ -1271,11 +1309,23 @@ fn pypsa_loses_terminal_charging(br: &Branch) -> bool {
     }
 }
 
+// A transformer needs a positive s_nom for its impedance base, even
+// at zero flow. A fixed zero-rated line retains its native (0, 1).
+fn branch_limit(rate: f64, transformer: bool, base: f64, fixed: Option<f64>) -> (f64, f64) {
+    let nominal = fixed.unwrap_or_else(|| {
+        crate::thermal_limit::as_option(rate)
+            .filter(|&r| !transformer || r > 0.0)
+            .unwrap_or(base)
+    });
+    (nominal, if nominal == 0.0 { 1.0 } else { rate / nominal })
+}
+
 fn lines_csv(
     net: &BalancedNetwork,
     key_of: &HashMap<BusId, String>,
     kv_of: &HashMap<BusId, f64>,
     map: &mut ElementMapBuilder,
+    bases: &[Option<f64>],
 ) -> String {
     let mut s = String::from("name,bus0,bus1,r,x,b,g,s_nom,v_ang_min,v_ang_max,active,s_max_pu\n");
     for (index, (i, br)) in net
@@ -1293,6 +1343,12 @@ fn lines_csv(
         );
         // PyPSA per-unitizes line ohms on the BUS0 v_nom, not bus1.
         let zb = zbase(*kv_of.get(&br.from).unwrap_or(&0.0), net.base_mva());
+        let (s_nom, multiplier) = branch_limit(
+            br.rate_a,
+            false,
+            net.base_mva(),
+            bases.get(i).copied().flatten(),
+        );
         let charging = br.calc_terminal_charging();
         let _ = writeln!(
             s,
@@ -1304,15 +1360,11 @@ fn lines_csv(
             br.x * zb,
             charging.calc_total_b() / zb,
             (charging.g_fr + charging.g_to) / zb,
-            crate::thermal_limit::as_option(br.rate_a).unwrap_or(net.base_mva()),
+            s_nom,
             br.angmin,
             br.angmax,
             br.in_service,
-            if br.rate_a.is_infinite() {
-                f64::INFINITY
-            } else {
-                1.0
-            }
+            multiplier
         );
     }
     s
@@ -1322,6 +1374,7 @@ fn transformers_csv(
     net: &BalancedNetwork,
     key_of: &HashMap<BusId, String>,
     map: &mut ElementMapBuilder,
+    bases: &[Option<f64>],
 ) -> String {
     let mut s =
         String::from("name,bus0,bus1,r,x,b,g,s_nom,tap_ratio,phase_shift,active,s_max_pu,model\n");
@@ -1338,12 +1391,12 @@ fn transformers_csv(
             RowRef::new("transformers", index).with_key(format!("transformer_{}", i + 1)),
             false,
         );
-        // PyPSA wants impedances per unit on the transformer's own s_nom base
-        // A zero limit must not make the impedance base zero. Use a positive
-        // base and state the actual thermal constraint separately in s_max_pu.
-        let s_nom = crate::thermal_limit::as_option(br.rate_a)
-            .filter(|value| *value > 0.0)
-            .unwrap_or(net.base_mva());
+        let (s_nom, multiplier) = branch_limit(
+            br.rate_a,
+            true,
+            net.base_mva(),
+            bases.get(i).copied().flatten(),
+        );
         let charging = br.charging.unwrap_or(BranchCharging {
             g_fr: 0.0,
             b_fr: br.calc_total_charging_b(),
@@ -1367,7 +1420,7 @@ fn transformers_csv(
             br.calc_effective_tap(),
             br.shift,
             br.in_service,
-            crate::thermal_limit::as_option(br.rate_a).map_or(f64::INFINITY, |value| value / s_nom)
+            multiplier
         );
     }
     s
@@ -2687,7 +2740,7 @@ mod tests {
         *net.branches_mut() = vec![xfmr(1, 2, 50.0)];
         let key_of: HashMap<BusId, String> =
             net.buses().iter().map(|b| (b.id, bus_key(b))).collect();
-        let csv = transformers_csv(&net, &key_of, &mut scratch_map(&net));
+        let csv = transformers_csv(&net, &key_of, &mut scratch_map(&net), &[]);
         assert_eq!(
             csv.lines().nth(1).unwrap(),
             "transformer_1,1,2,0.0625,0.25,0.5,0,50,1.05,0,true,1,pi"
@@ -2700,7 +2753,7 @@ mod tests {
         *net.branches_mut() = vec![xfmr(1, 2, 0.0)];
         let key_of: HashMap<BusId, String> =
             net.buses().iter().map(|b| (b.id, bus_key(b))).collect();
-        let csv = transformers_csv(&net, &key_of, &mut scratch_map(&net));
+        let csv = transformers_csv(&net, &key_of, &mut scratch_map(&net), &[]);
         assert_eq!(
             csv.lines().nth(1).unwrap(),
             "transformer_1,1,2,0.125,0.5,0.25,0,100,1.05,0,true,inf,pi"
