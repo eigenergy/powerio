@@ -35,7 +35,7 @@ statements, and exact-byte source echo. The numerical regression checks
 
 ## `pio-ir/`
 
-PowerIO IR documents written by published PowerIO releases, original to this
+PowerIO IR documents written by PowerIO, original to this
 repository under its code license. `pio-ir/0.11.6/hvdc-dc-pf-instance.pio.json`
 and `pio-ir/0.11.6/hvdc-ac-pf-instance.pio.json` are the DC and AC power flow
 instances the `powerio` 0.11.6 wheel from PyPI wrote (`parse`,
@@ -44,6 +44,13 @@ written two bus MATPOWER case with 40 MW of load and one `dcline` sending
 10 MW and delivering 9.5 MW. They are kept byte exact as that release wrote
 them, without the `hvdc_treatment` field later releases write, and pin the
 calculation such a document denotes.
+
+The two `pio-ir/0.12.9/` documents were serialized with the 0.12.9 development
+wheel at `af216e5`, before compact retention. Both come from a synthetic
+two-bus, one-generator MATPOWER case with a 5 MW load. The Sienna and
+PowerSystems exports were given source-only component fields and associations
+before parsing and serialization. Keep the full extensions byte exact to test
+historical reads and edits. Both fixtures use the repository's code license.
 
 ## `pglib/`
 

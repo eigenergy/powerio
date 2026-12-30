@@ -28,6 +28,7 @@ const REFERENCE_FIELDS: &[&str] = &[
 ];
 const POWER_FIELDS: &[&str] = &[
     "active_power",
+    "active_power_losses",
     "reactive_power",
     "active_power_flow",
     "reactive_power_flow",
@@ -699,7 +700,19 @@ pub(in crate::format) fn write(
             let factor = power_scale(&row).unwrap_or(1.0) / component_base;
             for key in POWER_FIELDS {
                 if let Some(value) = row.get_mut(*key) {
-                    scale(value, factor);
+                    // A retained limit pair can contain numeric vendor data.
+                    // Only its endpoints are powers on the component base.
+                    if matches!(*key, "active_power_limits" | "reactive_power_limits")
+                        && let Some(pair) = value.as_object_mut()
+                    {
+                        for end in ["min", "max"] {
+                            if let Some(bound) = pair.get_mut(end) {
+                                scale(bound, factor);
+                            }
+                        }
+                    } else {
+                        scale(value, factor);
+                    }
                 }
             }
             // PowerSystems recognizes its unbounded marker by exact equality,
@@ -1047,6 +1060,46 @@ pub(super) fn clock_angle(row: &Value, field: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn condenser_losses_return_to_the_native_base_after_edits() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case9.m");
+        let case = crate::format::test_parse::parse_file(path, None)
+            .unwrap()
+            .network;
+        let mut doc: Value = serde_json::from_str(&write(&case, None).unwrap().text).unwrap();
+        let row = doc["data"]["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["__metadata__"]["type"] == "ThermalStandard")
+            .unwrap();
+        row["__metadata__"]["type"] = json!("SynchronousCondenser");
+        row["base_power"] = json!(50.0);
+        row["active_power_losses"] = json!(0.02);
+        for key in [
+            "operation_cost",
+            "active_power",
+            "active_power_limits",
+            "status",
+        ] {
+            row.as_object_mut().unwrap().remove(key);
+        }
+        let mut net = read(&doc, None, &mut Diagnostics::new()).unwrap();
+        net.loads_mut()[0].p = 7.5;
+        let full = write(&net, Some(&doc)).unwrap();
+        super::super::retention::powersystems(&mut doc);
+        let compact = write(&net, Some(&doc)).unwrap();
+        assert_eq!(compact.text, full.text);
+        let output: Value = serde_json::from_str(&compact.text).unwrap();
+        let condenser = output["data"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["__metadata__"]["type"] == "SynchronousCondenser")
+            .unwrap();
+        assert_eq!(condenser["active_power_losses"], 0.02);
+    }
 
     #[test]
     fn a_retained_native_curve_keeps_zero_distinct_from_nothing() {

@@ -151,13 +151,14 @@ pub fn emit(
     };
     let old = version(original)?;
     let selected = if requested == 0 { old } else { requested };
-    let replay = selected == old
-        && source
-            .and_then(powerio_core::Source::format)
-            .and_then(|f| format::parse_target_format(f.as_str()))
-            .is_some_and(|f| matches!(f, TargetFormat::SiennaJson { .. }));
+    let replay = source.filter(|s| {
+        selected == old
+            && s.format()
+                .and_then(|f| format::parse_target_format(f.as_str()))
+                .is_some_and(|f| matches!(f, TargetFormat::SiennaJson { .. }))
+    });
     let mut diagnostics = Vec::new();
-    let mut doc = if replay {
+    let mut doc = if replay.is_some() {
         Cow::Borrowed(original)
     } else {
         format::check_acdc_target(net, target)?;
@@ -175,10 +176,30 @@ pub fn emit(
         Cow::Owned(doc)
     };
     migrate(&mut doc, original, selected != old)?;
+    // A retained overlay holds the associations and owner bases but is
+    // not an electrical document. Replay the actual source, parsing it only
+    // when a timestamp has to change even within the same schema version.
+    let mut replay = replay
+        .map(powerio_core::Source::primary_buffer)
+        .transpose()
+        .map_err(|e| error(e.to_string()))?;
     for index in 0..associations(&doc)?.len() {
         if let Some(time) = timestamp(&doc[ASSOCIATIONS][index], selected == 4)? {
+            if let Some(buffer) = replay.take() {
+                let full = serde_json::from_slice(buffer.content_bytes())
+                    .map_err(|e| error(e.to_string()))?;
+                if associations(&full)? != associations(&doc)? {
+                    return Err(error(
+                        "Sienna time-series associations differ from the source",
+                    ));
+                }
+                doc = Cow::Owned(full);
+            }
             doc.to_mut()[ASSOCIATIONS][index]["initial_timestamp"] = Value::String(time);
         }
+    }
+    if let Some(buffer) = replay {
+        return Ok((buffer.bytes().to_vec(), diagnostics));
     }
     let mut bytes = serde_json::to_vec_pretty(&*doc).map_err(|e| error(e.to_string()))?;
     bytes.push(b'\n');

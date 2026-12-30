@@ -149,3 +149,35 @@ def test_array_budget_excludes_binary_encoding_overhead(monkeypatch, tmp_path):
     records = files._read_hdf(path.read_bytes())
     assert len(records) > files.MAX_BYTES
     assert len(files._write_hdf(json.loads(records))) < files.MAX_BYTES
+
+
+def test_sparse_bundle_replays_source_and_normalizes_only_timestamps(tmp_path):
+    case = Path(__file__).resolve().parents[2] / "tests/data/case9.m"
+    doc = json.loads(pio.emit(pio.parse(case), "sienna-0-4-json").text)
+    load = doc["components"]["PowerLoad"][0]
+    load["custom"] = {"operator": "north"}
+    doc["time_series_storage_file"] = "series.h5"
+    association = {
+        "owner_category": "Component", "owner_type": "PowerLoad", "owner_id": load["id"],
+        "unit_system": "COMPONENT_BASE", "time_reference": "zoneless",
+        "initial_timestamp": "2030-01-01T00:00:00",
+    }
+    doc["time_series_associations"] = [association]
+    path = tmp_path / "series.h5"
+    with h5py.File(path, "w") as store:
+        store["values"] = [1., 2.]
+
+    def round_trip():
+        source = b"\xef\xbb\xbf" + json.dumps(doc, separators=(",", ":")).encode()
+        module = pio.parse(source, format="sienna-bundle", named_buffers={path.name: path.read_bytes()})
+        retained = module.extension("org.eigenergy.powerio.sienna")
+        assert "active_power" not in retained["components"]["PowerLoad"][0]
+        result = pio.emit(module, "sienna-bundle")
+        return source, next(a.data for a in result.artifacts if a.name == "system.json")
+
+    source, replay = round_trip()
+    assert source == replay
+    association["initial_timestamp"] += "Z"
+    _, normalized = round_trip()
+    association["initial_timestamp"] = association["initial_timestamp"].removesuffix("Z")
+    assert json.loads(normalized) == doc
