@@ -4468,8 +4468,10 @@ mpc.branch = [
 
         run_serialize(&input, Some(&output), None, &SincalCliOptions::default()).unwrap();
         let text = std::fs::read_to_string(&output).unwrap();
-        assert!(text.contains("\"angmin\": \"NaN\""), "{text}");
-        assert!(text.contains("\"angmax\": \"Infinity\""), "{text}");
+        let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let branch = &document["value"]["data"]["branches"][0];
+        assert_eq!(branch["angmin"], "NaN");
+        assert_eq!(branch["angmax"], "Infinity");
         let module = deserialize_module(&text);
         let powerio::PioValue::BalancedNetwork(network) = &module.value() else {
             panic!(
