@@ -6094,15 +6094,30 @@ mod tests {
               <cim:BaseVoltage rdf:about="#_{SHARED_UUID}"/>
             </rdf:RDF>"##
         );
-        write::validate_rdf_graph(&[("shared-uuid.xml".into(), xml.clone())]).unwrap();
+        // Exercise both the borrowed reader and general namespace resolution.
+        for xml in [
+            xml.replace("model:", "md:")
+                .replace("xmlns:model=", "xmlns:md="),
+            xml,
+        ] {
+            write::validate_rdf_graph(&[("shared-uuid.xml".into(), xml.clone())]).unwrap();
 
-        let dangling = xml.replace(
-            &format!("rdf:about=\"#_{SHARED_UUID}\""),
-            "rdf:about=\"#_missing\"",
-        );
-        let error = write::validate_rdf_graph(&[("dangling.xml".into(), dangling)]).unwrap_err();
-        assert!(error.to_string().contains("dangling rdf:about reference"));
-        assert!(error.to_string().contains("missing"));
+            let dangling = xml.replace(
+                &format!("rdf:about=\"#_{SHARED_UUID}\""),
+                "rdf:about=\"#_missing\"",
+            );
+            let error =
+                write::validate_rdf_graph(&[("dangling.xml".into(), dangling)]).unwrap_err();
+            assert!(error.to_string().contains("dangling rdf:about reference"));
+            assert!(error.to_string().contains("missing"));
+            let missing_model = xml.replace(
+                "rdf:resource=\"urn:uuid:",
+                "rdf:resource=\"urn:uuid:missing-",
+            );
+            let error =
+                write::validate_rdf_graph(&[("model.xml".into(), missing_model)]).unwrap_err();
+            assert!(error.to_string().contains("dangling model dependency"));
+        }
     }
 
     #[test]

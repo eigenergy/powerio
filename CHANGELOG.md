@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- CGMES reads and fresh exports run faster on flat XML. The electrical
-  converter still accepts the broader CGMES syntax (#848).
 - PyPSA NetCDF and HDF5 exports now import the network once per time series.
   Sienna bundles use fewer JSON passes and store numeric arrays as base64 in
   IR. Older lists still load. Export new arrays with an updated wheel (#848).
+- CGMES reads and fresh exports run faster on flat XML. The electrical
+  converter still accepts the broader CGMES syntax (#848).
 - PowerIO IR now writes compact JSON and still reads indented files (#1130).
   Repeated DC, AC Jacobian and GridFM calculations reuse unchanged network
   inputs across scenarios (#14, #1076).
