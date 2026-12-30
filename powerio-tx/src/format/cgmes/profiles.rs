@@ -90,6 +90,23 @@ struct Section {
     escaped: bool,
 }
 
+// XML 1.0 normalizes line breaks before decoding references. A CR from
+// a numeric reference must survive the round trip.
+fn append_literal(values: &mut String, value: &str) -> bool {
+    let normalized;
+    let value = if value.contains('\r') {
+        normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+        &normalized
+    } else {
+        value
+    };
+    let Ok(text) = quick_xml::escape::unescape(value) else {
+        return false;
+    };
+    values.push_str(&text);
+    true
+}
+
 impl Section {
     fn read(
         index: usize,
@@ -151,19 +168,7 @@ impl Section {
             }
             let tag = slot.2;
             if kind == Kind::Text && escaped {
-                // XML 1.0 normalizes literal line breaks before decoding
-                // references, so a numeric CR must survive the round trip.
-                let normalized;
-                let value = if value.contains('\r') {
-                    normalized = value.replace("\r\n", "\n").replace('\r', "\n");
-                    &normalized
-                } else {
-                    value
-                };
-                match quick_xml::escape::unescape(value) {
-                    Ok(text) => values.push_str(&text),
-                    Err(_) => invalid = true,
-                }
+                invalid |= !append_literal(&mut values, value);
             } else {
                 values.push_str(value);
             }
@@ -177,7 +182,8 @@ impl Section {
             || values
                 .bytes()
                 .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
-            || values.contains(['\u{fffe}', '\u{ffff}'])
+            || (memchr::memchr(0xef, values.as_bytes()).is_some()
+                && values.contains(['\u{fffe}', '\u{ffff}']))
             || memchr::memmem::find(xml.as_bytes(), b"]]>").is_some()
         {
             return Err(format_error(format!(
