@@ -23,6 +23,7 @@
 //! `BaseFrequency` record when present, else 50 Hz (the ENTSO-E default),
 //! reported as an assumption.
 
+mod flat;
 mod read;
 mod write;
 mod xml;
@@ -554,7 +555,7 @@ fn strict_archive_path(name: &str) -> Result<ArtifactPath> {
 }
 
 fn reject_unsafe_xml(text: &str) -> Result<()> {
-    if text.match_indices("<!").any(|(at, _)| {
+    if memchr::memmem::find_iter(text.as_bytes(), b"<!").any(|at| {
         let declaration = &text.as_bytes()[at..];
         declaration
             .get(..9)

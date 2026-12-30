@@ -1586,7 +1586,14 @@ impl Doc {
         } else {
             ("rdf:ID", "_")
         };
-        let _ = writeln!(self.body, "  <cim:{class} {attr}=\"{prefix}{id}\">");
+        self.body.push_str("  <cim:");
+        self.body.push_str(class);
+        self.body.push(' ');
+        self.body.push_str(attr);
+        self.body.push_str("=\"");
+        self.body.push_str(prefix);
+        self.body.push_str(id);
+        self.body.push_str("\">\n");
         if !about && let Some(metadata) = self.retained_metadata.get(id) {
             if let Some(name) = &metadata.name {
                 Self::write_text(&mut self.body, "IdentifiedObject.name", name);
@@ -1601,7 +1608,9 @@ impl Doc {
     }
 
     fn close(&mut self, class: &str) {
-        let _ = writeln!(self.body, "  </cim:{class}>");
+        self.body.push_str("  </cim:");
+        self.body.push_str(class);
+        self.body.push_str(">\n");
     }
 
     fn text(&mut self, prop: &str, value: impl std::fmt::Display) {
@@ -1609,9 +1618,13 @@ impl Doc {
     }
 
     fn write_text(body: &mut String, prop: &str, value: impl std::fmt::Display) {
-        let _ = write!(body, "    <cim:{prop}>");
+        body.push_str("    <cim:");
+        body.push_str(prop);
+        body.push('>');
         let _ = write!(EscapedText(body), "{value}");
-        let _ = writeln!(body, "</cim:{prop}>");
+        body.push_str("</cim:");
+        body.push_str(prop);
+        body.push_str(">\n");
     }
 
     /// A property in a non-`cim` namespace (`entsoe:`/`eu:` extensions).
@@ -1620,7 +1633,11 @@ impl Doc {
     }
 
     fn reference(&mut self, prop: &str, target: &str) {
-        let _ = writeln!(self.body, "    <cim:{prop} rdf:resource=\"#_{target}\"/>");
+        self.body.push_str("    <cim:");
+        self.body.push_str(prop);
+        self.body.push_str(" rdf:resource=\"#_");
+        self.body.push_str(target);
+        self.body.push_str("\"/>\n");
     }
 
     fn enumeration(&mut self, prop: &str, cim_ns: &str, value: &str) {
@@ -1769,7 +1786,7 @@ fn document(
     depends: &[&str],
     body: &str,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(body.len() + 1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let _ = writeln!(
         out,
@@ -7565,11 +7582,68 @@ pub fn write_cgmes(net: &BalancedNetwork, version: CgmesVersion) -> Result<Cgmes
     })
 }
 
+/// Check the normal writer output without allocating a string for every
+/// edge. Anything outside the flat subset, or any failed check, goes to
+/// the general validator below for namespace resolution and diagnostics.
+fn flat_graph_is_valid(files: &[(String, String)]) -> bool {
+    use super::flat::{Item, visit};
+    let mut definitions = HashSet::new();
+    let mut models = HashSet::new();
+    let mut references = Vec::new();
+    let mut dependencies = Vec::new();
+    for (_, xml) in files {
+        let mut valid = true;
+        let parsed = visit(xml, |item| match item {
+            Item::Object {
+                id,
+                definition: true,
+                ..
+            } => {
+                let id = id.strip_prefix('_').unwrap_or(id);
+                valid &= !id.is_empty() && definitions.insert(id);
+            }
+            Item::Object {
+                class: "md:FullModel",
+                id,
+                ..
+            } => {
+                valid &= id
+                    .strip_prefix("urn:uuid:")
+                    .is_some_and(|id| !id.is_empty() && models.insert(id));
+            }
+            Item::Reference {
+                name: "md:Model.DependentOn",
+                target,
+            } => {
+                if let Some(id) = target.strip_prefix("urn:uuid:") {
+                    dependencies.push(id);
+                } else {
+                    valid = false;
+                }
+            }
+            Item::Object { id, .. } | Item::Reference { target: id, .. } => {
+                if let Some(key) = rdf_object_reference_id(id) {
+                    references.push(key);
+                }
+            }
+            Item::Text { .. } => {}
+        });
+        if parsed.is_none() || !valid {
+            return false;
+        }
+    }
+    references.into_iter().all(|id| definitions.contains(id))
+        && dependencies.into_iter().all(|id| models.contains(id))
+}
+
 #[allow(clippy::too_many_lines)] // one XML pass classifies definitions and references by RDF role
 pub(super) fn validate_rdf_graph(files: &[(String, String)]) -> Result<()> {
     const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
     const MD_NS: &str = "http://iec.ch/TC57/61970-552/ModelDescription/1#";
 
+    if flat_graph_is_valid(files) {
+        return Ok(());
+    }
     let mut fragment_definitions = HashMap::<String, &str>::new();
     let mut model_definitions = HashMap::<String, &str>::new();
     let mut fragment_references = Vec::<(&str, &'static str, String)>::new();

@@ -20,6 +20,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use powerio_core::ComponentId;
 
@@ -534,10 +535,10 @@ fn skipped_part_summary(document_name: &str, doc: &CimDocument) -> String {
 
 /// One object merged across the profile files.
 struct Merged {
-    id: String,
+    id: Rc<str>,
     class: CimName,
     defined: bool,
-    modeling_authority_set: Option<String>,
+    modeling_authority_set: Option<Rc<str>>,
     props: Vec<(CimName, PropValue)>,
 }
 
@@ -545,7 +546,7 @@ struct Merged {
 #[derive(Default)]
 struct Store {
     objects: Vec<Merged>,
-    by_id: HashMap<String, usize>,
+    by_id: HashMap<Rc<str>, usize>,
     /// Adjacent property reads usually refer to the same object.
     last_object: Cell<Option<usize>>,
     /// Object positions by class, in first definition order. Built on first
@@ -605,7 +606,8 @@ impl Store {
         let modeling_authority_set = doc
             .header
             .as_ref()
-            .and_then(|header| header.modeling_authority_set.clone());
+            .and_then(|header| header.modeling_authority_set.as_deref())
+            .map(Rc::<str>::from);
         match modeling_authority_set.as_deref() {
             Some(super::POWERIO_MODELING_AUTHORITY_SET) => self.own_output = true,
             Some(_) => self.foreign_output = true,
@@ -629,7 +631,7 @@ impl Store {
                 });
             }
             validate_typed_literals(&class, &id, &props)?;
-            if let Some(&at) = self.by_id.get(&id) {
+            if let Some(&at) = self.by_id.get(id.as_str()) {
                 if self.objects[at].class != class {
                     if !definition && is_profile_extension_class(&class) {
                         merge_properties(&id, &mut self.objects[at].props, props)?;
@@ -663,7 +665,8 @@ impl Store {
                 self.objects[at].defined |= definition;
                 merge_properties(&id, &mut self.objects[at].props, props)?;
             } else {
-                self.by_id.insert(id.clone(), self.objects.len());
+                let id: Rc<str> = id.into();
+                self.by_id.insert(Rc::clone(&id), self.objects.len());
                 deduplicate_properties(&id, &mut props)?;
                 self.objects.push(Merged {
                     id,
@@ -683,7 +686,7 @@ impl Store {
 
     fn object_index(&self, id: &str) -> Option<usize> {
         if let Some(at) = self.last_object.get()
-            && self.objects[at].id == id
+            && self.objects[at].id.as_ref() == id
         {
             return Some(at);
         }
@@ -724,7 +727,7 @@ impl Store {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .map(|&at| self.objects[at].id.as_str())
+            .map(|&at| self.objects[at].id.as_ref())
     }
 
     /// Ids of every object whose reference property `key` names `target`,
@@ -750,7 +753,7 @@ impl Store {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .map(|&at| self.objects[at].id.as_str())
+            .map(|&at| self.objects[at].id.as_ref())
             .collect()
     }
 
@@ -873,7 +876,9 @@ fn deduplicate_properties(object: &str, props: &mut Vec<(CimName, PropValue)>) -
         let (property, value) = &props[incoming];
         if property_is_new(object, &props[..retained], &mut repeated, property, value)? {
             repeated.record(property, value);
-            props.swap(retained, incoming);
+            if retained != incoming {
+                props.swap(retained, incoming);
+            }
             retained += 1;
         }
     }
@@ -3109,7 +3114,7 @@ fn build_detailed_connectivity(
                         properties.insert("GeneratingUnit.genControlSource".into(), value);
                     }
                 }
-                if let Some(in_service) = mapper.sv_status.get(&object.id) {
+                if let Some(in_service) = mapper.sv_status.get(object.id.as_ref()) {
                     properties.insert(
                         super::CGMES_SV_STATUS_PROPERTY.into(),
                         in_service.to_string(),
@@ -3147,7 +3152,7 @@ fn build_detailed_connectivity(
                         })
                         .unwrap_or_default(),
                     external_identifiers: vec![ExternalIdentifier {
-                        value: object.id.clone(),
+                        value: object.id.to_string(),
                         authority: Some("CGMES".into()),
                     }],
                     properties,
@@ -6409,7 +6414,7 @@ fn warn_unmapped(store: &Store, warnings: &mut CgmesDiagnostics) {
                 continue;
             }
             if property == "IdentifiedObject.mRID" {
-                if matches!(value, PropValue::Text(value) if normalized_identity_value(value) == object.id)
+                if matches!(value, PropValue::Text(value) if normalized_identity_value(value) == object.id.as_ref())
                 {
                     continue;
                 }
@@ -6431,8 +6436,8 @@ fn warn_unmapped(store: &Store, warnings: &mut CgmesDiagnostics) {
             *occurrences += 1;
             // Each merged object is visited once, with all its properties
             // together. Repeated values can only repeat the latest ID.
-            if ids.last().copied() != Some(object.id.as_str()) {
-                ids.push(object.id.as_str());
+            if ids.last().copied() != Some(object.id.as_ref()) {
+                ids.push(object.id.as_ref());
             }
         }
     }
