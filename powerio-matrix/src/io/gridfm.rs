@@ -329,7 +329,9 @@ fn tables_from_views(views: &[SnapshotView], opts: &GridfmOptions) -> Result<Gri
         generator: gen_batch(views)?,
         branch: branch_batch(views, opts)?,
         y_bus: if opts.include_y_bus {
-            Some(y_bus_batch(views, opts)?)
+            Some(y_bus_batch(views, |view| {
+                calc_admittance_matrix(view, &opts.build_options())
+            })?)
         } else {
             None
         },
@@ -1455,7 +1457,10 @@ fn branch_batch(snaps: &[SnapshotView], opts: &GridfmOptions) -> Result<RecordBa
     ))
 }
 
-fn y_bus_batch(snaps: &[SnapshotView], opts: &GridfmOptions) -> Result<RecordBatch> {
+fn y_bus_batch(
+    snaps: &[SnapshotView],
+    mut build: impl FnMut(&IndexedNetwork) -> Result<crate::matrix::YbusParts>,
+) -> Result<RecordBatch> {
     // Upper bound on stacked nnz: each snapshot's Y_bus has at most 4 entries per
     // branch plus a diagonal. The exact count varies (lossless branches, dropped
     // zeros, per-scenario branch status), so this only sizes the allocation.
@@ -1469,35 +1474,42 @@ fn y_bus_batch(snaps: &[SnapshotView], opts: &GridfmOptions) -> Result<RecordBat
     let mut g_vals = Vec::with_capacity(est);
     let mut b_vals = Vec::with_capacity(est);
 
-    for s in snaps {
-        let parts = calc_admittance_matrix(&s.view, &opts.build_options())?;
-        // G and B don't share a sparsity pattern: a lossless branch (r = 0) is a
-        // pure reactance, so its G entries are structurally zero where B's aren't.
-        // datakit keys y_bus rows on the complex value being nonzero, i.e. the
-        // union of the G and B positions. Merge into a sorted (row, col) map so the
-        // output is row-major like `np.nonzero`, then drop any all-zero position.
-        let mut entries: std::collections::BTreeMap<(usize, usize), (f64, f64)> =
-            std::collections::BTreeMap::new();
-        for (row, g_row) in parts.g.outer_iterator().enumerate() {
-            for (col, &gv) in g_row.iter() {
-                entries.entry((row, col)).or_default().0 = gv;
-            }
+    // The batch fixes the build options. Reuse the previous sorted block
+    // in place only when the *lowered* bus axis and electrical inputs match.
+    let mut start = 0;
+    for (index, s) in snaps.iter().enumerate() {
+        let end = scenario.len();
+        if index > 0
+            && crate::matrix::AdmittanceInputs::same_stamp(
+                snaps[index - 1].view.network(),
+                s.view.network(),
+            )
+        {
+            scenario.resize(end + (end - start), s.scenario);
+            index1.extend_from_within(start..end);
+            index2.extend_from_within(start..end);
+            g_vals.extend_from_within(start..end);
+            b_vals.extend_from_within(start..end);
+            start = end;
+            continue;
         }
-        for (row, b_row) in parts.b.outer_iterator().enumerate() {
-            for (col, &bv) in b_row.iter() {
-                entries.entry((row, col)).or_default().1 = bv;
+        start = end;
+        let parts = build(&s.view)?;
+        for (row, (g, b)) in parts
+            .g
+            .outer_iterator()
+            .zip(parts.b.outer_iterator())
+            .enumerate()
+        {
+            for (col, gv, bv) in crate::matrix::admittance_row(g.iter(), b.iter()) {
+                if gv != 0.0 || bv != 0.0 {
+                    scenario.push(s.scenario);
+                    index1.push(row as i64);
+                    index2.push(col as i64);
+                    g_vals.push(gv);
+                    b_vals.push(bv);
+                }
             }
-        }
-
-        for ((row, col), (gv, bv)) in entries {
-            if gv == 0.0 && bv == 0.0 {
-                continue;
-            }
-            scenario.push(s.scenario);
-            index1.push(row as i64);
-            index2.push(col as i64);
-            g_vals.push(gv);
-            b_vals.push(bv);
         }
     }
 
@@ -2202,6 +2214,50 @@ mod tests {
             g.qg *= factor;
         }
         s
+    }
+
+    #[test]
+    fn y_bus_reuse_tracks_stamps_and_preserves_each_scenario() {
+        let base = case14();
+        let mut rated = scaled(&base, 1.1);
+        rated.branches_mut()[0].rate_a = 123.0;
+        let edits: [fn(&mut BalancedNetwork); 6] = [
+            |n| n.branches_mut()[0].x *= 2.0,
+            |n| n.branches_mut()[0].in_service = false,
+            |n| n.branches_mut()[0].shift = 5.0,
+            |n| n.branches_mut()[0].tap = 1.05,
+            |n| n.branches_mut()[0].b += 0.1,
+            |n| n.shunts_mut()[0].b += 0.1,
+        ];
+        let opts = GridfmOptions::default();
+        for edit in edits {
+            let mut changed = base.clone();
+            edit(&mut changed);
+            let up = scaled(&changed, 1.2);
+            let snaps = [&base, &rated, &changed, &up, &base]
+                .into_iter()
+                .enumerate()
+                .map(|(i, net)| GridfmSnapshot::new(net, 17 + 3 * i as i64))
+                .collect::<Vec<_>>();
+            let views = snapshot_views(&snaps).unwrap();
+            let mut builds = 0;
+            let batch = y_bus_batch(&views, |view| {
+                builds += 1;
+                calc_admittance_matrix(view, &opts.build_options())
+            })
+            .unwrap();
+            assert_eq!(builds, 3);
+            let mut start = 0;
+            for snap in snaps {
+                let single = to_gridfm_record_batches_single(snap.net, snap.scenario, &opts)
+                    .unwrap()
+                    .y_bus
+                    .unwrap();
+                assert_eq!(batch.slice(start, single.num_rows()), single);
+                start += single.num_rows();
+            }
+            assert_eq!(start, batch.num_rows());
+        }
     }
 
     #[test]

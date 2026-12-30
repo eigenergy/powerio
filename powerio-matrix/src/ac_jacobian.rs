@@ -18,10 +18,10 @@
 //! [`PowerFlowJacobian::update`] refreshes the numerical values in place
 //! across operating points with the same bus axis and admittance.
 
-use crate::matrix::YbusParts;
+use crate::matrix::{AdmittanceInputs, YbusParts};
 use crate::{IndexedNetwork, SparseMatrix};
 use powerio_core::Error;
-use powerio_tx::{BalancedNetwork, BusId, network::BranchCharging};
+use powerio_tx::BusId;
 use std::sync::Arc;
 
 use powerio_prob::diagnostics::codes;
@@ -44,70 +44,6 @@ pub enum VoltageCoordinates {
 struct Admittance {
     bus_ids: Vec<BusId>,
     rows: Vec<Vec<(usize, f64, f64)>>,
-}
-
-/// Snapshot only the inputs used by the physical Ybus stamp. Comparing
-/// iterators at refresh time needs no sparse rebuild or per-branch allocation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BranchInput {
-    from: BusId,
-    to: BusId,
-    r: f64,
-    x: f64,
-    tap: f64,
-    shift: f64,
-    charging: BranchCharging,
-}
-
-#[derive(Clone, Debug)]
-struct AdmittanceInputs {
-    raw_count: usize,
-    base: f64,
-    normalized: bool,
-    branches: Vec<BranchInput>,
-    shunts: Vec<(BusId, f64, f64)>,
-}
-
-impl AdmittanceInputs {
-    fn branches(net: &BalancedNetwork) -> impl Iterator<Item = BranchInput> {
-        net.branches()
-            .iter()
-            .filter(|b| b.in_service)
-            .map(|b| BranchInput {
-                from: b.from,
-                to: b.to,
-                r: b.r,
-                x: b.x,
-                tap: b.calc_effective_tap(),
-                shift: b.shift,
-                charging: b.calc_terminal_charging(),
-            })
-    }
-
-    fn shunts(net: &BalancedNetwork) -> impl Iterator<Item = (BusId, f64, f64)> {
-        net.shunts()
-            .iter()
-            .filter(|s| s.in_service)
-            .map(|s| (s.bus, s.g, s.b))
-    }
-
-    fn new(raw_count: usize, net: &BalancedNetwork) -> Self {
-        Self {
-            raw_count,
-            base: net.base_mva(),
-            normalized: net.is_normalized(),
-            branches: Self::branches(net).collect(),
-            shunts: Self::shunts(net).collect(),
-        }
-    }
-
-    fn matches(&self, raw_count: usize, net: &BalancedNetwork) -> bool {
-        self.raw_count == raw_count
-            && self.base.to_bits() == net.base_mva().to_bits()
-            && self.normalized == net.is_normalized()
-            && self.branches.iter().copied().eq(Self::branches(net))
-            && self.shunts.iter().copied().eq(Self::shunts(net))
-    }
 }
 
 /// The assembled sparse physical Jacobian, with its bus mappings and the
@@ -646,27 +582,19 @@ fn merge_admittance_rows(
     conductance: &SparseMatrix,
     susceptance: &SparseMatrix,
 ) -> Vec<Vec<(usize, f64, f64)>> {
-    let n = conductance.rows();
-    let mut admittance_rows: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); n];
-    for (row, row_vec) in conductance.outer_iterator().enumerate() {
-        for (column, &g) in row_vec.iter() {
-            admittance_rows[row].push((column, g, 0.0));
-        }
-    }
-    for (row, row_vec) in susceptance.outer_iterator().enumerate() {
-        for (column, &b) in row_vec.iter() {
-            match admittance_rows[row].binary_search_by_key(&column, |entry| entry.0) {
-                Ok(position) => admittance_rows[row][position].2 = b,
-                Err(position) => admittance_rows[row].insert(position, (column, 0.0, b)),
+    conductance
+        .outer_iterator()
+        .zip(susceptance.outer_iterator())
+        .enumerate()
+        .map(|(k, (g, b))| {
+            let mut row = Vec::with_capacity(g.nnz().max(b.nnz()) + 1);
+            row.extend(crate::matrix::admittance_row(g.iter(), b.iter()));
+            if let Err(position) = row.binary_search_by_key(&k, |entry| entry.0) {
+                row.insert(position, (k, 0.0, 0.0));
             }
-        }
-    }
-    for (k, row) in admittance_rows.iter_mut().enumerate() {
-        if let Err(position) = row.binary_search_by_key(&k, |entry| entry.0) {
-            row.insert(position, (k, 0.0, 0.0));
-        }
-    }
-    admittance_rows
+            row
+        })
+        .collect()
 }
 
 /// The bus power injection `S = diag(V) conj(Y V)` at one voltage point:

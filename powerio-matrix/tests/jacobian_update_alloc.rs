@@ -77,20 +77,6 @@ fn update_allocation_count_does_not_scale_with_case_size() {
         "new demand must not trigger an index rebuild"
     );
 
-    // `fill_values` (unrelated to this fix, and not touched by it) merges
-    // the admittance rows with one `Vec` push per nonzero entry, so its own
-    // allocation count already scales with edge count — the ratio between a
-    // 9 bus and a 118 bus case stays close to 9x on both sides of this fix
-    // (measured: 42/417 = 9.9x before, 18/165 = 9.2x after) and so cannot by
-    // itself catch a regression back to a per-bus lookup. What the fix
-    // changes is the count itself: measured 417 allocations refreshing the
-    // 118 bus case before (`IndexedNetwork::new` plus a `to_string` per bus
-    // per quantity), 165 after. The bound below sits at roughly 1.5x the
-    // post-fix count — comfortable headroom over normal variance, and still
-    // well short of a reversion to the pre-fix count.
-    assert!(
-        large < 250,
-        "update() allocated {large} times refreshing a 118 bus case ({small} times on a \
-         9 bus case); the pre-fix per-bus voltage lookup measured 417 on the same case"
-    );
+    assert_eq!(small, large, "refresh must not allocate per bus or edge");
+    assert!(large < 250, "update allocated {large} times");
 }

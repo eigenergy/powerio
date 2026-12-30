@@ -1600,6 +1600,32 @@ pub struct BalancedNetwork {
     tables: std::sync::Arc<BalancedNetworkTables>,
 }
 
+/// Internal proof that the inputs to an admittance stamp still share the
+/// exact branch and shunt tables. Weak references prevent address reuse
+/// without retaining the data. Arc::make_mut detaches even a sole owner.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct AdmittanceTables {
+    branches: std::sync::Weak<Vec<Branch>>,
+    shunts: std::sync::Weak<Vec<Shunt>>,
+}
+
+impl AdmittanceTables {
+    #[must_use]
+    pub fn new(net: &BalancedNetwork) -> Self {
+        Self {
+            branches: std::sync::Arc::downgrade(&net.tables.branches),
+            shunts: std::sync::Arc::downgrade(&net.tables.shunts),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, net: &BalancedNetwork) -> bool {
+        std::ptr::eq(self.branches.as_ptr(), net.branches())
+            && std::ptr::eq(self.shunts.as_ptr(), net.shunts())
+    }
+}
+
 impl BalancedNetwork {
     /// Inspect source declarations without selecting a calculation profile.
     pub fn ac_dc_equivalent(&self) -> Option<&crate::acdc::BalancedAcDcEquipment> {
@@ -6373,6 +6399,19 @@ mod tests {
 
         assert!(!network.uid_is_generated(network.buses()[0].uid.as_deref()));
         assert!(network.uid_is_generated(network.buses()[1].uid.as_deref()));
+    }
+
+    #[test]
+    fn admittance_identity_detaches_even_without_a_second_owner() {
+        let mut net = BalancedNetwork::in_memory("case", 100.0, vec![], vec![]);
+        let original = AdmittanceTables::new(&net);
+        net.loads_mut().clear();
+        assert!(original.matches(&net));
+        net.branches_mut().clear();
+        assert!(!original.matches(&net));
+        let refreshed = AdmittanceTables::new(&net);
+        net.shunts_mut().clear();
+        assert!(!refreshed.matches(&net));
     }
 
     /// XIIDM and CGMES index every element by one identifier, so a load and a
