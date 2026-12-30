@@ -88,6 +88,13 @@ fn bench_jacobian(c: &mut Criterion) {
         let mut fresh = calc_power_flow_jacobian(&instance, &point, polar).unwrap();
         assert_eq!(jac.matrix(), fresh.matrix());
 
+        // Force the structural fallback with independent table allocations.
+        let mut separate = network(case);
+        separate.loads_mut()[0].p += 17.0;
+        let separate = AcPfInstance::from_network(separate).unwrap();
+        jac.update(&separate, &point).unwrap();
+        assert_eq!(jac.matrix(), fresh.matrix());
+
         let vm = vec![1.01; n];
         let va = vec![0.12; n];
         let injection = jac.calc_bus_power_injection(&vm, &va).unwrap();
@@ -107,6 +114,13 @@ fn bench_jacobian(c: &mut Criterion) {
                     .unwrap();
             });
         });
+        c.bench_function(&format!("jacobian_independent_{case}"), |b| {
+            b.iter(|| {
+                black_box(&mut jac)
+                    .update(black_box(&separate), black_box(&point))
+                    .unwrap();
+            });
+        });
         c.bench_function(&format!("jacobian_voltages_{case}"), |b| {
             b.iter(|| {
                 black_box(&mut jac)
@@ -122,6 +136,35 @@ fn bench_jacobian(c: &mut Criterion) {
             });
         });
     }
+}
+
+fn bench_dc_scenarios(c: &mut Criterion) {
+    let net = network("case118");
+    let instances: Vec<_> = (0..1000)
+        .map(|k| {
+            let mut edited = net.clone();
+            edited.loads_mut()[0].p += f64::from(k) / 100.0;
+            DcPfInstance::from_network(edited).unwrap()
+        })
+        .collect();
+    c.bench_function("dc_single_case118", |b| {
+        b.iter(|| {
+            DcOperators::build(black_box(&instances[0]))
+                .unwrap()
+                .calc_reference_constrained_system()
+                .unwrap()
+        });
+    });
+    c.bench_function("dc_batch_1000_case118", |b| {
+        b.iter(|| {
+            let mut ops = DcOperators::build(black_box(&instances[0])).unwrap();
+            black_box(ops.calc_reference_constrained_system().unwrap());
+            for instance in &instances[1..] {
+                ops.update(black_box(instance)).unwrap();
+                black_box(ops.calc_reference_constrained_system().unwrap());
+            }
+        });
+    });
 }
 
 fn bench_dcopf_parts(c: &mut Criterion) {
@@ -201,6 +244,7 @@ criterion_group!(
     benches,
     bench_matrix_builders,
     bench_jacobian,
+    bench_dc_scenarios,
     bench_dcopf_parts,
     bench_dense_sensitivities,
     bench_pipeline_paths

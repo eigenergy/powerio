@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- PowerIO IR now writes compact JSON and still reads indented files (#1130).
+  Repeated DC, AC Jacobian and GridFM calculations reuse unchanged network
+  inputs across scenarios (#14, #1076).
+
 ## 0.12.9
 
 - PowerIO IR reads and writes skip a second JSON copy when all source map
