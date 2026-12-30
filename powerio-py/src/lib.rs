@@ -4452,7 +4452,7 @@ impl PyPioModule {
         sincal_balanced: Option<SincalBalancedSelection>,
         dss_limits: Option<DssLimits>,
     ) -> PyResult<Self> {
-        let mut source = powerio_core::Source::from_memory(name, data.to_vec())
+        let mut source = powerio_core::Source::from_memory(name, data)
             .map_err(|error| core_error_pyerr(&error))?;
         for (name, bytes) in named_buffers.unwrap_or_default() {
             source = source
@@ -4503,7 +4503,7 @@ impl PyPioModule {
         named_buffers: Option<Vec<(String, Vec<u8>)>>,
         dss_limits: Option<DssLimits>,
     ) -> PyResult<Self> {
-        let mut source = powerio_core::Source::from_memory(name, data.to_vec())
+        let mut source = powerio_core::Source::from_memory(name, data)
             .map_err(|error| core_error_pyerr(&error))?;
         for (buf_name, bytes) in named_buffers.unwrap_or_default() {
             source = source
@@ -4532,7 +4532,7 @@ impl PyPioModule {
 
     #[staticmethod]
     fn _deserialize_memory(data: &[u8]) -> PyResult<Self> {
-        let source = powerio_core::Source::from_memory("<memory>.pio.json", data.to_vec())
+        let source = powerio_core::Source::from_memory("<memory>.pio.json", data)
             .map_err(|error| core_error_pyerr(&error))?;
         powerio::deserialize(source)
             .map(|module| Self {

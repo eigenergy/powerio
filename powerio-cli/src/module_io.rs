@@ -145,7 +145,7 @@ pub(crate) fn load_balanced_memory_named(
     name_hint: Option<&str>,
 ) -> Result<powerio_core::PioModule<BalancedNetwork>, powerio_core::Error> {
     let name = name_hint.map_or_else(|| "<memory>".to_owned(), str::to_owned);
-    let source = powerio_core::Source::from_memory(name, text.as_bytes().to_vec())?;
+    let source = powerio_core::Source::from_memory(name, text.as_bytes())?;
     parse_balanced_source(declare_format(source, Some(format))?)
 }
 
@@ -168,7 +168,7 @@ pub(crate) fn load_multiconductor_memory(
     text: &str,
     format: &str,
 ) -> Result<powerio_core::PioModule<powerio_dist::MulticonductorNetwork>, powerio_core::Error> {
-    let source = powerio_core::Source::from_memory("<memory>", text.as_bytes().to_vec())?;
+    let source = powerio_core::Source::from_memory("<memory>", text.as_bytes())?;
     powerio::dist::parse(declare_format(source, Some(format))?)
 }
 

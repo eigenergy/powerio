@@ -74,8 +74,27 @@ On case9, case118 and case2869pegase, compare a rebuild with an instance
 update after a 17 MW load increase. The voltage update includes the injection
 calculation. The injection update reuses a result computed before timing.
 Each case checks that the instance update matches a rebuild and that both
-voltage paths produce the same matrix. Use the Criterion output for these
-four timings. The historical matrix tables cover the original builders.
+voltage paths produce the same matrix. Compare `jacobian_instance` with
+`jacobian_independent` to measure the cost of checking the active branch and
+shunt tables. The first shares those tables across the load edit. The
+second parses the case independently. Both check bus order, units and base.
+Keep using `update_from_voltages` for Newton iterations on the same system.
+The public injection vectors remain editable, so reusing a calculated
+injection still checks its powers against its voltages and currents.
+
+For DC scenarios, run
+`cargo bench -p powerio-matrix --bench matrix -- 'dc_.*case118'`.
+Compare 1,000 times `dc_single_case118` with `dc_batch_1000_case118`.
+Both start from prepared instances and return an owned grounded system
+per scenario. The batch builds the operators once, then updates injections.
+The first request caches the grounded matrix and the phase shift and
+reference corrections. Changing reference angles or rows invalidates that
+cache. A change to branch parameters, topology, bus order, formula or base
+requires a new build. Factorization and solves remain downstream.
+
+GridFM batches reuse the previous scenario's sorted Y bus rows when the
+lowered bus order, active branch parameters and shunts agree. Loads, dispatch
+and ratings can vary. Each scenario keeps its ID, branch records and flows.
 
 While you work on one builder, filter the run down to the benchmarks you care
 about, for example:

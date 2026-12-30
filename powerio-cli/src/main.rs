@@ -2457,16 +2457,17 @@ fn run_serialize(
     report_diagnostics(module.diagnostics());
     let parse_errors = parse_error_count(module.diagnostics());
     let text = serialize_module_text(&module)?;
+    drop(module); // Release the source and tables before reading the case back.
     // This command is the primary producer of PowerIO IR, so a document the
     // deserializer refuses must not reach a file: read the document back
     // before writing it, and name the writer rather than leaving a consumer
     // to discover the refusal with neither the case nor the producer at hand.
     powerio::deserialize(
-        powerio::Source::from_memory("module.pio.json", text.as_bytes().to_vec())
+        powerio::Source::from_memory("module.pio.json", text.as_bytes())
             .context("creating the PowerIO IR validation source")?,
     )
     .context("reading back the PowerIO IR just serialized")?;
-    write_conversion_output(&text, &[], output)?;
+    write_conversion_output(text, Vec::new(), output)?;
     // The module is serialized either way, as the record of what the reader
     // saw; a refused include is an `Error` finding in its own document, so the
     // exit status says so, as `convert` does.
@@ -2538,7 +2539,7 @@ fn serialize_input(input: &Path, from: Option<FormatArg>) -> anyhow::Result<(Str
     let errors = module_error_lines(&module);
     let text = serialize_module_text(&module)?;
     powerio::deserialize(
-        powerio::Source::from_memory("module.pio.json", text.as_bytes().to_vec())
+        powerio::Source::from_memory("module.pio.json", text.as_bytes())
             .context("creating the PowerIO IR validation source")?,
     )
     .context("validating PowerIO IR deserialization")?;
@@ -2811,10 +2812,10 @@ fn run_convert_with_selection(
         )
         .with_context(|| format!("emitting {target}"))?;
         report_diagnostics(&emission.diagnostics);
-        write_conversion_output(&emission.text, &emission.sidecars, output)?;
+        write_conversion_output(emission.text, emission.sidecars, output)?;
         return write_id_map(
             destination.id_map,
-            emission.element_map.clone(),
+            emission.element_map,
             emission.retained,
             target.token(),
         );
@@ -2957,7 +2958,7 @@ fn convert_balanced_module(
     })?;
     let emission = module_io::emit_balanced_module(module, target, &options)
         .with_context(|| format!("emitting {target}"))?;
-    finish_memory_emission(module.diagnostics(), &emission, destination)
+    finish_memory_emission(module.diagnostics(), emission, destination)
 }
 
 fn convert_multiconductor_module(
@@ -2993,7 +2994,7 @@ fn convert_multiconductor_module(
     })?;
     let emission = module_io::emit_multiconductor_module(module, target)
         .with_context(|| format!("emitting {}", target.name()))?;
-    finish_memory_emission(module.diagnostics(), &emission, destination)
+    finish_memory_emission(module.diagnostics(), emission, destination)
 }
 
 fn convert_typed_module(
@@ -3034,7 +3035,7 @@ fn convert_typed_module(
     }
     let emission = module_io::emit_module(module, format.token)
         .with_context(|| format!("emitting {}", format.token))?;
-    finish_memory_emission(module.diagnostics(), &emission, destination)
+    finish_memory_emission(module.diagnostics(), emission, destination)
 }
 
 /// Report the emission's findings, write the output, and fail when the
@@ -3042,14 +3043,14 @@ fn convert_typed_module(
 /// already reported `parse_diagnostics`; they are counted here.
 fn finish_memory_emission(
     parse_diagnostics: &[powerio::Diagnostic],
-    emission: &module_io::MemoryEmission,
+    emission: module_io::MemoryEmission,
     destination: ConvertOutput<'_>,
 ) -> anyhow::Result<()> {
     report_diagnostics(&emission.diagnostics);
-    write_conversion_output(&emission.text, &emission.sidecars, destination.path)?;
+    write_conversion_output(emission.text, emission.sidecars, destination.path)?;
     write_id_map(
         destination.id_map,
-        emission.element_map.clone(),
+        emission.element_map,
         emission.retained,
         "the target",
     )?;
@@ -3169,8 +3170,8 @@ fn commit_output_file(path: &std::path::Path, bytes: Vec<u8>) -> anyhow::Result<
 /// `sidecars` next to it. Sidecars cannot follow text to stdout; they are
 /// reported instead.
 fn write_conversion_output(
-    text: &str,
-    sidecars: &[module_io::MemorySidecar],
+    text: String,
+    sidecars: Vec<module_io::MemorySidecar>,
     output: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     match output {
@@ -3181,7 +3182,7 @@ fn write_conversion_output(
             // removes the files this call created.
             let mut committed: Vec<std::path::PathBuf> = Vec::new();
             let result = (|| -> anyhow::Result<()> {
-                commit_output_file(p, text.as_bytes().to_vec())
+                commit_output_file(p, text.into_bytes())
                     .with_context(|| format!("writing {}", p.display()))?;
                 committed.push(p.to_path_buf());
                 report_written(p);
@@ -3197,7 +3198,7 @@ fn write_conversion_output(
                         );
                     }
                     let path = base.join(&sidecar.path);
-                    commit_output_file(&path, sidecar.bytes.clone())
+                    commit_output_file(&path, sidecar.bytes)
                         .with_context(|| format!("writing {}", path.display()))?;
                     committed.push(path.clone());
                     report_written(&path);
@@ -3266,7 +3267,7 @@ fn run_geo_extract(
                 input.display()
             );
         }
-        return write_conversion_output(&layer.to_geojson(), &[], output);
+        return write_conversion_output(layer.to_geojson(), Vec::new(), output);
     }
     let layer = match parse_family_case(input, from)? {
         FamilyCase::Distribution(module) => {
@@ -3287,7 +3288,7 @@ fn run_geo_extract(
             input.display()
         );
     }
-    write_conversion_output(&layer.to_geojson(), &[], output)
+    write_conversion_output(layer.to_geojson(), Vec::new(), output)
 }
 
 // Both family branches follow the same five steps (parse, apply, drop the
@@ -3392,7 +3393,7 @@ fn run_geo_apply(
         }
     };
     report_diagnostics(&diagnostics);
-    write_conversion_output(&text, &sidecars, output)
+    write_conversion_output(text, sidecars, output)
 }
 
 fn report_geo_apply(report: &powerio::GeoApplyReport) {
@@ -3634,7 +3635,7 @@ fn run_contingency_expand(
         expanded.set.cases.len(),
         expanded.set.automatic.len()
     ));
-    write_conversion_output(&expanded.set.to_con(), &[], output)
+    write_conversion_output(expanded.set.to_con(), Vec::new(), output)
 }
 
 fn run_geo_convert(
@@ -3652,7 +3653,7 @@ fn run_geo_convert(
         .to_geojson_checked()
         .map_err(anyhow::Error::new)
         .with_context(|| format!("converting {}", input.display()))?;
-    write_conversion_output(&text, &[], output)
+    write_conversion_output(text, Vec::new(), output)
 }
 
 /// Write `input` out as a PyPSA CSV folder (a directory target, so it never
@@ -4061,8 +4062,7 @@ mod tests {
     }
 
     fn deserialize_module(text: &str) -> powerio::PioModule<powerio::PioValue> {
-        let source =
-            powerio::Source::from_memory("module.pio.json", text.as_bytes().to_vec()).unwrap();
+        let source = powerio::Source::from_memory("module.pio.json", text.as_bytes()).unwrap();
         powerio::deserialize(source).unwrap()
     }
 
@@ -4468,8 +4468,10 @@ mpc.branch = [
 
         run_serialize(&input, Some(&output), None, &SincalCliOptions::default()).unwrap();
         let text = std::fs::read_to_string(&output).unwrap();
-        assert!(text.contains("\"angmin\": \"NaN\""), "{text}");
-        assert!(text.contains("\"angmax\": \"Infinity\""), "{text}");
+        let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let branch = &document["value"]["data"]["branches"][0];
+        assert_eq!(branch["angmin"], "NaN");
+        assert_eq!(branch["angmax"], "Infinity");
         let module = deserialize_module(&text);
         let powerio::PioValue::BalancedNetwork(network) = &module.value() else {
             panic!(

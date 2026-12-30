@@ -1109,3 +1109,75 @@ fn normalized_boundary_conditions_give_the_same_dc_system() {
         }
     }
 }
+
+#[test]
+fn scenario_refresh_matches_independent_dc_solves() {
+    fn solve(ops: &DcOperators, net: &BalancedNetwork) -> (Vec<f64>, Vec<f64>) {
+        let system = ops.calc_reference_constrained_system().unwrap();
+        let reduced = solve_dense(&dense(&system.matrix), &system.rhs);
+        let mut angles = vec![0.0; ops.bus_ids().len()];
+        for (row, va) in reference_rows_radians(net) {
+            angles[row] = va;
+        }
+        for (row, va) in system.retained_rows.into_iter().zip(reduced) {
+            angles[row] = va;
+        }
+        let flows = ops.calc_branch_flow_dc(&angles).unwrap();
+        (angles, flows)
+    }
+
+    let mut net = case9();
+    net.branches_mut()[0].shift = 3.0;
+    let base = DcPfInstance::from_network(net.clone()).unwrap();
+    let mut ops = DcOperators::build(&base).unwrap();
+    let storage = ops.calc_branch_susceptances().as_ptr();
+    for k in 0..1000 {
+        let mut edited = net.clone();
+        match k {
+            0 => edited.branches_mut()[0].rate_a = 123.0,
+            1 => edited.generators_mut()[1].pg += 9.0,
+            _ => edited.loads_mut()[0].p += f64::from(k) / 100.0,
+        }
+        let next = DcPfInstance::from_network(edited).unwrap();
+        ops.update(&next).unwrap();
+        assert_eq!(storage, ops.calc_branch_susceptances().as_ptr());
+        let fresh = DcOperators::build(&next).unwrap();
+        assert_eq!(ops.branch_identities(), fresh.branch_identities());
+        let (angles, flows) = solve(&ops, next.network());
+        let (expected, expected_flows) = solve(&fresh, next.network());
+        for (got, want) in angles
+            .iter()
+            .chain(&flows)
+            .zip(expected.iter().chain(&expected_flows))
+        {
+            assert!((got - want).abs() < 1e-9, "scenario {k}");
+        }
+    }
+    let before = ops.calc_reference_constrained_system().unwrap();
+    net.branches_mut()[1].in_service = false;
+    ops.update(&DcPfInstance::from_network(net).unwrap())
+        .unwrap_err();
+    assert_eq!(ops.calc_reference_constrained_system().unwrap(), before);
+}
+
+#[test]
+fn changing_reference_angles_or_rows_refreshes_grounding() {
+    let mut net = case9();
+    let mut ops = DcOperators::build(&DcPfInstance::from_network(net.clone()).unwrap()).unwrap();
+    for (kind, angle) in [
+        (BusType::Pv, 0.0),
+        (BusType::Pv, 10.0),
+        (BusType::Ref, 10.0),
+        (BusType::Pv, 0.0),
+    ] {
+        net.buses_mut()[0].va = angle;
+        net.buses_mut()[1].kind = kind;
+        let instance = DcPfInstance::from_network(net.clone()).unwrap();
+        ops.update(&instance).unwrap();
+        let fresh = DcOperators::build(&instance).unwrap();
+        assert_eq!(
+            ops.calc_reference_constrained_system().unwrap(),
+            fresh.calc_reference_constrained_system().unwrap()
+        );
+    }
+}

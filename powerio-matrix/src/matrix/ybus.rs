@@ -13,6 +13,7 @@
 //! Plus bus shunts `Y[i,i] += (g_s + j b_s) / baseMVA`.
 
 use num_complex::Complex64;
+use powerio_tx::{BalancedNetwork, BusId, network::BranchCharging};
 use sprs::CsMat;
 
 use crate::Result;
@@ -26,6 +27,100 @@ use super::triplet::CooBuilder;
 pub struct YbusParts {
     pub g: CsMat<f64>,
     pub b: CsMat<f64>,
+}
+
+/// Merge the two sorted CSR rows in linear time. Lossless branches can
+/// contribute to B alone, so neither sparsity pattern contains the other.
+pub(crate) fn admittance_row<'a>(
+    g: impl sprs::vec::SparseIterTools<Item = (usize, &'a f64)>,
+    b: impl Iterator<Item = (usize, &'a f64)>,
+) -> impl Iterator<Item = (usize, f64, f64)> {
+    use sprs::vec::NnzEither;
+    g.nnz_or_zip(b).map(|entry| match entry {
+        NnzEither::Left((col, &g)) => (col, g, 0.0),
+        NnzEither::Right((col, &b)) => (col, 0.0, b),
+        NnzEither::Both((col, &g, &b)) => (col, g, b),
+    })
+}
+
+/// Snapshot only the inputs used by the physical Ybus stamp. Comparing
+/// iterators at refresh time needs no sparse rebuild or per-branch allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BranchInput {
+    from: BusId,
+    to: BusId,
+    r: f64,
+    x: f64,
+    tap: f64,
+    shift: f64,
+    charging: BranchCharging,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AdmittanceInputs {
+    tables: powerio_tx::network::AdmittanceTables,
+    raw_count: usize,
+    base: f64,
+    normalized: bool,
+    branches: Vec<BranchInput>,
+    shunts: Vec<(BusId, f64, f64)>,
+}
+
+impl AdmittanceInputs {
+    #[cfg(feature = "gridfm")]
+    pub(crate) fn same_stamp(a: &BalancedNetwork, b: &BalancedNetwork) -> bool {
+        a.base_mva().to_bits() == b.base_mva().to_bits()
+            && a.is_normalized() == b.is_normalized()
+            && (std::ptr::eq(a.buses(), b.buses())
+                || a.buses()
+                    .iter()
+                    .map(|bus| bus.id)
+                    .eq(b.buses().iter().map(|bus| bus.id)))
+            && (std::ptr::eq(a.branches(), b.branches()) || Self::branches(a).eq(Self::branches(b)))
+            && (std::ptr::eq(a.shunts(), b.shunts()) || Self::shunts(a).eq(Self::shunts(b)))
+    }
+
+    fn branches(net: &BalancedNetwork) -> impl Iterator<Item = BranchInput> {
+        net.branches()
+            .iter()
+            .filter(|b| b.in_service)
+            .map(|b| BranchInput {
+                from: b.from,
+                to: b.to,
+                r: b.r,
+                x: b.x,
+                tap: b.calc_effective_tap(),
+                shift: b.shift,
+                charging: b.calc_terminal_charging(),
+            })
+    }
+
+    fn shunts(net: &BalancedNetwork) -> impl Iterator<Item = (BusId, f64, f64)> {
+        net.shunts()
+            .iter()
+            .filter(|s| s.in_service)
+            .map(|s| (s.bus, s.g, s.b))
+    }
+
+    pub(crate) fn new(raw_count: usize, net: &BalancedNetwork) -> Self {
+        Self {
+            tables: powerio_tx::network::AdmittanceTables::new(net),
+            raw_count,
+            base: net.base_mva(),
+            normalized: net.is_normalized(),
+            branches: Self::branches(net).collect(),
+            shunts: Self::shunts(net).collect(),
+        }
+    }
+
+    pub(crate) fn matches(&self, raw_count: usize, net: &BalancedNetwork) -> bool {
+        self.raw_count == raw_count
+            && self.base.to_bits() == net.base_mva().to_bits()
+            && self.normalized == net.is_normalized()
+            && (self.tables.matches(net)
+                || (self.branches.iter().copied().eq(Self::branches(net))
+                    && self.shunts.iter().copied().eq(Self::shunts(net))))
+    }
 }
 
 /// Internal flags used to derive MATPOWER `Bp` and `Bpp` from `Y_bus`.
@@ -338,6 +433,16 @@ pub(crate) fn branch_flow_partials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_row_includes_entries_unique_to_either_part() {
+        let g = sprs::CsVec::new(5, vec![1, 2], vec![1.0, 2.0]);
+        let b = sprs::CsVec::new(5, vec![0, 2, 4], vec![3.0, 4.0, 5.0]);
+        assert_eq!(
+            admittance_row(g.iter(), b.iter()).collect::<Vec<_>>(),
+            [(0, 0.0, 3.0), (1, 1.0, 0.0), (2, 2.0, 4.0), (4, 0.0, 5.0)]
+        );
+    }
 
     /// The analytic flow partials match central differences of the flows.
     #[test]

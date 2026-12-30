@@ -596,3 +596,23 @@ fn reused_power_injections_match_the_axis_admittance_and_cached_currents() {
     fresh.update_from_voltages(&[1.0; 9], &[0.0; 9]).unwrap();
     assert_eq!(jac.matrix(), fresh.matrix());
 }
+
+#[test]
+fn a_transformer_edit_invalidates_shared_raw_branch_tables() {
+    use powerio_tx::{BusId, Impedance, Transformer3W, Winding};
+
+    let mut net = case("case9.m");
+    net.transformers_3w_mut().push(Transformer3W::new(
+        [1, 2, 3].map(|id| Winding::new(BusId(id))),
+        [0.2, 0.3, 0.4].map(|x| Impedance::new(0.0, x, 100.0)),
+    ));
+    let instance = AcPfInstance::from_network(net.clone()).unwrap();
+    let point = operating_point(instance.network());
+    let mut jac = calc_power_flow_jacobian(&instance, &point, VoltageCoordinates::Polar).unwrap();
+    jac.update(&instance, &point).unwrap();
+    let before = jac.matrix().clone();
+    net.transformers_3w_mut()[0].mag_b = 0.05;
+    let changed = AcPfInstance::from_network(net).unwrap();
+    jac.update(&changed, &point).unwrap_err();
+    assert_eq!(jac.matrix(), &before);
+}

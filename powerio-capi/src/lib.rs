@@ -3269,7 +3269,7 @@ pub unsafe extern "C" fn pio_source_from_memory(
         entry(error, std::ptr::null_mut(), || {
             let name = required_str(name, name_len, "name")?;
             let bytes = input_bytes(data, data_len, "data")?;
-            Source::from_memory(name, bytes.to_vec())
+            Source::from_memory(name, bytes)
                 .map(PioSource::new_raw)
                 .map_err(|failure| error_from_core(&failure))
         })
@@ -3298,13 +3298,13 @@ pub unsafe extern "C" fn pio_source_from_memory_with_buffers(
             let name = required_str(name, name_len, "name")?;
             let bytes = input_bytes(data, data_len, "data")?;
             let buffers = input_slice(buffers, buffers_len, "buffers")?;
-            let mut source = Source::from_memory(name, bytes.to_vec())
-                .map_err(|failure| error_from_core(&failure))?;
+            let mut source =
+                Source::from_memory(name, bytes).map_err(|failure| error_from_core(&failure))?;
             for buffer in buffers {
                 let name = required_str(buffer.name.data, buffer.name.len, "buffer name")?;
                 let bytes = input_bytes(buffer.bytes.data, buffer.bytes.len, "buffer bytes")?;
                 source = source
-                    .with_named_buffer(name, bytes.to_vec())
+                    .with_named_buffer(name, bytes)
                     .map_err(|failure| error_from_core(&failure))?;
             }
             Ok(PioSource::new_raw(source))

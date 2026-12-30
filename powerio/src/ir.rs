@@ -3,7 +3,6 @@
 use powerio_core::__implementation::ElementMapBuilder;
 use powerio_core::{
     ArtifactPath, Diagnostic, ElementMap, EmitResult, Error, Fidelity, MemoryArtifact, PioModule,
-    RowRef,
 };
 
 use crate::PioValue;
@@ -34,7 +33,7 @@ pub fn generate_ir_schema() -> schemars::Schema {
     schema
 }
 
-/// Serialize a dynamic module as PowerIO IR.
+/// Serialize a module as compact PowerIO IR JSON without indentation or line breaks.
 ///
 /// PowerIO IR is the durable representation of a complete [`PioModule`]. It
 /// is separate from the grid exchange formats handled by [`crate::emit`].
@@ -55,11 +54,12 @@ pub fn serialize<T>(
 where
     T: Clone + Into<PioValue>,
 {
-    let module = module.clone().map_value(Into::into);
-    let text = crate::stored::emit_module(&module)?;
-    let (map, diagnostics) = match module.value() {
-        PioValue::BalancedNetwork(network) => identity_element_map(network)?,
-        _ => (None, Vec::new()),
+    let stored = crate::stored::encode_module(module)?;
+    let text = stored.to_json()?;
+    // Build the map from the exact IDs just written, including generated ones.
+    let (map, diagnostics) = match stored.balanced_network() {
+        Some(network) => identity_element_map(network)?,
+        None => (None, Vec::new()),
     };
     let artifact = MemoryArtifact::new(ArtifactPath::new("module.pio.json")?, text.into_bytes());
     let result = output.into_destination()?.__commit_artifacts(
@@ -79,10 +79,8 @@ where
 fn identity_element_map(
     network: &crate::BalancedNetwork,
 ) -> Result<(Option<ElementMap>, Vec<Diagnostic>), Error> {
-    let mut network = network.clone();
-    network.assign_missing_component_ids();
     let uid = |uid: &Option<String>| uid.clone().unwrap_or_default();
-    let mut map = ElementMapBuilder::new(
+    ElementMapBuilder::new(
         crate::IR_SCHEMA_NAME,
         network.buses().iter().map(|bus| uid(&bus.uid)),
         network.branches().iter().map(|branch| uid(&branch.uid)),
@@ -90,17 +88,8 @@ fn identity_element_map(
             .generators()
             .iter()
             .map(|generator| uid(&generator.uid)),
-    );
-    for index in 0..network.buses().len() {
-        map.bus(index, RowRef::new("buses", index));
-    }
-    for index in 0..network.branches().len() {
-        map.branch(index, RowRef::new("branches", index), false);
-    }
-    for index in 0..network.generators().len() {
-        map.generator(index, RowRef::new("generators", index));
-    }
-    map.finish()
+    )
+    .finish_identity()
 }
 
 /// Deserialize one PowerIO IR input: a file name, content in memory, or a

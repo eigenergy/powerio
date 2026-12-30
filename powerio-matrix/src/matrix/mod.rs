@@ -49,7 +49,8 @@ pub use ybus::{YbusParts, calc_admittance_matrix};
 // the per-branch admittance and flow kernels so their branch powers and Y_bus
 // agree with `calc_admittance_matrix` by construction.
 pub(crate) use ybus::{
-    AdmittanceStamp, YbusFlags, branch_admittance, branch_flow_partials, branch_flows,
+    AdmittanceInputs, AdmittanceStamp, YbusFlags, admittance_row, branch_admittance,
+    branch_flow_partials, branch_flows,
 };
 
 use sprs::CsMat;

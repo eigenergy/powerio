@@ -2,7 +2,7 @@
 
 A `.pio.json` file serializes one `PioModule<PioValue>`, which is one typed
 value together with its diagnostics, producer, sources, source mappings,
-history, and extensions. A current document begins like this:
+history, and extensions. This example is indented for readability.
 
 ```json
 {
@@ -106,6 +106,11 @@ by stable component ID. The serializer preserves that relationship rather
 than expanding each entry into another complete static network.
 
 ## Determinism
+
+`serialize` writes compact UTF-8 JSON so large cases take less memory in
+transit. `deserialize` also reads indented documents. Whitespace inside
+strings is preserved. Regenerate any digests or snapshots of serialized
+bytes when upgrading from an indented writer.
 
 `serialize` is a function of the module alone. Serializing one module twice
 produces identical text, and serializing the module that text deserializes to

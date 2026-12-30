@@ -22,6 +22,8 @@
 //! dependent matrices are built once and an operating point update never
 //! reconstructs them.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::{AnalysisBranchSource, SparseMatrix};
 use powerio_core::Error;
 use powerio_tx::{BranchSusceptanceFormula, BusId, IndexedNetwork};
@@ -32,7 +34,29 @@ use powerio_prob::{DcBusSpecification, DcPfInstance};
 /// The DC-relevant identity and parameters of an analysis branch. Floating-
 /// point values are compared by bits so signed-zero or non-finite changes do
 /// not silently reuse operators built from different data.
-type DcBranchSignature = (Option<String>, BusId, BusId, u64, u64, u64, u64, bool);
+type DcBranchSignature = (BusId, BusId, u64, u64, u64, u64, bool);
+
+fn signature(branch: &powerio_tx::Branch) -> DcBranchSignature {
+    (
+        branch.from,
+        branch.to,
+        branch.r.to_bits(),
+        branch.x.to_bits(),
+        branch.tap.to_bits(),
+        branch.shift.to_bits(),
+        branch.in_service,
+    )
+}
+
+/// Only built for consumers requesting the grounded system. Keep the two
+/// RHS corrections separate to preserve the order of floating point operations.
+#[derive(Clone, Debug)]
+struct Grounded {
+    matrix: SparseMatrix,
+    retained_rows: Vec<usize>,
+    shift: Vec<f64>,
+    reference_load: Vec<f64>,
+}
 
 /// The stable row identity a mapping row reports: the element uid when one
 /// exists, else `table:row`.
@@ -95,7 +119,8 @@ pub struct DcOperators {
     /// Original source bus IDs and their row order, before synthetic expansion.
     source_bus_ids: Vec<BusId>,
     /// DC-relevant branch data, including derived transformer windings, at build time.
-    analysis_branch_signature: Vec<DcBranchSignature>,
+    analysis_branch_signature: Vec<(Option<String>, DcBranchSignature)>,
+    grounded: OnceLock<Arc<Grounded>>,
     /// Network base and normalization state used to build the operators.
     network_base_mva_bits: u64,
     network_normalized: bool,
@@ -160,21 +185,10 @@ impl DcOperators {
         let network = view.network();
         let formula = instance.branch_susceptance_formula();
         let base = network.base_mva();
-        let analysis_branch_signature: Vec<DcBranchSignature> = network
+        let analysis_branch_signature = network
             .branches()
             .iter()
-            .map(|branch| {
-                (
-                    branch.uid.clone(),
-                    branch.from,
-                    branch.to,
-                    branch.r.to_bits(),
-                    branch.x.to_bits(),
-                    branch.tap.to_bits(),
-                    branch.shift.to_bits(),
-                    branch.in_service,
-                )
-            })
+            .map(|branch| (branch.uid.clone(), signature(branch)))
             .collect();
         let network_base_mva_bits = base.to_bits();
         let network_normalized = network.is_normalized();
@@ -264,6 +278,7 @@ impl DcOperators {
             bus_ids,
             source_bus_ids,
             analysis_branch_signature,
+            grounded: OnceLock::new(),
             network_base_mva_bits,
             network_normalized,
             branch_identities,
@@ -293,39 +308,45 @@ impl DcOperators {
     /// network base, normalization state, DC formula, topology, or branch
     /// parameters changed after the operators were built.
     pub fn update(&mut self, instance: &DcPfInstance) -> Result<(), Error> {
-        let view = IndexedNetwork::new(instance.network());
-        let network = view.network();
-        let branch_signature: Vec<DcBranchSignature> = network
+        // Ordinary branches are already in analysis order. Only a live
+        // three-winding transformer needs a lowered network and source map.
+        let source = instance.network();
+        let lowered = source
+            .transformers_3w()
+            .iter()
+            .any(|t| t.in_service)
+            .then(|| IndexedNetwork::new(source));
+        let network = lowered.as_ref().map_or(source, IndexedNetwork::network);
+        // Inserting an inactive transformer can shift source rows without
+        // changing any expanded electrical parameters.
+        let sources = lowered
+            .as_ref()
+            .map(|_| crate::opf::analysis_branch_sources(source));
+        let source_mappings_match = self.branch_rows.iter().zip(&self.analysis_sources).all(
+            |(&row, saved)| match &sources {
+                Some(rows) => rows.get(row) == Some(saved),
+                None => *saved == AnalysisBranchSource::Branch { row },
+            },
+        );
+        let branches_match = network
             .branches()
             .iter()
-            .map(|branch| {
-                (
-                    branch.uid.clone(),
-                    branch.from,
-                    branch.to,
-                    branch.r.to_bits(),
-                    branch.x.to_bits(),
-                    branch.tap.to_bits(),
-                    branch.shift.to_bits(),
-                    branch.in_service,
-                )
-            })
-            .collect();
-        // Expanded electrical branches alone do not identify their source
-        // rows: inserting an out-of-service three-winding transformer can
-        // shift transformer_row while leaving every expanded branch unchanged.
-        // Compare the source mapping for every operator column before touching
-        // any cached injections, so a rejected update leaves operators intact.
-        let current_sources = crate::opf::analysis_branch_sources(instance.network());
-        let source_mappings_match = self
-            .branch_rows
-            .iter()
-            .zip(&self.analysis_sources)
-            .all(|(&row, saved)| current_sources.get(row) == Some(saved));
+            .map(|b| (b.uid.as_deref(), signature(b)))
+            .eq(self
+                .analysis_branch_signature
+                .iter()
+                .map(|(uid, sig)| (uid.as_deref(), *sig)));
         if network.base_mva().to_bits() != self.network_base_mva_bits
             || network.is_normalized() != self.network_normalized
             || instance.branch_susceptance_formula() != self.branch_susceptance_formula
-            || branch_signature != self.analysis_branch_signature
+            || !branches_match
+            || network.buses().len() != self.bus_ids.len()
+            || (lowered.is_some()
+                && network
+                    .buses()
+                    .iter()
+                    .map(|bus| bus.id)
+                    .ne(self.bus_ids.iter().copied()))
             || !source_mappings_match
         {
             return Err(Error::new(
@@ -362,24 +383,41 @@ impl DcOperators {
                 "the instance bus IDs or bus order differ from the bus axis used to build the DC operators",
             ));
         }
-        let mut net_injection = vec![0.0; self.bus_ids.len()];
-        let mut reference_va_radians = vec![0.0; self.bus_ids.len()];
-        let mut reference_rows = Vec::new();
-        for (row, specification) in instance.specifications().iter().enumerate() {
-            match *specification {
-                DcBusSpecification::NetActivePower { p_mw } => {
-                    net_injection[row] = p_mw / base;
-                }
+        // All fallible checks precede mutation. Reuse the dense storage and
+        // invalidate grounding on a change to either reference rows or angles.
+        self.net_injection.resize(self.bus_ids.len(), 0.0);
+        self.reference_va_radians.resize(self.bus_ids.len(), 0.0);
+        let references = instance
+            .specifications()
+            .iter()
+            .enumerate()
+            .filter_map(|(row, spec)| match spec {
                 DcBusSpecification::Reference { va_degrees } => {
-                    reference_rows.push(row);
-                    reference_va_radians[row] = va_degrees.to_radians();
+                    Some((row, va_degrees.to_radians().to_bits()))
                 }
-                _ => {}
-            }
+                _ => None,
+            });
+        if self.grounded.get().is_some()
+            && references.ne(self
+                .reference_rows
+                .iter()
+                .map(|&row| (row, self.reference_va_radians[row].to_bits())))
+        {
+            self.grounded.take();
         }
-        self.net_injection = net_injection;
-        self.reference_rows = reference_rows;
-        self.reference_va_radians = reference_va_radians;
+        self.reference_rows.clear();
+        self.reference_va_radians.fill(0.0);
+        for (row, specification) in instance.specifications().iter().enumerate() {
+            self.net_injection[row] = match *specification {
+                DcBusSpecification::NetActivePower { p_mw } => p_mw / base,
+                DcBusSpecification::Reference { va_degrees } => {
+                    self.reference_rows.push(row);
+                    self.reference_va_radians[row] = va_degrees.to_radians();
+                    0.0
+                }
+                _ => 0.0,
+            };
+        }
         Ok(())
     }
 
@@ -544,6 +582,10 @@ impl DcOperators {
     /// it states rather than at zero. Sign conversion from the public
     /// susceptances is confined to this fill.
     ///
+    /// The first call caches the grounded matrix and RHS corrections until
+    /// the reference rows or angles change. Each result owns its matrix,
+    /// so a caller may modify it without affecting later scenarios.
+    ///
     /// # Errors
     /// An instance with no reference row.
     pub fn calc_reference_constrained_system(&self) -> Result<ReferenceConstrainedSystem, Error> {
@@ -553,29 +595,28 @@ impl DcOperators {
                 "the instance states no reference bus to ground the system",
             ));
         }
-        // The internal positive factor weights are the negated public
-        // susceptances; the grounded matrix is the crate's one weighted
-        // Laplacian with the reference rows and columns removed.
-        let weights: Vec<f64> = self.branch_susceptance.iter().map(|b| -b).collect();
-        let laplacian = crate::matrix::calc_weighted_laplacian(&self.incidence, &weights);
-        let shift_injection = self.calc_bus_phase_shift_injection();
-        let injection: Vec<f64> = self
-            .net_injection
-            .iter()
-            .zip(&shift_injection)
-            .map(|(p, shift)| p - shift)
-            .collect();
-        let reference_va: Vec<f64> = self
-            .reference_rows
-            .iter()
-            .map(|&row| self.reference_va_radians[row])
-            .collect();
-        Ok(calc_reference_constrained_system(
-            &laplacian,
-            &self.reference_rows,
-            &reference_va,
-            &injection,
-        ))
+        let grounded = self.grounded.get_or_init(|| {
+            let weights: Vec<f64> = self.branch_susceptance.iter().map(|b| -b).collect();
+            let laplacian = crate::matrix::calc_weighted_laplacian(&self.incidence, &weights);
+            let grounding = crate::matrix::Grounding::new(&self.reference_rows);
+            Arc::new(Grounded {
+                matrix: crate::matrix::ground_with(&laplacian, &grounding),
+                retained_rows: grounding.full_of_reduced(self.bus_ids.len()),
+                shift: self.calc_bus_phase_shift_injection(),
+                reference_load: reference_load(&laplacian, &self.reference_va_radians),
+            })
+        });
+        Ok(ReferenceConstrainedSystem {
+            matrix: grounded.matrix.clone(),
+            retained_rows: grounded.retained_rows.clone(),
+            rhs: grounded
+                .retained_rows
+                .iter()
+                .map(|&row| {
+                    self.net_injection[row] - grounded.shift[row] - grounded.reference_load[row]
+                })
+                .collect(),
+        })
     }
 }
 
@@ -611,11 +652,7 @@ pub fn calc_reference_constrained_system(
     for (&row, &va) in reference_rows.iter().zip(reference_va) {
         reference_angles[row] = va;
     }
-    let reference_load = if reference_angles.iter().any(|&va| va != 0.0) {
-        crate::matrix::calc_csr_product(laplacian, &reference_angles)
-    } else {
-        vec![0.0; n]
-    };
+    let reference_load = reference_load(laplacian, &reference_angles);
     let rhs = retained_rows
         .iter()
         .map(|&row| injection[row] - reference_load[row])
@@ -624,5 +661,37 @@ pub fn calc_reference_constrained_system(
         matrix: crate::matrix::ground_with(laplacian, &grounding),
         rhs,
         retained_rows,
+    }
+}
+
+fn reference_load(laplacian: &SparseMatrix, angles: &[f64]) -> Vec<f64> {
+    if angles.iter().any(|&va| va != 0.0) {
+        crate::matrix::calc_csr_product(laplacian, angles)
+    } else {
+        vec![0.0; angles.len()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injection_edits_keep_the_grounded_projection() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case118.m");
+        let net = powerio_tx::parse(powerio_core::Source::open(path).unwrap())
+            .unwrap()
+            .into_value();
+        let mut ops =
+            DcOperators::build(&DcPfInstance::from_network(net.clone()).unwrap()).unwrap();
+        assert!(ops.grounded.get().is_none());
+        ops.calc_reference_constrained_system().unwrap();
+        for k in 1..=1000 {
+            let mut edited = net.clone();
+            edited.loads_mut()[0].p += f64::from(k) / 100.0;
+            ops.update(&DcPfInstance::from_network(edited).unwrap())
+                .unwrap();
+            assert!(ops.grounded.get().is_some());
+        }
     }
 }
