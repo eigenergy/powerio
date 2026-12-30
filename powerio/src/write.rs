@@ -14,6 +14,7 @@ use powerio_prob::{
 use powerio_tx::{BalancedNetwork, BranchSolution};
 
 use crate::PioValue;
+use std::borrow::Cow;
 
 pub mod codes {
     powerio_core::diagnostic_codes! {
@@ -341,6 +342,38 @@ fn operating_point_data_omitted(format: &str) -> Diagnostic {
     )
 }
 
+/// Project one scalar inventory and the time-dependent attributes needed by
+/// the Python binary writers. Keep at most one additional operating point live.
+#[doc(hidden)]
+pub fn __pypsa_series(
+    module: &PioModule<PioValue>,
+    max_bytes: usize,
+) -> Result<(EmitResult, powerio_tx::format::PypsaColumns), Error> {
+    let PioValue::TimeSeries(series) = module.value() else {
+        return Err(unsupported_type(module, "pypsa-csv"));
+    };
+    // A retained folder already carries the whole axis, native names and
+    // source-only components. Import that inventory once without projecting.
+    if let Some(artifacts) = echo_retained_directory(module, "pypsa-csv")? {
+        let result = Destination::memory("case")?.__commit_artifacts(
+            true,
+            powerio_core::Fidelity::ExactSameFormat,
+            artifacts,
+            Vec::new(),
+        )?;
+        return Ok((result, powerio_tx::format::PypsaColumns::new()));
+    }
+    let mut diagnostics = Vec::new();
+    let points = series.iter().map(|(_, value)| {
+        let (network, findings) = __balanced_projection(value, "pypsa-csv")
+            .ok_or_else(|| unsupported_type(module, "pypsa-csv"))?;
+        diagnostics.extend(findings);
+        Ok(network)
+    });
+    let (result, frames) = powerio_tx::format::__emit_pypsa_series(points, max_bytes)?;
+    Ok((result.__with_diagnostics(diagnostics), frames))
+}
+
 pub(crate) fn network_with_balanced_operating_point(
     point: &OperatingPoint<BalancedNetwork>,
     format: &str,
@@ -434,22 +467,34 @@ pub(crate) fn network_with_balanced_operating_point(
     // An operating-point column describes a new state, not a solved branch
     // result. Even an unchanged first point of a series must not inherit flows
     // that later points cannot supply. A point with no overrides keeps them.
-    if overrides_electrical_state || has_unrepresented_injections {
-        let mut cleared = false;
-        for branch in network.branches_mut() {
-            cleared |= branch.solution.take().is_some();
-            for key in ["pf", "qf", "pt", "qt"] {
-                cleared |= branch.extras.remove(key).is_some();
-            }
-        }
-        if cleared {
-            diagnostics.push(Diagnostic::of(
-                &codes::EMIT_OPERATING_POINT_DATA_OMITTED,
-                format!("{format}: base-network branch results were cleared because operating-point columns supply a new electrical state without branch results"),
-            ));
-        }
+    if (overrides_electrical_state || has_unrepresented_injections)
+        && clear_branch_results(&mut network)
+    {
+        diagnostics.push(Diagnostic::of(
+            &codes::EMIT_OPERATING_POINT_DATA_OMITTED,
+            format!("{format}: base-network branch results were cleared because operating-point columns supply a new electrical state without branch results"),
+        ));
     }
     (network, diagnostics)
+}
+
+// Avoid copying the shared branch table when there are no flows to clear.
+fn clear_branch_results(network: &mut BalancedNetwork) -> bool {
+    let flow_keys = ["pf", "qf", "pt", "qt"];
+    if !network
+        .branches()
+        .iter()
+        .any(|b| b.solution.is_some() || flow_keys.iter().any(|key| b.extras.contains_key(*key)))
+    {
+        return false;
+    }
+    for branch in network.branches_mut() {
+        branch.solution = None;
+        for key in flow_keys {
+            branch.extras.remove(key);
+        }
+    }
+    true
 }
 
 fn network_with_multiconductor_operating_point(
@@ -994,6 +1039,44 @@ fn multiconductor_calculation_network(
     }
 }
 
+/// The physical case represented by a balanced value on a fresh write.
+/// Shared by scalar writers and the optional Python transports.
+#[doc(hidden)]
+pub fn __balanced_projection<'a>(
+    value: &'a PioValue,
+    format: &str,
+) -> Option<(Cow<'a, BalancedNetwork>, Vec<Diagnostic>)> {
+    if let Some(network) = balanced_calculation_network(value) {
+        return Some((
+            Cow::Borrowed(network),
+            vec![calculation_data_omitted(value.type_name(), format)],
+        ));
+    }
+    let network = match value {
+        PioValue::BalancedNetwork(net) => return Some((Cow::Borrowed(net), Vec::new())),
+        PioValue::BalancedOperatingPoint(point) => {
+            let (network, diagnostics) = network_with_balanced_operating_point(point, format);
+            return Some((Cow::Owned(network), diagnostics));
+        }
+        PioValue::DcPfSolution(s) => Cow::Owned(network_with_dc_pf_solution(s)),
+        PioValue::AcPfSolution(s) => Cow::Owned(network_with_ac_pf_solution(s)),
+        PioValue::DcOpfSolution(s) => Cow::Owned(network_with_dc_opf_solution(s)),
+        PioValue::AcOpfSolution(s) => Cow::Owned(network_with_ac_opf_solution(s)),
+        PioValue::AcScucSolution(s) => Cow::Borrowed(s.instance().network()),
+        PioValue::SocwrOpfSolution(s) => {
+            return Some((
+                Cow::Borrowed(s.network()),
+                vec![relaxation_data_omitted(format)],
+            ));
+        }
+        _ => return None,
+    };
+    Some((
+        network,
+        vec![solution_data_omitted(value.type_name(), format)],
+    ))
+}
+
 fn emit_network_or_calculation(
     module: &PioModule<PioValue>,
     format: &str,
@@ -1002,14 +1085,15 @@ fn emit_network_or_calculation(
     if matches!(module.value(), PioValue::AcScucInstance(_)) && is_goc3(format) {
         return Err(unsupported_type(module, format));
     }
-    if let Some(network) = balanced_calculation_network(module.value()) {
+    if let Some((network, diagnostics)) = __balanced_projection(module.value(), format) {
+        let preserve_source = matches!(module.value(), PioValue::BalancedNetwork(_));
         return emit_balanced_network(
             module,
-            network,
+            &network,
             format,
             destination,
-            false,
-            vec![calculation_data_omitted(module.value().type_name(), format)],
+            preserve_source,
+            diagnostics,
         );
     }
     if let Some(network) = multiconductor_calculation_network(module.value()) {
@@ -1023,9 +1107,6 @@ fn emit_network_or_calculation(
         );
     }
     match &module.value() {
-        PioValue::BalancedNetwork(network) => {
-            emit_balanced_network(module, network, format, destination, true, Vec::new())
-        }
         PioValue::MulticonductorNetwork(network) => emit_multiconductor_network(
             module,
             network.clone(),
@@ -1034,32 +1115,12 @@ fn emit_network_or_calculation(
             true,
             Vec::new(),
         ),
-        PioValue::BalancedOperatingPoint(point) => {
-            let (network, diagnostics) = network_with_balanced_operating_point(point, format);
-            emit_balanced_network(module, &network, format, destination, false, diagnostics)
-        }
         PioValue::MulticonductorOperatingPoint(point) => {
             let (network, diagnostics) = network_with_multiconductor_operating_point(point, format);
             emit_multiconductor_network(module, network, format, destination, false, diagnostics)
         }
         _ => unreachable!("caller selected a value that is not a network or calculation"),
     }
-}
-
-fn emit_balanced_solution_network(
-    module: &PioModule<PioValue>,
-    network: &BalancedNetwork,
-    format: &str,
-    destination: Destination,
-) -> Result<EmitResult, Error> {
-    emit_balanced_network(
-        module,
-        network,
-        format,
-        destination,
-        false,
-        vec![solution_data_omitted(module.value().type_name(), format)],
-    )
 }
 
 fn emit_multiconductor_solution_network(
@@ -1083,39 +1144,15 @@ fn emit_solution(
     format: &str,
     destination: Destination,
 ) -> Result<EmitResult, Error> {
+    if let PioValue::AcScucSolution(solution) = module.value()
+        && is_goc3(format)
+    {
+        return emit_goc3_solution(solution, destination);
+    }
+    if let Some((network, diagnostics)) = __balanced_projection(module.value(), format) {
+        return emit_balanced_network(module, &network, format, destination, false, diagnostics);
+    }
     match &module.value() {
-        PioValue::DcPfSolution(solution) => emit_balanced_solution_network(
-            module,
-            &network_with_dc_pf_solution(solution),
-            format,
-            destination,
-        ),
-        PioValue::AcPfSolution(solution) => emit_balanced_solution_network(
-            module,
-            &network_with_ac_pf_solution(solution),
-            format,
-            destination,
-        ),
-        PioValue::DcOpfSolution(solution) => emit_balanced_solution_network(
-            module,
-            &network_with_dc_opf_solution(solution),
-            format,
-            destination,
-        ),
-        PioValue::AcOpfSolution(solution) => emit_balanced_solution_network(
-            module,
-            &network_with_ac_opf_solution(solution),
-            format,
-            destination,
-        ),
-        PioValue::SocwrOpfSolution(solution) => emit_balanced_network(
-            module,
-            solution.network(),
-            format,
-            destination,
-            false,
-            vec![relaxation_data_omitted(format)],
-        ),
         PioValue::McAcPfSolution(solution) => {
             emit_multiconductor_solution_network(module, solution.network(), format, destination)
         }
@@ -1131,15 +1168,6 @@ fn emit_solution(
         PioValue::LinDist3FlowOpfSolution(solution) => emit_multiconductor_solution_network(
             module,
             solution.instance().source_network(),
-            format,
-            destination,
-        ),
-        PioValue::AcScucSolution(solution) if is_goc3(format) => {
-            emit_goc3_solution(solution, destination)
-        }
-        PioValue::AcScucSolution(solution) => emit_balanced_solution_network(
-            module,
-            solution.instance().network(),
             format,
             destination,
         ),

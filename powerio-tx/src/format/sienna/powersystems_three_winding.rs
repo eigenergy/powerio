@@ -6,7 +6,13 @@ use super::{
 };
 const SIDES: [&str; 3] = ["primary", "secondary", "tertiary"];
 
-pub(super) fn decode(row: &mut Value, doc: &mut Value, next: &mut i64, base: f64) -> Result<()> {
+pub(super) fn decode(
+    row: &mut Value,
+    metadata: &Value,
+    doc: &mut Value,
+    next: &mut i64,
+    base: f64,
+) -> Result<()> {
     for (side, pair) in SIDES.into_iter().zip(["12", "23", "13"]) {
         let basis = optional(row, &format!("base_power_{pair}"), base)?;
         let id = *next;
@@ -28,16 +34,14 @@ pub(super) fn decode(row: &mut Value, doc: &mut Value, next: &mut i64, base: f64
             "control_objective":row.get(format!("control_objective_{side}")).cloned().unwrap_or(json!("UNDEFINED")),
             "base_power":basis,"power_units":"COMPONENT_BASE","parameter_units":"COMPONENT_BASE"
         });
-        if let Some(extra) =
-            super::metadata::ext(doc, &row["id"])["winding_control_fields"][side].as_object()
-        {
+        if let Some(extra) = metadata["winding_control_fields"][side].as_object() {
             for (field, value) in extra {
                 circuit[field] = value.clone();
             }
         }
         // PowerSystems has one native winding rating. Additional ratings are
         // explicit metadata, expressed on this winding's component base.
-        let extra = &super::metadata::ext(doc, &row["id"])["winding_rating_fields"][side];
+        let extra = &metadata["winding_rating_fields"][side];
         for field in ["rating_b", "rating_c"] {
             if extra.get(field).is_some() {
                 circuit[field] = json!(super::thermal_limit(extra, field, 1.0)?);

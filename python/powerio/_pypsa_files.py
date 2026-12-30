@@ -295,13 +295,7 @@ def emit(module, format: str, destination: Any = None):
 
 
 
-def _static_network(module, directory: Path):
-    import shutil
-
-    import powerio as pio
-    csv = pio.emit(module, "pypsa-csv")
-    if directory.exists():
-        shutil.rmtree(directory)
+def _static_network(csv, directory: Path):
     directory.mkdir(parents=True)
     common = Path(csv.artifacts[0].name).parent
     for artifact in csv.artifacts:
@@ -317,138 +311,58 @@ def _static_network(module, directory: Path):
     return network, list(csv.diagnostics)
 
 
-# A transformer's per unit impedances use its own s_nom as their base.
-_TRANSFORMER_IMPEDANCE = ("r", "x", "b", "g")
-
-
-def _fixed_rating_bases(series) -> dict[int, float]:
-    """One s_nom for each branch whose rating varies across snapshots.
-
-    PyPSA varies a flow bound only through s_max_pu: s_nom is static, and is a
-    transformer's impedance base. The CSV writer derives each point's s_nom
-    from that point's rating, so a branch whose rating varies is restated on
-    one positive s_nom: its first finite positive rating, otherwise the system
-    base, which is the s_nom the writer gives an unlimited branch.
-    """
-    import math
-
-    ratings = []
-    for point in series:
-        network = getattr(point, "network", point)
-        ratings.append([branch["rate_a"] for branch in network.branches])
-    base = getattr(series[0], "network", series[0]).base_mva
-    bases = {}
-    for index, values in enumerate(zip(*ratings, strict=True)):
-        if any(value != values[0] for value in values):
-            bases[index] = next((value for value in values if 0.0 < value < math.inf), base)
-    return bases
-
-
-def _restate_ratings(static, bases: dict[int, float], prefix: str, impedance: bool) -> None:
-    """Restate the varying branches in a static table on their fixed s_nom."""
-    for index, s_nom in bases.items():
-        # The CSV writer names a branch after its position among all branches.
-        name = f"{prefix}_{index + 1}"
-        if name not in static.index:
-            continue
-        current = float(static.at[name, "s_nom"])
-        if current == s_nom:
-            continue
-        multiplier = float(static.at[name, "s_max_pu"])
-        rating = 0.0 if current == 0.0 or multiplier == 0.0 else current * multiplier
-        static.at[name, "s_nom"] = s_nom
-        static.at[name, "s_max_pu"] = rating / s_nom
-        if impedance:
-            for column in ("r", "x"):
-                static.at[name, column] = static.at[name, column] * s_nom / current
-            for column in ("b", "g"):
-                static.at[name, column] = static.at[name, column] * current / s_nom
-
-
 def _network(module, directory: Path):
     import numpy as np
     import pandas as pd
 
     import powerio as pio
     if not isinstance(module.value, pio.TimeSeries):
-        return _static_network(module, directory / "csv")
+        return _static_network(pio.emit(module, "pypsa-csv"), directory / "csv")
     series = module.value
     if not len(series):
         raise ValueError("A PyPSA time series needs at least one snapshot")
     if len(series) > MAX_FILES:
         raise ValueError("PyPSA export exceeds the bounded snapshot limit")
-    labels = [point.label for point in series.time_points]
+    points = series.time_points
+    labels = [point.label for point in points]
     if len(set(labels)) != len(labels):
         raise ValueError("PyPSA snapshots require unique labels")
     try:
         snapshots = pd.DatetimeIndex(pd.to_datetime(labels, format="ISO8601"))
     except ValueError:
         snapshots = pd.Index(labels, name="snapshot")
-    network = None
-    diagnostics = []
-    dynamic: dict[tuple[str, str], list[Any]] = {}
-    expanded_bytes = 0
-
-    def collect(name, column, row):
-        nonlocal expanded_bytes
-        values = row.to_numpy(copy=True)
-        expanded_bytes += values.nbytes
-        if expanded_bytes > MAX_BYTES:
+    if not snapshots.is_unique:
+        raise ValueError("PyPSA snapshots require unique labels")
+    # One static inventory in writer order. Only changing attributes and
+    # solved bus state cross the binding as contiguous float64 arrays.
+    csv, columns = module._inner._pypsa_series(MAX_BYTES)
+    inventory = pio._result_from_native(csv)
+    network, diagnostics = _static_network(inventory, directory / "csv")
+    if inventory.fidelity == "exact_same_format":
+        if len(network.snapshots) != len(points):
+            raise ValueError("Unexpected retained PyPSA snapshot count")
+        if sum(frame.size * 8 for c in network.components.values()
+               for frame in c.dynamic.values()) > MAX_BYTES:
             raise ValueError("PyPSA temporal arrays exceed the 64 MiB acquisition limit")
-        dynamic.setdefault((name, column), []).append(values)
-
-    bases = _fixed_rating_bases(series)
-    for index, point in enumerate(series):
-        current, findings = _static_network(pio.PioModule.from_value(point), directory / "csv")
-        diagnostics.extend(findings)
-        _restate_ratings(current.components["lines"].static, bases, "line", impedance=False)
-        _restate_ratings(current.components["transformers"].static, bases, "transformer", impedance=True)
-        # A fresh CSV contains one snapshot. A retained CSV can contain
-        # the entire original series, including no solved results at all.
-        # Read the point before set_snapshots reindexes the first frame.
-        buses = current.components["buses"]
-        for column in ("v_mag_pu", "v_ang"):
-            frame = buses.dynamic[column]
-            if frame.empty:
-                continue
-            if len(frame) not in (1, len(series)):
-                raise ValueError(f"Unexpected PyPSA snapshot count for buses.{column}")
-            row = frame.iloc[0 if len(frame) == 1 else index]
-            collect("buses", column, row.loc[buses.static.index])
-        if network is None:
-            network = current
-            network.set_snapshots(snapshots)
-        for name, component in network.components.items():
-            first = component.static
-            following = current.components[name].static
-            if not first.index.equals(following.index) or not first.columns.equals(following.columns):
-                raise ValueError(f"PyPSA temporal export requires a fixed component inventory: {name}")
-            for column in first.columns:
-                varying = column in component.defaults.index and bool(component.defaults.loc[column, "varying"])
-                if varying:
-                    collect(name, column, following[column])
-                elif not first[column].equals(following[column]):
-                    # Restating a transformer on its fixed s_nom rescales its
-                    # impedances, which can differ from the first point's in
-                    # the last digit.
-                    if name == "transformers" and column in _TRANSFORMER_IMPEDANCE and np.allclose(
-                        first[column].to_numpy(dtype=float),
-                        following[column].to_numpy(dtype=float),
-                        rtol=1e-12,
-                        atol=0.0,
-                    ):
-                        continue
-                    raise ValueError(f"PyPSA cannot vary static attribute {name}.{column} across snapshots")
-    assert network is not None
-    for (name, column), values in dynamic.items():
+        # A retained folder may spell the label column "name", or pandas
+        # may have inferred integers for labels with leading zeroes. Rename
+        # in place. set_snapshots would reindex and lose retained values.
+        axis = network.snapshots
+        if not isinstance(axis, pd.MultiIndex) and not axis.equals(snapshots) and list(map(str, axis)) != labels:
+            network.snapshot_weightings.index = snapshots.rename("snapshot")
+            for component in network.components.values():
+                for frame in component.dynamic.values():
+                    if len(frame):
+                        frame.index = network.snapshots
+        return network, diagnostics
+    network.set_snapshots(snapshots)
+    for (name, column), data in columns.items():
         component = network.components[name]
-        # Constant dispatch can stay scalar. Bus results need a frame even
-        # when the solved voltage is identical across all snapshots.
-        frame = pd.DataFrame(values, index=snapshots, columns=component.static.index)
-        equal = frame.eq(frame.iloc[0]) | (frame.isna() & frame.iloc[0].isna())
-        if column not in component.static or not equal.all().all():
-            component.dynamic[column] = frame
-    for index, point in enumerate(series.time_points):
+        if column not in component.defaults.index or not component.defaults.at[column, "varying"]:
+            raise ValueError(f"PyPSA cannot vary static attribute {name}.{column} across snapshots")
+        values = np.frombuffer(data, dtype=np.float64).reshape(len(points), len(component.static))
+        component.dynamic[column] = pd.DataFrame(values, index=snapshots, columns=component.static.index)
+    for index, point in enumerate(points):
         if point.duration_seconds is not None:
             network.snapshot_weightings.iloc[index, :] = point.duration_seconds / 3600.0
     return network, diagnostics

@@ -317,3 +317,124 @@ def test_binary_solved_magnitude_can_differ_from_its_setpoint(format, suffix, tm
     copy = pypsa.Network(fresh)
     assert copy.buses_t.v_mag_pu["Z"].tolist() == pytest.approx([1.0, 1.0])
     assert copy.buses_t.v_mag_pu["M"].tolist() == pytest.approx([0.92, 0.93])
+
+
+def test_series_imports_one_inventory_and_preserves_dynamic_values(tmp_path, monkeypatch):
+    import pandas as pd
+    import pypsa
+
+    from powerio import _pypsa_files
+
+    source = pypsa.Network()
+    source.set_snapshots(pd.date_range("2026-01-01", periods=4, freq="h"))
+    source.add("Bus", ["Z", "M"], v_nom=110.0)
+    source.add("Generator", "g", bus="Z", p_nom=50.0, p_set=[8., 8., 8., 10.])
+    source.add("Load", "d", bus="M", p_set=[8., 8., 8., 10.], q_set=[1., 3., 2., 0.])
+    source.add("Line", "l", bus0="Z", bus1="M", x=0.01, s_nom=20., s_max_pu=[0., 1., 2., 0.])
+    source.add("Line", "zero", bus0="Z", bus1="M", x=0.02, s_nom=0.)
+    source.add("Transformer", "t", bus0="Z", bus1="M", x=0.04, s_nom=50.,
+               s_max_pu=[float("inf"), 0., 0.25, 1.0])
+    source.export_to_csv_folder(tmp_path / "source")
+    module = pio.parse(tmp_path / "source")
+    module = pio.deserialize(pio.serialize(module).artifacts[0].data)
+    imports = []
+    original = pypsa.Network.import_from_csv_folder
+
+    def record(self, folder, *args, **kwargs):
+        imports.append(folder)
+        return original(self, folder, *args, **kwargs)
+
+    monkeypatch.setattr(pypsa.Network, "import_from_csv_folder", record)
+    native, _ = _pypsa_files._network(module, tmp_path)
+    assert len(imports) == 1
+    assert native.generators_t.p_set.iloc[:, 0].tolist() == [8., 8., 8., 10.]
+    assert native.loads_t.q_set.iloc[:, 0].tolist() == [1., 3., 2., 0.]
+    assert native.lines.s_nom.tolist() == [20., 0.]
+    assert native.lines_t.s_max_pu.iloc[:, 1].tolist() == [1.] * 4
+    assert native.transformers.s_nom.tolist() == [12.5]
+    assert native.transformers_t.s_max_pu.iloc[:, 0].tolist() == [float("inf"), 0., 1., 4.]
+    assert native.transformers.x.iloc[0] == pytest.approx(0.01)
+    with pytest.raises(Exception, match="temporal arrays"):
+        module._inner._pypsa_series(8)
+
+
+def test_series_refuses_tiny_static_impedance_change(tmp_path):
+    from powerio import _pypsa_files
+
+    def snapshot(x, rating):
+        path = tmp_path / str(rating)
+        path.mkdir()
+        (path / "network.csv").write_text("name\nexample\n")
+        (path / "buses.csv").write_text("name,v_nom\na,110\nb,110\n")
+        (path / "transformers.csv").write_text(
+            f"name,bus0,bus1,x,s_nom,s_max_pu\nt,a,b,{x},50,{rating}\n")
+        return pio.parse(path, format="pypsa-csv").value
+
+    series = pio.TimeSeries([snapshot(0.1, 1), snapshot(0.10000000000001, 2)],
+                            time_points=[pio.TimePoint("a"), pio.TimePoint("b")])
+    with pytest.raises(Exception, match="impedance"):
+        _pypsa_files._network(pio.PioModule.from_value(series), tmp_path)
+
+
+def test_retained_directory_keeps_native_columns(tmp_path):
+    import pandas as pd
+    import pypsa
+
+    source = pypsa.Network()
+    source.set_snapshots(pd.date_range("2026-01-01", periods=2, freq="h"))
+    source.add("Bus", "Z", v_nom=110.)
+    source.add("Carrier", "solar")
+    source.add("Generator", "roof", bus="Z", carrier="solar", p_nom=100.,
+               p_max_pu=[0.1, 0.9], marginal_cost=[7., 12.])
+    source.export_to_csv_folder(tmp_path / "source")
+    module = pio.parse(tmp_path / "source")
+    out = tmp_path / "out.nc"
+    pio.emit(module, "pypsa-netcdf", out)
+    native = pypsa.Network(out)
+    assert native.generators.at["roof", "carrier"] == "solar"
+    assert native.generators.at["roof", "p_nom"] == 100.
+    assert native.generators_t.p_max_pu["roof"].tolist() == [0.1, 0.9]
+    assert native.generators_t.marginal_cost["roof"].tolist() == [7., 12.]
+
+
+def test_extreme_finite_ratings_stay_finite(tmp_path):
+    from powerio import _pypsa_files
+
+    path = tmp_path / "source"
+    path.mkdir()
+    for filename, data in {
+        "network.csv": "name\nexample\n",
+        "buses.csv": "name,v_nom\na,110\nb,110\n",
+        "lines.csv": "name,bus0,bus1,x,s_nom\nx,a,b,1,1\ny,a,b,1,1\nz,a,b,1,1\n",
+        "snapshots.csv": ",snapshot\n0,first\n1,last\n",
+        "transformers.csv": "name,bus0,bus1,x,b,s_nom\nt,a,b,0.1,0.1,1\n",
+        "transformers-s_max_pu.csv": "snapshot,t\nfirst,1e-310\nlast,1e-8\n",
+        "lines-s_max_pu.csv": "snapshot,x,y,z\nfirst,1e-300,1e300,1e300\nlast,1e300,1e-300,7e-24\n",
+    }.items():
+        (path / filename).write_text(data)
+    module = pio.parse(path, format="pypsa-csv").sever_source()
+    native, _ = _pypsa_files._network(module, tmp_path)
+    limits = native.lines_t.s_max_pu.mul(native.lines.s_nom, axis=1)
+    assert limits.to_numpy().tolist() == [[1e-300, 1e300, 1e300], [1e300, 1e-300, 7e-24]]
+    assert native.transformers.s_nom.tolist() == [1.0]
+    assert native.transformers.b.iloc[0] == pytest.approx(0.1)
+    assert native.transformers_t.s_max_pu.iloc[:, 0].tolist() == [1e-310, 1e-8]
+
+
+def test_retained_axis_relabels_dynamic_columns_by_position(tmp_path):
+    from powerio import _pypsa_files
+
+    path = tmp_path / "source"
+    path.mkdir()
+    for filename, data in {
+        "network.csv": "name\nexample\n",
+        "buses.csv": "name,v_nom\na,110\n",
+        "loads.csv": "name,bus\nd,a\n",
+        "snapshots.csv": ",name,objective\n0,first,2\n1,last,3\n",
+        "loads-p_set.csv": "snapshot,d\nfirst,5\nlast,8\n",
+    }.items():
+        (path / filename).write_text(data)
+    native, _ = _pypsa_files._network(pio.parse(path, format="pypsa-csv"), tmp_path)
+    assert native.snapshots.tolist() == ["first", "last"]
+    assert native.loads_t.p_set["d"].to_dict() == {"first": 5., "last": 8.}
+    assert native.snapshot_weightings.objective.tolist() == [2., 3.]

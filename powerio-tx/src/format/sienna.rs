@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const EXTENSION: &str = "org.eigenergy.powerio.sienna";
 mod areas;
+pub(super) mod bundle;
 mod control;
 mod generators;
 mod hvdc;

@@ -76,8 +76,13 @@ pio.emit(module, "sienna-bundle", "exported-system")
 A bundle contains `system.json` and the named HDF5 companion. Input companions
 must stay within the acquisition root; memory input supplies them through
 `named_buffers`. Numeric HDF5 arrays, shapes, and attributes survive IR in
-`org.eigenergy.powerio.sienna.arrays`. Bounds cover acquired bytes, expanded
-arrays, and object counts. External HDF5 links and object arrays are rejected.
+`org.eigenergy.powerio.sienna.arrays`. The bundle reader accepts older numeric
+lists. New numeric records use base64 with an explicit NumPy dtype and shape,
+preserving byte order and floating-point bit patterns. To export these records
+as HDF5, use a wheel with the base64 reader. Older wheels can retain the
+extension in IR but cannot reconstruct the new arrays. The 64 MiB limits
+apply to acquired files, expanded arrays and output files independently.
+The encoded text budget excludes base64 expansion. External HDF5 links and object arrays are rejected.
 An existing output directory is never replaced. The electrical value interprets
 components; retained forecast arrays keep the meaning declared by the Sienna
 association records. Tests reopen emitted arrays with InfraStore 0.14.1 and validate association
@@ -121,6 +126,13 @@ this standalone electrical projection. Unknown native records stay in
 The optional `powerio[pypsa-files]` extra enables `pypsa-netcdf` and `pypsa-hdf5`
 through PyPSA's own container readers and writers. These transports use PowerIO's
 existing CSV electrical and temporal mapping, so the same diagnostics apply.
+For a time series, the writer imports the static inventory once. An unchanged
+PyPSA directory keeps its original names and source-only tables. Fresh writes
+check that the inventory and static fields agree across snapshots. Solved
+voltages and changing attributes use numeric frames. A varying branch limit
+uses a fixed `s_nom` and a varying `s_max_pu`, so transformer impedances stay
+on one base even when a limit becomes zero or unlimited.
+
 The Python package imports the optional dependencies only when a binary
 transport is used. Input and expanded arrays are bounded to 64 MiB. PyPSA reads
 HDF5 through pandas and PyTables, which unpickle some attributes, so the reader

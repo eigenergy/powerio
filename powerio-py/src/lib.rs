@@ -211,6 +211,18 @@ fn emit_result_to_py<'py>(
     py: Python<'py>,
     result: powerio_core::EmitResult,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let element_map = result.element_map().map(powerio_core::ElementMap::to_json);
+    let output = inventory_to_py(py, result)?;
+    output.set_item("element_map", element_map)?;
+    Ok(output)
+}
+
+// An intermediate PyPSA inventory is consumed immediately. Its element
+// map is checked by the writer but need not cross the binding as JSON.
+fn inventory_to_py<'py>(
+    py: Python<'py>,
+    result: powerio_core::EmitResult,
+) -> PyResult<Bound<'py, PyDict>> {
     let layout = match result.layout() {
         powerio_core::OutputLayout::File => "file",
         powerio_core::OutputLayout::Directory => "directory",
@@ -224,7 +236,6 @@ fn emit_result_to_py<'py>(
         .iter()
         .map(PyDiagnostic::from)
         .collect();
-    let element_map = result.element_map().map(powerio_core::ElementMap::to_json);
     let artifacts = PyList::empty(py);
     match result.into_output() {
         powerio_core::EmittedOutput::Memory {
@@ -273,7 +284,6 @@ fn emit_result_to_py<'py>(
     output.set_item("layout", layout)?;
     output.set_item("fidelity", fidelity)?;
     output.set_item("diagnostics", diagnostics)?;
-    output.set_item("element_map", element_map)?;
     Ok(output)
 }
 
@@ -3820,6 +3830,8 @@ impl PyUpdateReport {
     }
 }
 
+type SiennaBundle<'py> = (Bound<'py, PyBytes>, Option<String>, Vec<PyDiagnostic>);
+
 #[pyclass(name = "_PioModule", module = "powerio._powerio")]
 struct PyPioModule {
     module: Option<powerio_core::PioModule<powerio::PioValue>>,
@@ -4304,6 +4316,21 @@ impl PyPioModule {
     fn _with_extension_json(&self, namespace: &str, text: &str) -> PyResult<Self> {
         let value: serde_json::Value = serde_json::from_str(text).map_err(serialize_pyerr)?;
         let mut module = self.module()?.clone();
+        // A replaced Sienna document can supply retained fields, but must
+        // never be mistaken for the original parse during bundle replay.
+        if namespace == "org.eigenergy.powerio.sienna"
+            && module
+                .extensions()
+                .get(namespace)
+                .is_some_and(|old| old != &value)
+            && module
+                .source()
+                .and_then(powerio_core::Source::format)
+                .and_then(|id| powerio_tx::parse_target_format(id.as_str()))
+                .is_some_and(|format| matches!(format, powerio_tx::TargetFormat::SiennaJson { .. }))
+        {
+            module = module.sever_source();
+        }
         module
             .insert_extension(namespace, value)
             .map_err(|error| core_error_pyerr(&error))?;
@@ -4539,6 +4566,78 @@ impl PyPioModule {
                 module: Some(module),
             })
             .map_err(|error| core_error_pyerr(&error))
+    }
+
+    fn _sienna_companion(&self) -> PyResult<Option<&str>> {
+        let doc = self
+            .module()?
+            .extensions()
+            .get("org.eigenergy.powerio.sienna")
+            .ok_or_else(|| PyValueError::new_err("Expected a retained Sienna document"))?;
+        powerio_tx::format::__sienna_companion(doc).map_err(core_pyerr)
+    }
+
+    // Called only while constructing the bundle, before publishing its handle.
+    fn _attach_sienna_arrays(&mut self, text: &str) -> PyResult<()> {
+        let value = serde_json::from_str(text).map_err(serialize_pyerr)?;
+        self.module
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("the module handle was consumed"))?
+            .insert_extension("org.eigenergy.powerio.sienna.arrays", value)
+            .map_err(|error| core_error_pyerr(&error))?;
+        Ok(())
+    }
+
+    fn _emit_sienna_bundle<'py>(
+        &self,
+        py: Python<'py>,
+        format: &str,
+    ) -> PyResult<Option<SiennaBundle<'py>>> {
+        let module = self.module()?;
+        let Some(source) = module.extensions().get("org.eigenergy.powerio.sienna") else {
+            return Ok(None);
+        };
+        let (network, findings) = powerio::__balanced_projection(module.value(), format)
+            .ok_or_else(|| PyValueError::new_err("Expected a Sienna electrical network"))?;
+        let replay = if matches!(module.value(), powerio::PioValue::BalancedNetwork(_)) {
+            module.source()
+        } else {
+            None
+        };
+        let target = powerio_tx::parse_target_format(format)
+            .ok_or_else(|| PyValueError::new_err("Expected a Sienna version"))?;
+        let filename = powerio_tx::format::__sienna_companion(source).map_err(core_pyerr)?;
+        let (bytes, mut diagnostics) =
+            powerio_tx::format::__emit_sienna_bundle(&network, source, replay, target)
+                .map_err(core_pyerr)?;
+        diagnostics.extend(findings);
+        Ok(Some((
+            PyBytes::new(py, &bytes),
+            filename.map(str::to_owned),
+            diagnostics.iter().map(PyDiagnostic::from).collect(),
+        )))
+    }
+
+    fn _pypsa_series<'py>(
+        &self,
+        py: Python<'py>,
+        max_bytes: usize,
+    ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+        let (csv, columns) =
+            powerio::__pypsa_series(self.module()?, max_bytes).map_err(|e| core_error_pyerr(&e))?;
+        let frames = PyDict::new(py);
+        for (key, values) in columns {
+            // Native endian, snapshot-major, no Python float per cell.
+            let data = PyBytes::new_with(py, values.len() * size_of::<f64>(), |bytes| {
+                let (slots, _) = bytes.as_chunks_mut::<{ size_of::<f64>() }>();
+                for (slot, value) in slots.iter_mut().zip(values) {
+                    *slot = value.to_ne_bytes();
+                }
+                Ok(())
+            })?;
+            frames.set_item(key, data)?;
+        }
+        Ok((inventory_to_py(py, csv)?, frames))
     }
 
     fn _emit_memory<'py>(&self, py: Python<'py>, format: &str) -> PyResult<Bound<'py, PyDict>> {

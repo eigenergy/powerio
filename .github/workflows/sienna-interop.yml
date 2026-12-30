@@ -64,7 +64,10 @@ jobs:
         env:
           PYTHONPATH: tz-interop-oracle
           POWERIO_SIENNA_BUNDLES: ${{ github.workspace }}/target/sienna-bundles
-        run: .venv-interop/bin/python -m pytest python/tests/test_pypsa_files.py python/tests/test_interop.py python/tests/test_sienna_files.py -q
+        run: |
+          .venv-interop/bin/python -m pytest -q \
+            python/tests/test_pypsa_files.py python/tests/test_interop.py \
+            python/tests/test_sienna_files.py python/tests/test_sienna_arrays.py python/tests/test_hdf5.py
       - name: Upload emitted documents
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

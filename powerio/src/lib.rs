@@ -257,6 +257,8 @@ pub mod dist_geo;
 pub use __gridfm::codes as gridfm_codes;
 mod stored;
 mod write;
+#[doc(hidden)]
+pub use write::{__balanced_projection, __pypsa_series};
 pub use write::{EmitOptions, emit, emit_with_options};
 #[cfg(feature = "sincal")]
 mod sincal_write;

@@ -87,10 +87,15 @@ pub use egret::{
 #[doc(hidden)]
 pub use opfdata::{OpfDataSolution, parse_opfdata_json as __parse_opfdata_json};
 #[doc(hidden)]
+pub use pypsa::series::{PypsaColumns, emit as __emit_pypsa_series};
+#[doc(hidden)]
 pub use pypsa::{
     PypsaAxis, PypsaCsvSequence, parse_pypsa_csv_time_series as __parse_pypsa_csv_time_series,
     pypsa_axis as __pypsa_axis,
 };
+
+#[doc(hidden)]
+pub use sienna::bundle::{companion as __sienna_companion, emit as __emit_sienna_bundle};
 
 pub use cgmes::CgmesVersion;
 pub(crate) use egret::write_egret_json;
@@ -1641,14 +1646,32 @@ pub fn __emit_pypsa_csv_with_options(
     if module.value().ac_dc_equivalent().is_some() {
         return Err(core_error(Error::UnsupportedAcDc));
     }
-    let (working, mut diagnostics) =
+    let (working, diagnostics) =
         prepare_for_emission(module.value(), options).map_err(core_error)?;
-    let (artifacts, format_diagnostics, map) =
-        pypsa::pypsa_csv_artifacts_with_map(&working, normalized_tap_warning(module.value()));
-    diagnostics.extend(format_diagnostics);
-    diagnostics.extend(sincal_source_omitted(module.value()));
-    powerio_core::attach_retention_details(
+    emit_pypsa_tables(
+        &working,
+        normalized_tap_warning(module.value()),
+        &[],
+        diagnostics,
         module.diagnostics(),
+        destination,
+    )
+}
+
+fn emit_pypsa_tables(
+    working: &BalancedNetwork,
+    tap_warning: Option<String>,
+    bases: &[Option<f64>],
+    mut diagnostics: Vec<Diagnostic>,
+    retained: &[Diagnostic],
+    destination: powerio_core::Destination,
+) -> std::result::Result<powerio_core::EmitResult, powerio_core::Error> {
+    let (artifacts, format_diagnostics, map) =
+        pypsa::pypsa_csv_artifacts_with_map(working, tap_warning, bases);
+    diagnostics.extend(format_diagnostics);
+    diagnostics.extend(sincal_source_omitted(working));
+    powerio_core::attach_retention_details(
+        retained,
         &mut diagnostics,
         "EMIT.SINCAL.RETAINED_SOURCE_OMITTED",
     )?;
