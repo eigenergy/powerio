@@ -886,9 +886,17 @@ pub(in crate::format) fn write(
                 row.as_object_mut().expect("row").remove(key);
             }
             metadata(&mut row, native_kind, "PowerSystems");
-            positions.record(id, native_kind, &row);
+            positions.record(id, native_kind, components.len(), &row);
             components.push(row);
         }
+    }
+    positions.disambiguate(&mut components, &mut output);
+    if positions
+        .names
+        .get("ACBus")
+        .is_some_and(|names| names.keys().any(|name| name.contains("->")))
+    {
+        check_arc_names(&components)?;
     }
     // Move the native rows into their original position in the object.
     // Interpolating the vector in json! serializes the entire tree again.
@@ -925,37 +933,76 @@ pub(in crate::format) fn write(
 /// its position among the components of that type, and its name.
 #[derive(Default)]
 struct Positions {
-    rows: BTreeMap<i64, (String, usize, Option<String>)>,
+    rows: BTreeMap<i64, (usize, RowRef)>,
     per_type: BTreeMap<String, usize>,
-    names: BTreeMap<(String, String), usize>,
+    names: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 impl Positions {
-    fn record(&mut self, id: i64, kind: &str, row: &Value) {
+    fn record(&mut self, id: i64, kind: &str, position: usize, row: &Value) {
         let index = self.per_type.entry(kind.to_owned()).or_default();
-        let name = row["name"].as_str().map(str::to_owned);
-        if let Some(name) = &name {
+        let mut target = RowRef::new(kind, *index);
+        if let Some(name) = row["name"].as_str() {
             *self
                 .names
-                .entry((kind.to_owned(), name.clone()))
+                .entry(kind.to_owned())
+                .or_default()
+                .entry(name.to_owned())
                 .or_default() += 1;
+            target.key = Some(name.to_owned());
         }
-        self.rows.insert(id, (kind.to_owned(), *index, name));
+        self.rows.insert(id, (position, target));
         *index += 1;
     }
 
-    /// The row a component id was written to. The key is the component name
-    /// when no other component of the same type carries it; PowerSystems
-    /// requires unique names per type, but the writer does not rename.
-    fn row(&self, id: i64) -> Option<RowRef> {
-        let (kind, index, name) = self.rows.get(&id)?;
-        let row = RowRef::new(kind.clone(), *index);
-        Some(match name {
-            Some(name) if self.names[&(kind.clone(), name.clone())] == 1 => {
-                row.with_key(name.clone())
+    /// Reserve all original names before assigning any suffixes. Use the final
+    /// native type (e.g. TapTransformer), since PowerSystems indexes by type
+    /// and name. UUID references do not depend on the spelling.
+    fn disambiguate(&mut self, components: &mut [Value], output: &mut TextEmission) {
+        let mut duplicates = Vec::new();
+        for (&id, (position, target)) in &mut self.rows {
+            let Some(name) = &target.key else { continue };
+            if self.names[&target.table][name] == 1 {
+                continue;
             }
-            _ => row,
-        })
+            let row = &components[*position];
+            let base = if let Some(number) = row["number"].as_i64() {
+                format!("{name} {number}")
+            } else if let Some(uid) = row["ext"][super::metadata::KEY]["uid"].as_str() {
+                format!("{name} {uid}")
+            } else {
+                format!("{name} {id}")
+            };
+            duplicates.push((base, *position, target));
+        }
+        // Two different name/UID splits can propose the same spelling.
+        // Resolve those ties independently of the input table order.
+        duplicates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.key.cmp(&b.2.key)));
+        for (base, position, target) in duplicates {
+            let kind = &target.table;
+            let used = self.names.get_mut(kind).expect("recorded name");
+            let name = target.key.as_mut().expect("duplicate name");
+            let mut unique = base.clone();
+            let mut attempt = 1;
+            while used.contains_key(&unique) {
+                attempt += 1;
+                unique = format!("{base} ({attempt})");
+            }
+            used.insert(unique.clone(), 1);
+            output.push(
+                &codes::EMIT_SIENNA.value_substituted,
+                format!(
+                    "PowerSystems {kind} row {} renamed duplicate {name:?} to {unique:?}",
+                    target.index
+                ),
+            );
+            components[position]["name"] = Value::String(unique.clone());
+            *name = unique;
+        }
+    }
+
+    fn row(&self, id: i64) -> Option<RowRef> {
+        self.rows.get(&id).map(|(_, row)| row.clone())
     }
 
     fn element_map(&self, net: &BalancedNetwork, written: &super::WrittenIds) -> ElementMapBuilder {
@@ -979,6 +1026,42 @@ impl Positions {
         }
         map
     }
+}
+
+/// An Arc has no writable name. Even unique bus names can yield the same
+/// "from -> to" if a bus name contains the separator.
+fn check_arc_names(components: &[Value]) -> Result<()> {
+    let buses: BTreeMap<_, _> = components
+        .iter()
+        .filter(|row| row["__metadata__"]["type"] == "ACBus")
+        .map(|row| {
+            (
+                row["internal"]["uuid"]["value"].as_str(),
+                row["name"].as_str(),
+            )
+        })
+        .collect();
+    let mut used = super::BTreeSet::new();
+    for arc in components
+        .iter()
+        .filter(|row| row["__metadata__"]["type"] == "Arc")
+    {
+        let bus = |end: &str| {
+            buses
+                .get(&arc[end]["value"].as_str())
+                .copied()
+                .flatten()
+                .ok_or_else(|| error("PowerSystems Arc references a missing bus name"))
+        };
+        let name = format!("{} -> {}", bus("from")?, bus("to")?);
+        if used.contains(&name) {
+            return Err(error(format!(
+                "PowerSystems Arc name {name:?} is ambiguous. Rename a bus containing '->'"
+            )));
+        }
+        used.insert(name);
+    }
+    Ok(())
 }
 
 // PowerSystems derives Arc names from endpoints, so parallel devices share one.
@@ -1096,27 +1179,123 @@ mod tests {
         assert_eq!(cost, original);
     }
 
-    /// Two buses that share a name are mapped by position alone: a key would
-    /// name two rows, and the writer does not rename them.
     #[test]
-    fn a_shared_name_is_not_a_key() {
+    fn duplicate_names_reserve_unique_names_and_key_the_written_rows() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case4par.m");
         let mut net = crate::format::test_parse::parse_file(path, None)
             .unwrap()
             .network;
-        for bus in net.buses_mut().iter_mut().take(2) {
-            bus.name = Some("twin".into());
+        for (bus, name) in
+            net.buses_mut()
+                .iter_mut()
+                .zip(["twin", "twin", "twin 10", "twin 10 (2)"])
+        {
+            bus.name = Some(name.into());
         }
-        let written = write(&net, None).unwrap();
-        let mut diagnostics = Vec::new();
-        let map = element_map::finish(written.element_map, &mut diagnostics)
+        for i in [0, 1, 2] {
+            net.branches_mut()[i].name = Some("twin".into());
+            net.branches_mut()[i].uid = Some(format!("link-{i}"));
+        }
+        for _ in 0..2 {
+            let written = write(&net, None).unwrap();
+            let doc: Value = serde_json::from_str(&written.text).unwrap();
+            let mut diagnostics = Vec::new();
+            let map = element_map::finish(written.element_map, &mut diagnostics)
+                .unwrap()
+                .unwrap();
+            let names: BTreeMap<_, _> = net
+                .buses()
+                .iter()
+                .zip(map.bus())
+                .map(|(bus, (_, row))| (bus.id.0, row.unwrap().key.as_deref().unwrap()))
+                .collect();
+            assert_eq!(
+                names,
+                BTreeMap::from([
+                    (10, "twin 10 (3)"),
+                    (20, "twin 20"),
+                    (30, "twin 10"),
+                    (40, "twin 10 (2)")
+                ])
+            );
+            let mut seen = super::super::BTreeSet::new();
+            for row in doc["data"]["components"].as_array().unwrap() {
+                if let Some(name) = row["name"].as_str() {
+                    assert!(seen.insert((type_name(row).unwrap(), name)));
+                }
+            }
+            // A transformer may still have the same name as a line.
+            assert_eq!(
+                map.branch().nth(2).unwrap().1.unwrap().key.as_deref(),
+                Some("twin")
+            );
+            for (uid, row) in map.branch().take(2) {
+                let row = row.unwrap();
+                assert_eq!(row.key.as_deref().unwrap(), format!("twin {uid}"));
+                assert!(seen.contains(&("Line", row.key.as_deref().unwrap())));
+            }
+            assert_eq!(
+                written
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.message().contains("renamed duplicate"))
+                    .count(),
+                4
+            );
+            net.buses_mut().reverse();
+            net.branches_mut().swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn competing_suffixes_do_not_depend_on_record_order() {
+        let mut rows = vec![
+            json!({"name":"A", "ext":{(super::super::metadata::KEY):{"uid":"B C"}}}),
+            json!({"name":"A", "ext":{(super::super::metadata::KEY):{"uid":"D"}}}),
+            json!({"name":"A B", "ext":{(super::super::metadata::KEY):{"uid":"C"}}}),
+            json!({"name":"A B", "ext":{(super::super::metadata::KEY):{"uid":"E"}}}),
+        ];
+        for _ in 0..2 {
+            let mut positions = Positions::default();
+            for (index, row) in rows.iter().enumerate() {
+                positions.record(i64::try_from(index).unwrap(), "Line", index, row);
+            }
+            let mut components = rows.clone();
+            positions.disambiguate(
+                &mut components,
+                &mut TextEmission::new(String::new(), Diagnostics::new()),
+            );
+            for row in components {
+                match row["ext"][super::super::metadata::KEY]["uid"]
+                    .as_str()
+                    .unwrap()
+                {
+                    "B C" => assert_eq!(row["name"], "A B C"),
+                    "C" => assert_eq!(row["name"], "A B C (2)"),
+                    _ => (),
+                }
+            }
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn ambiguous_derived_arc_names_are_refused() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case4par.m");
+        let mut net = crate::format::test_parse::parse_file(path, None)
             .unwrap()
-            .unwrap();
-        let keys: Vec<Option<&str>> = map
-            .bus()
-            .map(|(_, row)| row.unwrap().key.as_deref())
-            .collect();
-        assert_eq!(keys, [None, None, Some("30"), Some("40")]);
+            .network;
+        for names in [["A -> B", "C", "A", "B -> C"], ["A", "-> C", "A ->", "C"]] {
+            for (bus, name) in net.buses_mut().iter_mut().zip(names) {
+                bus.name = Some(name.into());
+            }
+            assert!(
+                write(&net, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ambiguous")
+            );
+        }
     }
 
     #[test]
