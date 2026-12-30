@@ -2240,7 +2240,8 @@ def _memory_from_source(source: Any, name: Optional[str]) -> tuple[bytes, str]:
 
 
 class _Readable(_Protocol):
-    def read(self) -> str | bytes | bytearray | memoryview: ...
+    def read(self) -> str | bytes | bytearray | memoryview:
+        pass
 
 
 @_guard

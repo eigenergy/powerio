@@ -535,21 +535,21 @@ def test_parse_infers_format_from_extension():
     assert case.source_format == "matpower"
 
 
-def test_convert_named_matpower_file_to_powersystems(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path_type", [str, Path])
+def test_convert_named_matpower_file_to_powersystems(tmp_path, monkeypatch, path_type):
     monkeypatch.chdir(tmp_path)
     path = Path("case3dup.m")
     path.write_bytes((TINY + "\nmpc.bus_name = { 'ALPHA'; 'SAME'; 'SAME' };\n").encode())
-    for source in [str(path), path]:
-        src = powerio.parse(source)
-        assert powerio.emit(src, "matpower").text.encode() == path.read_bytes()
-        output = path.with_suffix(".ps.json")
-        result = powerio.emit(src, "powersystems-json", output)
-        buses = result.id_map["bus"]
-        assert [buses[str(i)]["key"] for i in (1, 2, 3)] == ["ALPHA", "SAME 2", "SAME 3"]
-        renamed = [d.message for d in result.diagnostics if d.code == "EMIT.SIENNA.VALUE_SUBSTITUTED"]
-        assert len(renamed) == 2
-        assert all(any(name in message for message in renamed) for name in ("SAME 2", "SAME 3"))
-        assert powerio.parse(output).value.n_buses == 3
+    src = powerio.parse(path_type(path))
+    assert powerio.emit(src, "matpower").text.encode() == path.read_bytes()
+    output = path.with_suffix(".ps.json")
+    result = powerio.emit(src, "powersystems-json", output)
+    buses = result.id_map["bus"]
+    assert [buses[str(i)]["key"] for i in (1, 2, 3)] == ["ALPHA", "SAME 2", "SAME 3"]
+    renamed = [d.message for d in result.diagnostics if d.code == "EMIT.SIENNA.VALUE_SUBSTITUTED"]
+    assert len(renamed) == 2
+    assert all(any(name in message for message in renamed) for name in ("SAME 2", "SAME 3"))
+    assert powerio.parse(output).value.n_buses == 3
 
 
 def test_parse_is_the_only_public_grid_exchange_input_operation():
