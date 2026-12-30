@@ -2062,17 +2062,20 @@ impl BalancedNetwork {
     /// Callers that assemble a network by pushing records can call this once
     /// after construction. PowerIO parsers call it before returning a module.
     pub fn assign_missing_component_ids(&mut self) {
-        let mut used = self.component_ids_in_use();
+        // Parsed networks normally have all their IDs. Only copy the ID
+        // namespace into a collision set when we actually need a new ID.
+        let mut used = None;
         let mut next_suffix = HashMap::new();
         macro_rules! assign {
             ($table:ident, $table_mut:ident, $set_uid:expr, $stem:expr) => {
                 if self.$table().iter().any(|value| value.uid.is_none()) {
+                    let used = used.get_or_insert_with(|| self.component_ids_in_use());
                     let generated = assign_missing_ids(
                         self.$table_mut(),
                         |value| value.uid.as_deref(),
                         $set_uid,
                         $stem,
-                        &mut used,
+                        used,
                         &mut next_suffix,
                     );
                     std::sync::Arc::make_mut(&mut self.tables_mut().generated_uids)

@@ -1,6 +1,7 @@
 //! Exact data types for PowerIO IR. Runtime types do not derive this
 //! layout; the mapping in [`super::convert`] is the one bridge.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
@@ -219,14 +220,19 @@ fn bounded_parameters<'de, D: Deserializer<'de>>(
     )
 }
 
+// Writing can borrow a large retained document directly. Reads always own
+// the bounded map, independent of the input buffer.
+type Extensions<'a> = Cow<'a, BTreeMap<String, serde_json::Value>>;
+
 fn bounded_extensions<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+) -> Result<Extensions<'static>, D::Error> {
     bounded_btree_map(
         deserializer,
         "extension keys",
         limits::MAX_MODULE_EXTENSION_KEYS,
     )
+    .map(Cow::Owned)
 }
 
 fn bounded_diagnostic_spans<'de, D: Deserializer<'de>>(
@@ -1891,7 +1897,7 @@ pub struct HistoryEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields, remote = "Self")]
-pub struct StoredModule {
+pub struct StoredModule<'a> {
     #[cfg_attr(
         feature = "schema",
         schemars(extend("const" = crate::IR_SCHEMA_NAME))
@@ -1933,10 +1939,10 @@ pub struct StoredModule {
         deserialize_with = "bounded_extensions",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub extensions: BTreeMap<String, serde_json::Value>,
+    pub extensions: Extensions<'a>,
 }
 
-impl Serialize for StoredModule {
+impl Serialize for StoredModule<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         StoredModule::serialize(
             self,
@@ -1945,7 +1951,7 @@ impl Serialize for StoredModule {
     }
 }
 
-impl<'de> Deserialize<'de> for StoredModule {
+impl<'de> Deserialize<'de> for StoredModule<'_> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         StoredModule::deserialize(powerio_core::__implementation::nonfinite::NonFiniteDe(
             deserializer,
@@ -1989,7 +1995,7 @@ pub(super) struct StoredHeader {
 
 /// Structural validation of one decoded document: identities, digests,
 /// spans, pointers, relation rules, namespaced extensions, and value shapes.
-pub fn validate(module: &StoredModule) -> Result<(), String> {
+pub fn validate(module: &StoredModule<'_>) -> Result<(), String> {
     validate_value(&module.value)?;
     validate_records(
         &module.value,

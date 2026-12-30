@@ -47,7 +47,7 @@ fn with_component_ids(mut network: crate::BalancedNetwork) -> crate::BalancedNet
 ///
 /// # Errors
 /// A value whose stored form cannot be produced, or a serialization failure.
-pub fn emit_module(module: &PioModule<PioValue>) -> Result<String> {
+pub fn encode_module<T: Clone + Into<PioValue>>(module: &PioModule<T>) -> Result<StoredModule<'_>> {
     let stored = StoredModule {
         schema: crate::IR_SCHEMA_NAME.to_string(),
         version: dto::StoredVersion::Text(crate::IR_VERSION.to_owned()),
@@ -55,7 +55,7 @@ pub fn emit_module(module: &PioModule<PioValue>) -> Result<String> {
             name: module.producer().name().to_string(),
             version: module.producer().version().to_string(),
         },
-        value: encode_value(module.value())?,
+        value: encode_value(module.value().clone().into())?,
         sources: module.sources().iter().map(encode_source).collect(),
         source_map: module
             .source_map()
@@ -68,10 +68,28 @@ pub fn emit_module(module: &PioModule<PioValue>) -> Result<String> {
             .iter()
             .map(encode_history)
             .collect::<Result<_>>()?,
-        extensions: module.extensions().clone(),
+        extensions: std::borrow::Cow::Borrowed(module.extensions()),
     };
     dto::validate(&stored).map_err(invalid)?;
-    serde_json::to_string_pretty(&stored).map_err(|error| invalid(error.to_string()))
+    Ok(stored)
+}
+
+impl StoredModule<'_> {
+    pub(crate) fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| invalid(error.to_string()))
+    }
+
+    pub(crate) fn balanced_network(&self) -> Option<&crate::BalancedNetwork> {
+        match &self.value {
+            dto::StoredValue::BalancedNetwork(network) => Some(network),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+fn emit_module(module: &PioModule<PioValue>) -> Result<String> {
+    encode_module(module)?.to_json()
 }
 
 /// Decode one PowerIO IR document this build reads. Any other identity or
@@ -253,7 +271,7 @@ fn unsupported(
 
 // ---- value encoding ---------------------------------------------------------
 
-fn encode_value(value: &PioValue) -> Result<dto::StoredValue> {
+fn encode_value(value: PioValue) -> Result<dto::StoredValue> {
     Ok(match value {
         // A water network has no stored layout in this IR release; its
         // exchange format is EPANET `.inp` through `emit`.
@@ -264,90 +282,92 @@ fn encode_value(value: &PioValue) -> Result<dto::StoredValue> {
             ));
         }
         PioValue::BalancedNetwork(network) => {
-            dto::StoredValue::BalancedNetwork(Box::new(with_component_ids(network.clone())))
+            dto::StoredValue::BalancedNetwork(Box::new(with_component_ids(network)))
         }
         PioValue::MulticonductorNetwork(network) => {
-            dto::StoredValue::MulticonductorNetwork(Box::new(network.clone()))
+            dto::StoredValue::MulticonductorNetwork(Box::new(network))
         }
-        PioValue::GeoLayer(layer) => dto::StoredValue::GeoLayer(Box::new(layer.clone())),
-        PioValue::ContingencySet(set) => dto::StoredValue::ContingencySet(Box::new(set.clone())),
-        PioValue::SubsystemSet(set) => dto::StoredValue::SubsystemSet(Box::new(set.clone())),
-        PioValue::MonitoredSet(set) => dto::StoredValue::MonitoredSet(Box::new(set.clone())),
-        PioValue::BalancedOperatingPoint(point) => {
+        PioValue::GeoLayer(layer) => dto::StoredValue::GeoLayer(Box::new(layer)),
+        PioValue::ContingencySet(set) => dto::StoredValue::ContingencySet(Box::new(set)),
+        PioValue::SubsystemSet(set) => dto::StoredValue::SubsystemSet(Box::new(set)),
+        PioValue::MonitoredSet(set) => dto::StoredValue::MonitoredSet(Box::new(set)),
+        PioValue::BalancedOperatingPoint(ref point) => {
             dto::StoredValue::BalancedOperatingPoint(encode_balanced_point(point)?)
         }
-        PioValue::MulticonductorOperatingPoint(point) => {
+        PioValue::MulticonductorOperatingPoint(ref point) => {
             dto::StoredValue::MulticonductorOperatingPoint(encode_mc_point(point)?)
         }
-        PioValue::TimeSeries(series) => encode_time_series(series)?,
-        PioValue::ScenarioSet(set) => encode_scenario_set(set)?,
-        PioValue::DcPfInstance(instance) => {
+        PioValue::TimeSeries(ref series) => encode_time_series(series)?,
+        PioValue::ScenarioSet(ref set) => encode_scenario_set(set)?,
+        PioValue::DcPfInstance(ref instance) => {
             dto::StoredValue::DcPfInstance(encode_dc_pf_instance(instance)?)
         }
-        PioValue::AcPfInstance(instance) => {
+        PioValue::AcPfInstance(ref instance) => {
             dto::StoredValue::AcPfInstance(encode_ac_pf_instance(instance)?)
         }
-        PioValue::DcOpfInstance(instance) => {
+        PioValue::DcOpfInstance(ref instance) => {
             dto::StoredValue::DcOpfInstance(encode_dc_opf_instance(instance)?)
         }
-        PioValue::AcOpfInstance(instance) => {
+        PioValue::AcOpfInstance(ref instance) => {
             dto::StoredValue::AcOpfInstance(encode_ac_opf_instance(instance)?)
         }
-        PioValue::AcOtsInstance(instance) => {
+        PioValue::AcOtsInstance(ref instance) => {
             dto::StoredValue::AcOtsInstance(Box::new(encode_ac_ots_instance(instance)?))
         }
-        PioValue::McAcPfInstance(instance) => {
+        PioValue::McAcPfInstance(ref instance) => {
             dto::StoredValue::McAcPfInstance(encode_mc_ac_pf_instance(instance)?)
         }
-        PioValue::McAcOpfInstance(instance) => {
+        PioValue::McAcOpfInstance(ref instance) => {
             dto::StoredValue::McAcOpfInstance(encode_mc_ac_opf_instance(instance)?)
         }
-        PioValue::McSequentialSimulation(sim) => dto::StoredValue::McSequentialSimulation(
+        PioValue::McSequentialSimulation(ref sim) => dto::StoredValue::McSequentialSimulation(
             Box::new(encode_mc_sequential_simulation(sim)?),
         ),
-        PioValue::LinDist3FlowPfInstance(instance) => {
+        PioValue::LinDist3FlowPfInstance(ref instance) => {
             dto::StoredValue::LinDist3FlowPfInstance(encode_lindist3flow_pf_instance(instance)?)
         }
-        PioValue::LinDist3FlowOpfInstance(instance) => {
+        PioValue::LinDist3FlowOpfInstance(ref instance) => {
             dto::StoredValue::LinDist3FlowOpfInstance(encode_lindist3flow_opf_instance(instance)?)
         }
-        PioValue::AcScucInstance(instance) => {
+        PioValue::AcScucInstance(ref instance) => {
             dto::StoredValue::AcScucInstance(dto::AcScucInstance {
                 network: Box::new(with_component_ids(instance.network().clone())),
                 inputs: Box::new(instance.inputs().clone()),
             })
         }
-        PioValue::DcPfSolution(solution) => {
+        PioValue::DcPfSolution(ref solution) => {
             dto::StoredValue::DcPfSolution(Box::new(encode_dc_pf_solution(solution)?))
         }
-        PioValue::AcPfSolution(solution) => {
+        PioValue::AcPfSolution(ref solution) => {
             dto::StoredValue::AcPfSolution(Box::new(encode_ac_pf_solution(solution)?))
         }
-        PioValue::DcOpfSolution(solution) => {
+        PioValue::DcOpfSolution(ref solution) => {
             dto::StoredValue::DcOpfSolution(Box::new(encode_dc_opf_solution(solution)?))
         }
-        PioValue::AcOpfSolution(solution) => {
+        PioValue::AcOpfSolution(ref solution) => {
             dto::StoredValue::AcOpfSolution(Box::new(encode_ac_opf_solution(solution)?))
         }
-        PioValue::AcOtsSolution(solution) => {
+        PioValue::AcOtsSolution(ref solution) => {
             dto::StoredValue::AcOtsSolution(Box::new(encode_ac_ots_solution(solution)?))
         }
-        PioValue::SocwrOpfSolution(solution) => {
+        PioValue::SocwrOpfSolution(ref solution) => {
             dto::StoredValue::SocwrOpfSolution(Box::new(encode_socwr_opf_solution(solution)?))
         }
-        PioValue::McAcPfSolution(solution) => {
+        PioValue::McAcPfSolution(ref solution) => {
             dto::StoredValue::McAcPfSolution(Box::new(encode_mc_ac_pf_solution(solution)?))
         }
-        PioValue::McAcOpfSolution(solution) => {
+        PioValue::McAcOpfSolution(ref solution) => {
             dto::StoredValue::McAcOpfSolution(Box::new(encode_mc_ac_opf_solution(solution)?))
         }
-        PioValue::LinDist3FlowPfSolution(solution) => dto::StoredValue::LinDist3FlowPfSolution(
+        PioValue::LinDist3FlowPfSolution(ref solution) => dto::StoredValue::LinDist3FlowPfSolution(
             Box::new(encode_lindist3flow_pf_solution(solution)?),
         ),
-        PioValue::LinDist3FlowOpfSolution(solution) => dto::StoredValue::LinDist3FlowOpfSolution(
-            Box::new(encode_lindist3flow_opf_solution(solution)?),
-        ),
-        PioValue::AcScucSolution(solution) => {
+        PioValue::LinDist3FlowOpfSolution(ref solution) => {
+            dto::StoredValue::LinDist3FlowOpfSolution(Box::new(encode_lindist3flow_opf_solution(
+                solution,
+            )?))
+        }
+        PioValue::AcScucSolution(ref solution) => {
             dto::StoredValue::AcScucSolution(Box::new(encode_ac_scuc_solution(solution)))
         }
     })
@@ -2317,7 +2337,7 @@ fn validate_decoded_networks(value: &PioValue) -> Result<()> {
     }
 }
 
-fn decode_stored(stored: StoredModule) -> Result<PioModule<PioValue>> {
+fn decode_stored(stored: StoredModule<'_>) -> Result<PioModule<PioValue>> {
     let value = decode_value(stored.value)?;
     validate_decoded_networks(&value)?;
     let mut module = PioModule::new(value).with_producer(
@@ -2344,7 +2364,7 @@ fn decode_stored(stored: StoredModule) -> Result<PioModule<PioValue>> {
             .add_history_entry(decode_history(entry)?)
             .map_err(|error| invalid(error.to_string()))?;
     }
-    for (key, value) in stored.extensions {
+    for (key, value) in stored.extensions.into_owned() {
         module
             .insert_extension(key, value)
             .map_err(|error| invalid(error.to_string()))?;

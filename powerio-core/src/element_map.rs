@@ -311,6 +311,24 @@ impl ElementMapBuilder {
         }
     }
 
+    /// Map each element to its own table position in PowerIO IR. Distinct
+    /// tables and enumeration guarantee unique rows without a second copy
+    /// of every table name in the collision index. Still check duplicate UIDs.
+    pub fn finish_identity(mut self) -> Result<(Option<ElementMap>, Vec<Diagnostic>), Error> {
+        for (slots, table, flip) in [
+            (&mut self.bus, "buses", None),
+            (&mut self.branch, "branches", Some(false)),
+            (&mut self.generator, "generators", None),
+        ] {
+            for (index, (_, slot)) in slots.iter_mut().enumerate() {
+                let mut row = RowRef::new(table, index);
+                row.flip = flip;
+                *slot = Some(row);
+            }
+        }
+        self.finish()
+    }
+
     /// Check the recorded rows and build the map.
     ///
     /// Returns the map and one warning per element the writer wrote no row
@@ -329,7 +347,7 @@ impl ElementMapBuilder {
             ));
         }
         for kind in [Kind::Bus, Kind::Branch, Kind::Generator] {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(self.slots(kind).len());
             if let Some((uid, _)) = self
                 .slots(kind)
                 .iter()
