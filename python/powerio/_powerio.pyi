@@ -6,6 +6,7 @@ matrix methods return COO triplets as plain Python lists; the pure-Python
 ``powerio.BalancedNetwork`` wrapper turns them into scipy/networkx objects.
 """
 
+from os import PathLike
 from typing import Any, Dict, List, Literal, Optional, Tuple, final, overload
 
 __version__: str
@@ -16,6 +17,7 @@ __all__ = [
     "ActivePower",
     "ApparentPower",
     "CalculationUpdate",
+    "CimProfiles",
     "ComponentId",
     "Diagnostic",
     "NetworkUpdate",
@@ -397,6 +399,17 @@ class Diagnostic:
     def details(self) -> Optional[dict[str, Any]]: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
+
+@final
+class CimProfiles:
+    @staticmethod
+    def read(directory: str | PathLike[str]) -> CimProfiles: ...
+    def __len__(self) -> int: ...
+    def count_type(self, name: str) -> int: ...
+    def count_property(self, name: str) -> int: ...
+    def ids(self, name: str) -> list[str]: ...
+    def values(self, identifier: str, property: str) -> list[str]: ...
+    def write(self, directory: str | PathLike[str]) -> None: ...
 
 @final
 class ComponentId:

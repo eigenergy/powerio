@@ -41,6 +41,7 @@ __all__ = [
     "BalancedNetwork",
     "BusMerge",
     "CalculationUpdate",
+    "CimProfiles",
     "Collection",
     "CollectionResult",
     "ComponentId",
@@ -161,6 +162,7 @@ class PowerIODataError(PowerIOError):
 from ._powerio import ActivePower as ActivePower
 from ._powerio import ApparentPower as ApparentPower
 from ._powerio import CalculationUpdate as CalculationUpdate
+from ._powerio import CimProfiles as CimProfiles
 from ._powerio import ComponentId as ComponentId
 from ._powerio import Diagnostic as Diagnostic
 from ._powerio import NetworkUpdate as NetworkUpdate

@@ -469,6 +469,44 @@ resulting `VoltageLevel` fields instead of recreating the individual
 so the balanced calculation view uses 100 MVA as its internal normalization and
 does not report a missing source value.
 
+#### Querying source profiles
+
+Use `powerio.CimProfiles` in Python or `powerio_tx::format::CimProfiles`
+in Rust when you need the individual CIM statements. For example, the number
+of consumers reporting active power in SSH can differ from the number of
+loads in the converted electrical network.
+
+```python
+import powerio
+
+profiles = powerio.CimProfiles.read("input-profiles")
+print(profiles.count_property("EnergyConsumer.p"))
+for machine in profiles.ids("SynchronousMachine"):
+    print(machine, profiles.values(machine, "IdentifiedObject.name"))
+profiles.write("new-directory")
+```
+
+This read-only view joins descriptions by identifier across all XML files
+and includes model headers. `ids` gives normalized identifiers in first
+appearance order. Pass those identifiers to `values` to retrieve decoded
+literals and original resource strings in file and document order.
+`count_type` counts distinct subjects explicitly described with that class.
+`count_property` counts distinct subjects with the named property across
+classes. Use unprefixed names for CIM and retain `md:`, `eu:` and `entsoe:`
+for other namespaces.
+
+Supply a directory of unpacked, flat UTF-8 XML files with the standard
+namespace prefixes and a single CIM version. Objects have one double-quoted
+`rdf:ID` or `rdf:about` attribute. Properties contain text or a self-closing
+`rdf:resource` reference. Unsupported forms such as nested elements, CDATA,
+comments and local namespace changes raise an error. The view does no schema
+validation or electrical conversion. Use `powerio.parse` with `format="cgmes"`
+for the electrical model, ZIP inputs and broader XML syntax.
+
+Writing requires a new directory. The writer regenerates XML from the
+statements, keeping the profile files, identifiers and CIM version. Whitespace,
+namespace declarations and escaping can change.
+
 ### PSS/E
 
 PowerIO reads RAW revisions 32 through 35 and RAWX revision 35, and RAW and

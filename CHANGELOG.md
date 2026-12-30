@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rust and Python users can query source properties across unpacked CIM
+  profiles and write them back with the read-only `CimProfiles` view (#848).
 - CGMES reads and fresh exports run faster on flat XML. The electrical
   converter still accepts the broader CGMES syntax (#848, #1137).
 

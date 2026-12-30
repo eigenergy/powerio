@@ -76,6 +76,7 @@ mod ucte;
 mod xiidm;
 mod xml;
 
+pub use cgmes::CimProfiles;
 pub use powerworld::{PwdDisplay, PwdSubstation};
 
 #[doc(hidden)]
