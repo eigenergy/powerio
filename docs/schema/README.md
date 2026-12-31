@@ -56,6 +56,16 @@ exact bytes, archive path, and `$id`.
 | `pio-ir/2/0.11.7/schema.json` | v0.11.7 | `pio-ir`, version `2` | yes |
 | `pio-ir/2/0.11.8/schema.json` | v0.11.8 | `pio-ir`, version `2` | yes |
 | `pio-ir/0.12.0/schema.json` | v0.12.0 | `pio-ir`, version `"0.12.0"` | yes |
+| `pio-ir/0.12.1/schema.json` | v0.12.1 | `pio-ir`, version `"0.12.1"` | yes |
+| `pio-ir/0.12.2/schema.json` | v0.12.2 | `pio-ir`, version `"0.12.2"` | yes |
+| `pio-ir/0.12.3/schema.json` | v0.12.3 | `pio-ir`, version `"0.12.3"` | yes |
+| `pio-ir/0.12.4/schema.json` | v0.12.4 | `pio-ir`, version `"0.12.4"` | yes |
+| `pio-ir/0.12.5/schema.json` | v0.12.5 | `pio-ir`, version `"0.12.5"` | yes |
+| `pio-ir/0.12.6/schema.json` | v0.12.6 | `pio-ir`, version `"0.12.6"` | yes |
+| `pio-ir/0.12.7/schema.json` | v0.12.7 | `pio-ir`, version `"0.12.7"` | yes |
+| `pio-ir/0.12.8/schema.json` | v0.12.8 | `pio-ir`, version `"0.12.8"` | yes |
+| `pio-ir/0.12.9/schema.json` | v0.12.9 | `pio-ir`, version `"0.12.9"` | yes |
+| `pio-ir/0.12.10/schema.json` | v0.12.10 | `pio-ir`, version `"0.12.10"` | yes |
 
 The 0.1 and 0.2 entries preserve the snapshots shipped in v0.9.0. Their
 schema definitions evolved before the archive was frozen. For the first
@@ -158,6 +168,9 @@ normalized networks. The layout and accepted versions stay unchanged.
 IR 0.12.9 updates the schema identifier and document version. The field
 layout is unchanged from 0.12.8.
 
+IR 0.12.10 keeps the 0.12.9 field layout. The writer uses compact JSON.
+Readers still accept indented documents.
+
 ## Regenerating the current schema
 
 ```text
@@ -165,7 +178,7 @@ cargo run -p powerio --example generate_schemas --features schema -- docs/schema
 ```
 
 The generator writes the path named by `powerio::IR_SCHEMA_ID`,
-`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.9/schema.json`. It
+`pio-ir/<IR_VERSION>/schema.json`, currently `pio-ir/0.12.10/schema.json`. It
 leaves every other file untouched.
 
 `IR_VERSION` runs ahead of the workspace version between releases, and a
