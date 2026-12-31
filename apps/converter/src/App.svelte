@@ -576,7 +576,7 @@
           </div>
           <div class="job-list">
             {#each view.jobs as job (job.id)}
-              {@const result = status(job)}
+              {const result = $derived(status(job))}
               <article
                 class={["job", `job-${result.tone}`]}
                 aria-label={job.name}

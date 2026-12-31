@@ -75,7 +75,7 @@ export async function unpack(entry: BrowserFile, cancelled: () => boolean = () =
       files.push(member);
     }
     const checkCancelled = () => { if (cancelled()) throw new Error('Archive acquisition cancelled.'); };
-    // zip.js 2.14 attaches getData to directories as well, although its type
+    // zip.js attaches getData to directories as well, although its type
     // declarations expose it only on FileEntry. Verify their headers and EOF.
     for (const member of directories) {
       checkCancelled();

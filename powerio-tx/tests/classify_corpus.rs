@@ -126,6 +126,8 @@ const EXPECTED: &[(&str, &str, Option<&str>)] = &[
     // PowerIO IR documents a published release wrote.
     ("pio-ir/0.11.6/hvdc-ac-pf-instance.pio.json", "module", None),
     ("pio-ir/0.11.6/hvdc-dc-pf-instance.pio.json", "module", None),
+    ("pio-ir/0.12.9/powersystems.pio.json", "module", None),
+    ("pio-ir/0.12.9/sienna.pio.json", "module", None),
     (
         "opfdataset/example_0.json",
         "transmission",

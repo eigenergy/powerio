@@ -41,27 +41,11 @@ fn bus_number(bus: &Value) -> usize {
 fn read(written: &Written, kind: Kind, row: &RowRef) -> ReadBack {
     let document: Value = serde_json::from_str(written.text()).unwrap();
     let record = component(&document, &row.table, row.index);
-    let name = record["name"].as_str();
-    if let Some(key) = &row.key {
-        assert_eq!(Some(key.as_str()), name, "{} row {}", row.table, row.index);
-    } else {
-        // The writer leaves a row unkeyed only when another component of its
-        // type carries the same name.
-        let name = name.expect("an unkeyed component still has a name");
-        let same_name = document["data"]["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|other| other["__metadata__"]["type"] == row.table.as_str())
-            .filter(|other| other["name"] == name)
-            .count();
-        assert!(
-            same_name > 1,
-            "{} row {} is unkeyed but its name `{name}` is unique",
-            row.table,
-            row.index
-        );
-    }
+    let key = row
+        .key
+        .as_deref()
+        .expect("every mapped component has a name");
+    assert_eq!(record["name"], key, "{} row {}", row.table, row.index);
     match kind {
         Kind::Bus => {
             assert_eq!(row.table, "ACBus");

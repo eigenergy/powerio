@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os as _os
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -20,6 +21,7 @@ from typing import (
     Union,
     overload,
 )
+from typing import Protocol as _Protocol
 
 from ._sincal import SincalBalancedReadOptions as SincalBalancedReadOptions
 
@@ -1189,6 +1191,10 @@ class AcOtsInstance(_BalancedCalculation):
     def options(self) -> AcOtsOptions: ...
     @property
     def branches(self) -> List[AcOtsBranch]: ...
+    @property
+    def branch_order(self) -> List[str]: ...
+    @property
+    def initial_closed(self) -> List[bool]: ...
     def validate_topology(self, closed: Sequence[bool]) -> float: ...
     def fix_topology(
         self, closed: Sequence[bool]
@@ -1262,6 +1268,8 @@ class AcOpfSolution(_BalancedCalculation, _CalculationSolution):
 class AcOtsSolution(_BalancedCalculation, _CalculationSolution):
     @property
     def instance(self) -> AcOtsInstance: ...
+    @property
+    def ac_solution(self) -> AcOpfSolution: ...
     @classmethod
     def from_ac_opf_solution(
         cls,
@@ -1385,8 +1393,13 @@ def apply_bus_load_active_power(
     allocation: Literal["equal", "proportional_to_current_active_power"] = ...,
 ) -> UpdateReport: ...
 
+class _Readable(_Protocol):
+    def read(self) -> str | bytes | bytearray | memoryview: ...
+
+
 def parse(
-    source: Any, *, format: Optional[Format] = ..., name: Optional[str] = ...,
+    source: str | _os.PathLike[str] | bytes | bytearray | memoryview | _Readable,
+    *, format: Optional[Format] = ..., name: Optional[str] = ...,
     sincal_multiconductor: Optional[dist.SincalReadOptions] = ...,
     sincal_balanced: Optional[SincalBalancedReadOptions] = ...,
     acquisition_root: Optional[Any] = ...,

@@ -2326,7 +2326,7 @@ fn write_psse_rev_inner(
     if !modern {
         warn_psse_extra_branch_ratings_dropped(net, &mut warnings);
     }
-    // This writer replays device ids, every `psse_*` key its reader retained,
+    // This writer replays device ids, PSS/E fields other than the unresolved terminal,
     // and the three winding status and rating sets (STAT and RATE4-RATE12; the
     // revision 33 loss is reported above); a foreign format's keys (LoadID,
     // pslf_circuit, ...) have no record column and drop, declared once (#330).
@@ -2336,7 +2336,7 @@ fn write_psse_rev_inner(
         net,
         |key| {
             key == "id"
-                || key.starts_with("psse_")
+                || (key.starts_with("psse_") && key != OPEN_TERMINAL)
                 || key == IMPEDANCE_CORRECTION_EXTRA
                 || key == IMPEDANCE_CORRECTION_NOMINAL_EXTRA
                 || key == IMPEDANCE_CORRECTION_APPLIED_EXTRA
@@ -4091,7 +4091,11 @@ fn parse_psse_source_inner(
         apply_pending_regulating_nodes(&mut net, &regulating_nodes, warnings);
     }
     drop_stale_control_pointers(&mut net, warnings);
-    net.check_references(FMT)?;
+    // RAWX still needs the original row order for its terminal tables.
+    if !defer_regulating_nodes {
+        project_open_terminals(&mut net, warnings)?;
+        net.check_references(FMT)?;
+    }
     Ok(net)
 }
 
@@ -6448,6 +6452,38 @@ fn read_transformer_3w(
         );
         (true, [true; 3])
     });
+    let mut unresolved = None;
+    for (index, &bus) in buses.iter().enumerate() {
+        if bus_base_kv.contains_key(&bus) {
+            continue;
+        }
+        if windings_in_service[index]
+            || bus.0 == 0
+            || bus > BusId::MAX
+            || num_at(l1, 11, 1.0)?.fract() != 0.0
+        {
+            return Err(Error::FormatRead {
+                format: FMT,
+                message: format!("3-winding transformer references unknown bus {bus}"),
+            });
+        }
+        // Do not substitute a per-unit ratio for a tap whose voltage base
+        // is unknowable, even on a terminal we are about to omit.
+        let pair = [1, 2, 0][index];
+        if cw != 1
+            || !(1..=3).contains(&cz)
+            || !num_at(l1, 6, 1.0)?.eq(&1.0)
+            || (cz != 1 && num_at(l2, 3 * pair + 2, system_base)? <= 0.0)
+        {
+            return Err(Error::FormatRead {
+                format: FMT,
+                message: format!(
+                    "PSS/E transformer {label} with missing open bus {bus} needs CW=1, CZ=1 to 3 with a valid pair base and CM=1 for a two-terminal equivalent"
+                ),
+            });
+        }
+        unresolved = Some(serde_json::json!({"bus": bus.0, "winding": index + 1, "stat": stat}));
+    }
     let z = {
         let mut imp = |off: usize, pair: &str| -> Result<Impedance> {
             let sbase = num_at(l2, off + 2, system_base)?;
@@ -6554,6 +6590,20 @@ fn read_transformer_3w(
         uid: None,
         extras,
     };
+    if let Some(terminal) = unresolved {
+        if transformer.windings.iter().any(|w| w.control.is_some())
+            || (1..=3)
+                .any(|i| extra_i64(&transformer.extras, &format!("psse_tab{i}")).unwrap_or(0) != 0)
+        {
+            return Err(Error::FormatRead {
+                format: FMT,
+                message: format!(
+                    "PSS/E transformer {label} with a missing open bus cannot project winding controls or impedance corrections"
+                ),
+            });
+        }
+        transformer.extras.insert(OPEN_TERMINAL.into(), terminal);
+    }
     transformer.set_winding_in_service(windings_in_service);
     let ratings = |line| read_extra_branch_ratings(line, 3, raw_rev >= 34);
     transformer.store_winding_rating_sets(&[ratings(l3)?, ratings(l4)?, ratings(l5)?]);
@@ -6588,6 +6638,123 @@ fn three_winding_stat(transformer: &Transformer3W) -> Option<i64> {
         [false, true, true] => Some(4),
         _ => None,
     }
+}
+
+const OPEN_TERMINAL: &str = "psse_open_terminal";
+
+/// Keep the unresolved endpoint as provenance only. Do this after resolving
+/// source-row references but before any consumer sees or indexes the network.
+pub(super) fn project_open_terminals(
+    net: &mut BalancedNetwork,
+    warnings: &mut Diagnostics,
+) -> Result<()> {
+    if !net
+        .transformers_3w()
+        .iter()
+        .any(|t| t.extras.contains_key(OPEN_TERMINAL))
+    {
+        return Ok(());
+    }
+    // Give projections the same three-bus identity whether or not the
+    // source had detailed terminal or generator metadata to resolve.
+    net.assign_missing_component_ids();
+    let mut projected = Vec::new();
+    for t in net
+        .transformers_3w()
+        .iter()
+        .filter(|t| t.extras.contains_key(OPEN_TERMINAL))
+    {
+        if net.detailed_connectivity().as_ref().is_some_and(|detail| {
+            detail.terminals.iter().any(|terminal| {
+                terminal.equipment.component_type() == "transformer"
+                    && Some(terminal.equipment.local_id()) == t.uid.as_deref()
+            })
+        }) {
+            return Err(Error::FormatRead {
+                format: FMT,
+                message:
+                    "cannot project a missing three-winding bus with detailed transformer terminals"
+                        .into(),
+            });
+        }
+        projected.push(open_terminal_branch(t, warnings)?);
+    }
+    net.transformers_3w_mut()
+        .retain(|t| !t.extras.contains_key(OPEN_TERMINAL));
+    net.branches_mut().extend(projected);
+    Ok(())
+}
+
+/// The two live star legs sum to the stated pair impedance. Referring
+/// through the second live tap gives the same pi model as read_transformer,
+/// even when one star leg has zero impedance.
+fn open_terminal_branch(t: &Transformer3W, warnings: &mut Diagnostics) -> Result<Branch> {
+    let (first, second, pair, open) = match t.winding_in_service() {
+        [true, false, true] => (0, 2, 2, 1),
+        [true, true, false] => (0, 1, 0, 2),
+        [false, true, true] => (1, 2, 1, 0),
+        _ => unreachable!("only STAT 2, 3 and 4 mark an open terminal"),
+    };
+    let (a, b) = (&t.windings[first], &t.windings[second]);
+    let z = t.z[pair];
+    let tap = a.tap / b.tap;
+    let referral = tap * tap;
+    let (mag_g, mag_b) = if first == 0 {
+        (t.mag_g * referral, t.mag_b * referral)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut branch = Branch::new(a.bus, b.bus, z.r * b.tap * b.tap, z.x * b.tap * b.tap);
+    branch.tap = tap;
+    branch.shift = a.shift - b.shift;
+    if a.bus == b.bus
+        || a.tap <= 0.0
+        || b.tap <= 0.0
+        || tap < crate::dc::MIN_DIVISIBLE_MAGNITUDE
+        || !matches!(branch.calc_series_admittance(0), Ok(Some(_)))
+        || ![referral, branch.shift, mag_g, mag_b]
+            .into_iter()
+            .all(f64::is_finite)
+    {
+        return Err(Error::FormatRead {
+            format: FMT,
+            message: format!(
+                "cannot form a finite two-terminal equivalent for transformer {}-{}",
+                a.bus, b.bus
+            ),
+        });
+    }
+    branch.name.clone_from(&t.name);
+    branch.uid.clone_from(&t.uid);
+    branch.b = mag_b;
+    branch.charging = Some(BranchCharging::new(mag_g, mag_b, 0.0, 0.0));
+    branch.rate_a = a.rate_a.min(b.rate_a);
+    branch.rate_b = a.rate_b.min(b.rate_b);
+    branch.rate_c = a.rate_c.min(b.rate_c);
+    let mut limits = BTreeMap::new();
+    for rating in t
+        .winding_rating_sets(first)
+        .into_iter()
+        .chain(t.winding_rating_sets(second))
+    {
+        let limit = limits.entry(rating.name).or_insert(f64::INFINITY);
+        *limit = limit.min(rating.rate_mva);
+    }
+    branch.rating_sets = limits
+        .into_iter()
+        .map(|(name, rate)| BranchRatingSet::new(name, rate))
+        .collect();
+    let mut extras = Extras::new();
+    if let Some(id) = t.extras.get("id") {
+        extras.insert("id".into(), id.clone());
+    }
+    extras.insert(OPEN_TERMINAL.into(), t.extras[OPEN_TERMINAL].clone());
+    branch.extras = referral_extras(extras, (mag_g, mag_b), referral, b.tap);
+    warnings.push(&codes::READ_PSSE_VALUE_SUBSTITUTED, format!(
+        "PSS/E three-winding transformer STAT {} opens winding {} at undeclared bus {}. Projected to a two-winding transformer {}-{} with the tighter live ratings. Only source replay keeps the original record.",
+        t.extras[OPEN_TERMINAL]["stat"], open + 1, t.windings[open].bus, a.bus, b.bus
+    ));
+    Ok(branch)
 }
 
 /// The transformer winding an impedance correction table applies to.

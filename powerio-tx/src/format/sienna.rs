@@ -24,6 +24,7 @@ mod merge;
 mod metadata;
 pub(super) mod powersystems;
 mod powersystems_three_winding;
+pub(super) mod retention;
 mod shunts;
 mod three_winding;
 const BASE: f64 = 100.0;
@@ -1974,7 +1975,10 @@ mod tests {
         doc["components"]["OnlineReserve"] = json!([{"id":13,"name":"reserve"}]);
         let mut net = decode(&doc);
         net.generators_mut()[0].pg = 30.0;
+        let full = write(&net, 4, Some(&doc)).unwrap();
+        retention::sienna(&mut doc);
         let output = write(&net, 4, Some(&doc)).unwrap();
+        assert_eq!(output.text, full.text);
         let written: Value = serde_json::from_str(&output.text).unwrap();
         assert_eq!(
             written["components"]["ThermalStandard"][0]["operation_cost"],

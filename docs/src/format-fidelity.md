@@ -543,9 +543,27 @@ records, and series FACTS devices, remain only in byte exact same
 format emission and produce counted diagnostics. Unknown RAWX tables and
 `caseid` fields get the same retained source diagnostic, and fresh output
 diagnoses detailed records and fields that RAWX cannot carry. Three winding
-transformers are kept as typed records, and the indexed view lowers each one as
-a star into \\(Y_{\mathrm{bus}}\\)/connectivity; two terminal DC lines map to
-the neutral HVDC model. VSC DC lines (RAW section and RAWX `vscdc` table) map
+transformers with declared endpoints stay typed. The indexed view lowers
+each one to a star for admittance and connectivity calculations.
+
+When `STAT` opens a single winding (2 opens J, 3 opens K, 4 opens I) and
+that bus is undeclared, PowerIO can read the two live windings as one
+transformer branch. It uses their pair impedance referred through the
+second live tap, the tap ratio, the phase difference and the lower rating
+for each limit. Magnetizing admittance stays at I when I is live.
+`READ.PSSE.VALUE_SUBSTITUTED` reports the projection. The branch retains
+the original bus number, winding number and status in
+`extras["psse_open_terminal"]`. PowerIO IR stores that branch. Fresh RAW
+and RAWX writes emit a two-winding transformer. Use unchanged source replay
+to recover the original record.
+
+This projection requires `CW=1`, `CM=1`, supported impedance data, two
+distinct live buses and usable taps. PowerIO refuses missing live buses,
+missing buses on fully disabled transformers, winding controls, correction
+tables and detailed terminal links on an unresolved transformer. It never
+guesses a missing bus voltage base.
+
+Two-terminal DC lines map to the neutral HVDC model. VSC DC lines (RAW section and RAWX `vscdc` table) map
 to it too: the MW-controlling converter (`TYPE 2`) states the schedule, the DC
 voltage-controlling converter (`TYPE 1`) takes the remainder after both
 converters' `ALOSS`/`BLOSS`/`MINLOSS` losses and the `RDC` drop, a fixed power

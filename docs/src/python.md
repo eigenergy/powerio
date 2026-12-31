@@ -24,31 +24,31 @@ does not import any of those optional packages.
 
 ## Parse one source
 
-`powerio.parse` accepts a path, a file object, or a bytes-like object. A `str`
-is always a path, so wrap raw text in `io.StringIO`. There is no Python
-`Source` class, because a path, file object, or bytes-like value already says
-where the bytes come from and the interpreter owns them; `parse` takes it
-directly. Rust and C build a `Source` because they need that ownership made
-explicit, as [Rust, Python, Julia, and C](languages.md) explains.
+Pass a filename or a `pathlib.Path` directly. For this example, download
+[case9.m](https://github.com/eigenergy/powerio/blob/main/tests/data/case9.m). PowerIO opens the file, uses its
+name and contents to detect the format, and retains the source for exact
+replay. Pass a destination to `emit` to write the result to disk.
+
+```python
+import powerio
+
+src = powerio.parse("case9.m")
+result = powerio.emit(src, "powersystems-json", "case9.ps.json")
+print(result.id_map["bus"])
+```
+
+Use `format` to override detection. If you already have bytes, pass them
+directly. An open file supplies its own name when available. For an anonymous
+buffer, `name` gives detection and diagnostics a filename. Memory inputs never
+read companion files from disk. A string always names a path, so wrap raw
+text in `io.StringIO`.
 
 ```python
 from io import StringIO
-from pathlib import Path
-import powerio
 
-case = powerio.parse(Path("case9.m"))
-case_from_text = powerio.parse(
-    StringIO(matpower_text), format="matpower", name="case9.m"
-)
-case_from_binary = powerio.parse(
-    pwb_bytes, format="pwb", name="case.pwb"
-)
+case_from_bytes = powerio.parse(matpower_bytes, name="case9.m")
+case_from_text = powerio.parse(StringIO(matpower_text), format="matpower")
 ```
-
-`format` is optional when the source name and content identify the format.
-`name` applies only to memory and file object sources, where it supplies a
-source name for diagnostics and format detection. There is no separate
-`parse_file`, `parse_text`, or `parse_bytes` API.
 
 ## Parse a GO Challenge 3 solution
 

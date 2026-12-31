@@ -845,17 +845,16 @@ fn read_source(
         }
         TargetFormat::SurgeJson => surge::parse_surge_source(text, name_hint, warnings),
         TargetFormat::SiennaJson { .. } | TargetFormat::PowerSystemsJson => {
-            let document = serde_json::from_str(text).map_err(|e| sienna::error(e.to_string()))?;
+            let mut document =
+                serde_json::from_str(text).map_err(|e| sienna::error(e.to_string()))?;
             let (network, namespace) = if let TargetFormat::SiennaJson { version } = fmt {
-                (
-                    sienna::read(&document, name_hint, version, warnings)?,
-                    sienna::EXTENSION,
-                )
+                let network = sienna::read(&document, name_hint, version, warnings)?;
+                sienna::retention::sienna(&mut document);
+                (network, sienna::EXTENSION)
             } else {
-                (
-                    sienna::powersystems::read(&document, name_hint, warnings)?,
-                    sienna::powersystems::EXTENSION,
-                )
+                let network = sienna::powersystems::read(&document, name_hint, warnings)?;
+                sienna::retention::powersystems(&mut document);
+                (network, sienna::powersystems::EXTENSION)
             };
             extension = Some((namespace, document));
             Ok(network)
