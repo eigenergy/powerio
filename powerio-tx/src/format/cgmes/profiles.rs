@@ -125,18 +125,15 @@ impl Section {
         hash: &RandomState,
         (name, ns, xml): Job<'_>,
     ) -> Result<(Self, Vec<Part>)> {
-        if xml.len() > u32::MAX as usize {
-            return Err(format_error(
-                "a CIM XML profile exceeds the 32-bit offset range",
-            ));
-        }
         let mut parts: Vec<Part> = Vec::with_capacity(xml.len() / 400);
         let mut tags = Vec::new();
         let mut dictionary = HashMap::new();
-        let mut rows = Vec::with_capacity(xml.len() / 80);
-        let mut values = String::with_capacity(xml.len() / 3);
+        let mut rows = Vec::with_capacity(xml.len() / 64);
+        let mut values = String::with_capacity(xml.len() / 4);
         let mut known = [("", Kind::Text, 0); 256];
-        let escaped = memchr::memchr2(b'&', b'\r', xml.as_bytes()).is_some();
+        // Only character references can introduce a literal CR, quote or
+        // markup character that needs escaping again on output.
+        let escaped = memchr::memchr(b'&', xml.as_bytes()).is_some();
         let mut invalid = false;
         flat::section::<true>(ns, xml, |item| {
             let (kind, qname, value) = match item {
@@ -166,12 +163,18 @@ impl Section {
             }
             let tag = slot.2;
             let begin = values.len();
-            if kind != Kind::Text {
-                invalid |= !append_attribute(&mut values, qname, value);
-            } else if escaped {
+            let normalize = escaped
+                || if kind == Kind::Text {
+                    value.contains('\r')
+                } else {
+                    memchr::memchr3(b'\t', b'\r', b'\n', value.as_bytes()).is_some()
+                };
+            if !normalize {
+                values.push_str(value);
+            } else if kind == Kind::Text {
                 invalid |= !append_literal(&mut values, value);
             } else {
-                values.push_str(value);
+                invalid |= !append_attribute(&mut values, qname, value);
             }
             if matches!(kind, Kind::Definition | Kind::About) {
                 let key = bare_id(&values[begin..]);
@@ -280,32 +283,184 @@ impl Section {
     }
 }
 
-// Seek an identity attribute after the boundary and split immediately
-// before the object containing it. A candidate inside a literal will fail
-// the complete-object check on the slice, never silently truncate a value.
-fn chunks(mut body: &str) -> Vec<&str> {
-    const CHUNK: usize = 1024 * 1024;
-    let mut parts = Vec::new();
-    while body.len() > CHUNK {
-        let start = memchr::memmem::find_iter(&body.as_bytes()[CHUNK..], b" rdf:")
-            .map(|pos| pos + CHUNK)
-            .find_map(|at| {
-                let attr = &body[at..];
-                if !attr.starts_with(" rdf:ID=") && !attr.starts_with(" rdf:about=") {
-                    return None;
-                }
-                let open = body[..at].rfind(['<', '>'])?;
-                (open > 0 && body.as_bytes()[open] == b'<').then_some(open)
-            });
-        let Some(start) = start else { break };
-        parts.push(&body[..start]);
-        body = &body[start..];
+// Keep complete objects together. Inside a value, a marker follows a
+// quote or '>', never '<'. The parser still checks every tag and attribute.
+fn boundary(bytes: &[u8]) -> Option<usize> {
+    let half = bytes.len() / 2;
+    let mut tail = &bytes[half..];
+    while let Some(at) = memchr::memmem::rfind(tail, b"rdf:") {
+        let attr = &tail[at..];
+        if attr.starts_with(b"rdf:ID") || attr.starts_with(b"rdf:about") {
+            let open = memchr::memrchr3(b'<', b'>', b'"', &tail[..at])?;
+            if tail[open] == b'<' {
+                return Some(half + open);
+            }
+            // Skip the value, even if it contains many markers.
+            tail = &tail[..open];
+        } else {
+            tail = &tail[..at];
+        }
     }
-    parts.push(body);
-    parts
+    None
 }
 
+const CHUNK: usize = 512 * 1024;
+type Parsed = (Section, Vec<Part>);
 type Job<'a> = (&'a ArtifactPath, &'a flat::Namespaces, &'a str);
+
+struct Chunk {
+    name: ArtifactPath,
+    ns: flat::Namespaces,
+    bytes: Vec<u8>,
+    start: usize,
+    last: bool,
+}
+
+impl Chunk {
+    fn parse(&self, index: usize, hash: &RandomState) -> Result<Parsed> {
+        let name = &self.name;
+        let mut body = utf8(name, &self.bytes[self.start..])?;
+        if self.last {
+            body = flat::Namespaces::end(body)
+                .ok_or_else(|| format_error(format!("expected flat CIM XML in {name}")))?;
+        }
+        Section::read(index, hash, (name, &self.ns, body))
+    }
+}
+
+fn utf8<'a>(name: &ArtifactPath, bytes: &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(bytes).map_err(|e| format_error(format!("{name} is not UTF-8 XML: {e}")))
+}
+
+// Return a spare buffer from the previous submission. An oversized object
+// grows only its own chunk, and an incomplete final UTF-8 sequence stays
+// with the next object until the entire section can be checked.
+fn stream(
+    source: Source,
+    names: &[ArtifactPath],
+    mut submit: impl FnMut(Chunk) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    source.__visit_entries(names, source_error, |name, reader, mut remaining| {
+        if remaining > u32::MAX as usize {
+            return Err(format_error(
+                "a CIM XML profile exceeds the 32-bit offset range",
+            ));
+        }
+        let mut ns = None;
+        loop {
+            let len = bytes.len();
+            let target = CHUNK.max(len.saturating_mul(2));
+            let n = (target - len).min(remaining);
+            bytes
+                .try_reserve_exact(n)
+                .map_err(|_| format_error(format!("cannot reserve XML buffer for {name}")))?;
+            bytes.resize(len + n, 0);
+            reader
+                .read_exact(&mut bytes[len..])
+                .map_err(|e| format_error(format!("cannot read {name}: {e}")))?;
+            remaining -= n;
+            let last = remaining == 0;
+            let tail = if last {
+                Vec::new()
+            } else if let Some(at) = boundary(&bytes) {
+                bytes.split_off(at)
+            } else {
+                continue;
+            };
+            let (root, start) = if let Some(root) = &ns {
+                (root, 0)
+            } else {
+                let xml = utf8(name, &bytes)?;
+                let (root, body) =
+                    flat::Namespaces::start(xml.strip_prefix('\u{feff}').unwrap_or(xml))
+                        .ok_or_else(|| format_error(format!("expected flat CIM XML in {name}")))?;
+                (&*ns.insert(root), xml.len() - body.len())
+            };
+            bytes = submit(Chunk {
+                name: name.clone(),
+                ns: root.clone(),
+                bytes: std::mem::take(&mut bytes),
+                start,
+                last,
+            })?;
+            if bytes.capacity() > CHUNK {
+                bytes = Vec::new();
+            }
+            bytes.clear();
+            if last {
+                return Ok(());
+            }
+            bytes.extend_from_slice(&tail);
+        }
+    })
+}
+
+// At most one chunk per worker plus the one being filled. Collect by
+// input position, even when the workers finish out of order.
+fn decode(
+    source: Source,
+    names: &[ArtifactPath],
+    hash: &RandomState,
+    workers: usize,
+) -> Result<Vec<Parsed>> {
+    let mut parsed = Vec::new();
+    if workers == 1 {
+        stream(source, names, |chunk| {
+            parsed.push(chunk.parse(parsed.len(), hash)?);
+            Ok(chunk.bytes)
+        })?;
+        return Ok(parsed);
+    }
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut senders = Vec::new();
+        for worker in 0..workers {
+            let (send, receive) = std::sync::mpsc::sync_channel::<(usize, Chunk)>(1);
+            senders.push(send);
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    while let Ok((index, chunk)) = receive.recv() {
+                        let result = chunk.parse(index, hash);
+                        if tx.send((worker, index, chunk.bytes, result)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format_error(format!("cannot start CIM XML worker: {e}")))?;
+        }
+        drop(tx);
+        let mut results = Vec::new();
+        let mut received = || -> Result<(usize, Vec<u8>)> {
+            let (worker, index, bytes, result) = rx
+                .recv()
+                .map_err(|_| format_error("CIM XML worker failed"))?;
+            results.push((index, result?));
+            Ok((worker, bytes))
+        };
+        let mut sent = 0;
+        stream(source, names, |chunk| {
+            let (worker, spare) = if sent < workers {
+                (sent, Vec::new())
+            } else {
+                received()?
+            };
+            senders[worker]
+                .send((sent, chunk))
+                .map_err(|_| format_error("CIM XML worker failed"))?;
+            sent += 1;
+            Ok(spare)
+        })?;
+        drop(senders);
+        for _ in 0..sent.min(workers) {
+            received()?;
+        }
+        results.sort_unstable_by_key(|(index, _)| *index);
+        parsed.extend(results.into_iter().map(|(_, data)| data));
+        Ok(parsed)
+    })
+}
 
 // Batch in input order and bound both passes to the same number of workers.
 fn parallel<T: Send, R: Send>(
@@ -351,11 +506,12 @@ struct Index {
 
 impl Index {
     fn build(parts: &mut [Part], sections: &[Section]) -> Result<Self> {
-        // A stable sort keeps values in file order within each subject.
-        parts.sort_by(|a, b| {
+        // Break ties in document order without allocating sort scratch space.
+        parts.sort_unstable_by(|a, b| {
             a.hash
                 .cmp(&b.hash)
                 .then_with(|| a.id(sections).cmp(b.id(sections)))
+                .then_with(|| (a.section, a.start).cmp(&(b.section, b.start)))
         });
         let mut index = Self::default();
         let mut start = 0;
@@ -410,23 +566,9 @@ impl CimProfiles {
                 }
                 _ => continue,
             }
-            let buffer = source.buffer(&name).map_err(|e| source_error(&e))?;
-            files.push((name, buffer));
+            files.push(name);
         }
-        drop(source);
-        let mut roots = Vec::new();
-        for (name, buffer) in &files {
-            let xml = std::str::from_utf8(buffer.content_bytes())
-                .map_err(|e| format_error(format!("{name} is not UTF-8 XML: {e}")))?;
-            let (ns, body) = flat::Namespaces::root(xml)
-                .ok_or_else(|| format_error(format!("expected flat CIM XML in {name}")))?;
-            roots.push((name, ns, body));
-        }
-        let mut jobs = Vec::new();
-        for (name, ns, body) in &roots {
-            jobs.extend(chunks(body).into_iter().map(|part| (*name, ns, part)));
-        }
-        if jobs.is_empty() {
+        if files.is_empty() {
             return Err(format_error("no CIM XML profiles"));
         }
         let workers = if cfg!(target_family = "wasm") {
@@ -435,12 +577,10 @@ impl CimProfiles {
             std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(8)
-                .min(jobs.len())
         };
         let hash = RandomState::new();
-        let parsed = parallel(&mut jobs, workers, |i, job| Section::read(i, &hash, *job))?;
-        // Only the decoded values and vocabulary are needed for the join.
-        drop(files);
+        let parsed = decode(source, &files, &hash, workers)?;
+        let workers = workers.min(parsed.len());
         let total = parsed.iter().map(|(_, parts)| parts.len()).sum::<usize>();
         let mut buckets = (0..workers)
             .map(|_| Vec::with_capacity(total / workers + total / 100))
@@ -568,17 +708,71 @@ impl CimProfiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write;
 
     #[test]
     fn sections_split_between_objects_and_preserve_literal_identity_markers() {
         let large = "é".repeat(530_000);
         let body = format!(
-            r##"<cim:Terminal rdf:ID="_a"><cim:IdentifiedObject.name>{large} rdf:ID="ignore"</cim:IdentifiedObject.name></cim:Terminal><cim:Terminal rdf:about="#_a"/>"##
+            r##"<cim:Terminal rdf:ID="_a"><cim:IdentifiedObject.name>{large} rdf:ID="ignore"</cim:IdentifiedObject.name></cim:Terminal><cim:Terminal rdf:about="#_a"><cim:Terminal.ConductingEquipment rdf:resource="#rdf:ID"/></cim:Terminal>"##
         );
-        let slices = chunks(&body);
-        assert_eq!(slices.len(), 2);
+        let at = boundary(body.as_bytes()).unwrap();
+        let slices = [&body[..at], &body[at..]];
         assert!(slices[1].starts_with("<cim:Terminal "));
         assert_eq!(slices.concat(), body);
+    }
+
+    fn in_memory(xml: &str) -> Source {
+        Source::from_memory_tree(
+            "profiles",
+            [(
+                ArtifactPath::new("eq.xml").unwrap(),
+                std::sync::Arc::from(xml.as_bytes()),
+            )],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn streamed_sections_keep_order_and_decode_across_buffer_boundaries() {
+        let mut xml = String::from(
+            "\u{feff}<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:cim=\"http://iec.ch/TC57/CIM100#\">",
+        );
+        let mut expected = Vec::new();
+        for i in 0..40 {
+            let literal = format!("{i} {}", "中".repeat(14_000));
+            write!(xml,
+                "<cim:Terminal\n rdf:about = \"#_same\"><cim:IdentifiedObject.name>{literal}</cim:IdentifiedObject.name></cim:Terminal>"
+            ).unwrap();
+            expected.push(literal);
+        }
+        // A single object may be larger than an ordinary buffer.
+        let large = "é".repeat(CHUNK);
+        write!(xml,
+            "<cim:Terminal rdf:ID=\"_same\"><cim:IdentifiedObject.name>{large}</cim:IdentifiedObject.name></cim:Terminal></rdf:RDF>"
+        ).unwrap();
+        expected.push(large);
+        let source = in_memory(&xml);
+        let names = source.entry_names().unwrap();
+        let serial = decode(source.clone(), &names, &RandomState::new(), 1).unwrap();
+        assert!(serial.len() > 2);
+        let profiles = CimProfiles::read(source).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles.values("same", "IdentifiedObject.name"), expected);
+        assert_eq!(profiles.ids("Terminal"), ["same"]);
+        assert_eq!(profiles.count_property("IdentifiedObject.name"), 1);
+
+        let truncated = xml.strip_suffix("</rdf:RDF>").unwrap();
+        assert!(CimProfiles::read(in_memory(truncated)).is_err());
+    }
+
+    #[test]
+    fn unescaped_crlf_documents_normalize_text_and_attributes() {
+        let xml = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:cim=\"http://iec.ch/TC57/CIM100#\">\r\n\
+            <cim:Terminal rdf:ID=\"_a\tb\"><cim:IdentifiedObject.name>A\r\nB\rC</cim:IdentifiedObject.name></cim:Terminal></rdf:RDF>";
+        let profiles = CimProfiles::read(in_memory(xml)).unwrap();
+        assert_eq!(profiles.values("a b", "IdentifiedObject.name"), ["A\nB\nC"]);
     }
 
     #[test]

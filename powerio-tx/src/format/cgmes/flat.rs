@@ -29,7 +29,7 @@ pub(super) enum Item<'a> {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Namespaces {
     md: bool,
     pub(super) cim: Option<String>,
@@ -39,6 +39,18 @@ pub(super) struct Namespaces {
 
 impl Namespaces {
     pub(super) fn root(xml: &str) -> Option<(Self, &str)> {
+        let (ns, body) = Self::start(xml)?;
+        Some((ns, Self::end(body)?))
+    }
+
+    pub(super) fn end(body: &str) -> Option<&str> {
+        body.trim_end_matches([' ', '\r', '\n', '\t'])
+            .strip_suffix('>')?
+            .trim_end_matches([' ', '\r', '\n', '\t'])
+            .strip_suffix("</rdf:RDF")
+    }
+
+    pub(super) fn start(xml: &str) -> Option<(Self, &str)> {
         let mut reader = Reader::from_str(xml);
         let mut ns = Self::default();
         let mut rdf = false;
@@ -63,13 +75,7 @@ impl Namespaces {
                         }
                     }
                     let offset = usize::try_from(reader.buffer_position()).ok()?;
-                    let body = xml
-                        .get(offset..)?
-                        .trim_end_matches([' ', '\r', '\n', '\t'])
-                        .strip_suffix('>')?
-                        .trim_end_matches([' ', '\r', '\n', '\t'])
-                        .strip_suffix("</rdf:RDF")?;
-                    return rdf.then_some((ns, body));
+                    return rdf.then_some((ns, xml.get(offset..)?));
                 }
                 Event::Decl(decl) => {
                     if decl.version().ok()? != "1.0" {
