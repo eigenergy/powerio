@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- BMOPF reads older drafts with fewer allocations and looks up regulator
+  voltages by bus. PowerModels JSON and Sienna share the same handling of
+  unlimited ratings. Their JSON spelling stays unchanged (#848).
+
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its

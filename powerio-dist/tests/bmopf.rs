@@ -3038,6 +3038,116 @@ fn a_name_declared_at_the_top_level_and_under_extras_reads_once() {
     }
 }
 
+#[test]
+fn partial_migrations_merge_exact_fields_before_resolving_aliases() {
+    let doc = serde_json::json!({
+        "meta": {"schema_version": release()},
+        "bus": {"a": {"terminal_names":["1","n"]}, "b": {"terminal_names":["1","n"]}},
+        "voltage_source": {"s": {"bus":"a", "terminal_map":["1","n"],
+            "v_magnitude":[230.0,0.0], "v_angle":[0.0,0.0], "cost":[1.0]}},
+        "transformer": {"single_phase": {"t": {
+            "bus_from":"a", "bus_to":"b", "s_rating":25000.0,
+            "terminal_map_from":["1","n"], "terminal_map_to":["1","n"],
+            "v_nom_from":230.0, "v_ref_to":230.0, "tap":1.05
+        }}},
+        "extras": {
+            "voltage_source": {
+                "s":{"bus":"b", "energy_cost_rate":[2.0], "geo":{"type":"Point","coordinates":[10.0,20.0]}},
+                "unknown":{"vendor":"original"}
+            },
+            "transformer": {"single_phase": {"t": {
+                "tap_ratio":1.02, "v_nom_from":240.0, "geo":{"type":"Point","coordinates":[10.0,20.0]}
+            }}}
+        }
+    });
+    let net = parse_bmopf_str(&doc.to_string()).unwrap();
+    assert_eq!(net.sources().len(), 1);
+    assert_eq!(net.sources()[0].bus, "a");
+    assert_eq!(net.sources()[0].energy_cost_rate, Some(vec![2.0]));
+    assert_eq!(
+        net.extras()["bmopf_extras"]["voltage_source"],
+        doc["extras"]["voltage_source"]
+    );
+    let primary = &net.transformers()[0].windings[0];
+    assert_eq!(primary.v_ref, 230.0);
+    assert_eq!(primary.tap, 1.02);
+    assert_eq!(net.component_locations().as_slice(), []);
+
+    let mut edited = (*net).clone();
+    edited.sources_mut()[0].energy_cost_rate = Some(vec![3.0]);
+    let again = parse_bmopf_str(&emit_bmopf_json(&edited).text).unwrap();
+    assert_eq!(again.sources()[0].energy_cost_rate, Some(vec![3.0]));
+    assert_eq!(again.transformers()[0].windings[0].tap, 1.02);
+    assert_eq!(
+        again.extras()["bmopf_extras"]["voltage_source"],
+        doc["extras"]["voltage_source"]
+    );
+}
+
+#[test]
+fn supplemental_devices_follow_declared_rows_and_skipped_aliases_do_not_count() {
+    let text = serde_json::json!({
+        "meta": {"schema_version":release()},
+        "bus": {"b":{"terminal_names":["1"]}},
+        "ibr": {"z":{"bus":"b", "terminal_map":["1"], "cost":[0.1]}},
+        "extras": {"ibr":{
+            "A":{"bus":"b", "terminal_map":["1"]},
+            "Z":{"bus":"b", "terminal_map":["1"], "cost":[0.9], "prime_mover":"DSTATCOM"}
+        }}
+    })
+    .to_string();
+    let net = parse_bmopf_str(&text).unwrap();
+    assert_eq!(
+        net.ibrs()
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "A"]
+    );
+    assert_eq!(
+        net.ibrs()[0].extras["energy_cost_rate"],
+        serde_json::json!([0.1])
+    );
+    assert!(
+        net.warnings
+            .iter()
+            .any(|w| w.contains("ibr Z") && w.contains("second copy"))
+    );
+    let legacy = net
+        .diagnostics
+        .iter()
+        .find(|d| d.code() == "READ.BMOPF.SCHEMA_LEGACY")
+        .unwrap();
+    assert!(legacy.message().contains("`ibr.cost` (1)"));
+    assert!(!legacy.message().contains("DSTATCOM"));
+}
+
+#[test]
+fn regulators_prefer_bus_bands_then_the_first_positive_source_magnitude() {
+    let text = serde_json::json!({
+        "meta":{"schema_version":release()},
+        "bus":{
+            "a":{"terminal_names":["1","n"]},
+            "b":{"terminal_names":["1","n"], "vpn_min":[210.0], "vpn_max":[230.0]}
+        },
+        "voltage_source":{
+            "s0":{"bus":"a", "terminal_map":["1","n"], "v_magnitude":[0.0,0.0]},
+            "s1":{"bus":"a", "terminal_map":["n","1"], "v_magnitude":[0.0,230.0]},
+            "s2":{"bus":"a", "terminal_map":["1","n"], "v_magnitude":[235.0,0.0]},
+            "s3":{"bus":"b", "terminal_map":["1","n"], "v_magnitude":[240.0,0.0]}
+        },
+        "transformer":{"single_phase_autotransformer":{"r":{
+            "bus_from":"a","bus_to":"b","terminal_map_from":["1","n"],"terminal_map_to":["1","n"],
+            "s_rating":25000.0,"voltage_ratio":1.0, "regulator_type":"B"
+        }}}
+    })
+    .to_string();
+    let net = parse_bmopf_str(&text).unwrap();
+    let windings = &net.transformers()[0].windings;
+    assert_eq!(windings[0].v_ref, 230.0);
+    assert_eq!(windings[1].v_ref, 220.0);
+}
+
 /// The transformer arm folds `extras.transformer` back onto the raw
 /// transformer objects. An overlay with no transformer table to attach to
 /// has no reader, so it must not disappear without a word.

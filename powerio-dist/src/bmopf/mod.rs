@@ -100,6 +100,7 @@
 
 mod capacitor;
 mod geo;
+mod legacy;
 mod profile;
 pub(crate) mod read;
 mod write;
