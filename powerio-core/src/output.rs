@@ -146,7 +146,8 @@ impl Destination {
         mut artifacts: Vec<MemoryArtifact>,
         diagnostics: Vec<Diagnostic>,
     ) -> Result<EmitResult, Error> {
-        validate_inventory(directory, &mut artifacts)?;
+        artifacts.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        validate_inventory(directory, artifacts.iter().map(MemoryArtifact::name))?;
         let output = match self.kind {
             DestinationKind::Memory { root } => {
                 if directory {
@@ -171,6 +172,43 @@ impl Destination {
             layout: OutputLayout::from_directory(directory),
             fidelity,
             diagnostics,
+            element_map: None,
+        })
+    }
+
+    /// Stream independent files into one staging directory. A memory
+    /// destination can instead build each owned artifact in place.
+    #[doc(hidden)]
+    pub fn __write_directory<T: Sync>(
+        self,
+        fidelity: Fidelity,
+        mut entries: Vec<(ArtifactPath, T)>,
+        encode: impl Fn(&T) -> Vec<u8>,
+        stream: impl Fn(&T, &mut dyn Write) -> std::io::Result<()> + Sync,
+    ) -> Result<EmitResult, Error> {
+        let DestinationKind::Path(root) = self.kind else {
+            let artifacts = entries
+                .into_iter()
+                .map(|(name, data)| MemoryArtifact::new(name, encode(&data)))
+                .collect();
+            return self.__commit_artifacts(true, fidelity, artifacts, Vec::new());
+        };
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        validate_inventory(true, entries.iter().map(|(name, _)| name))?;
+        stage_output(&root, true, |stage| {
+            write_files(&entries, |(name, data)| {
+                write_directory_artifact(stage.path(), name, |file| stream(data, file))
+            })
+        })?;
+        let artifacts = entries
+            .iter()
+            .map(|(name, _)| root.join(name.as_str()))
+            .collect();
+        Ok(EmitResult {
+            output: EmittedOutput::Path { root, artifacts },
+            layout: OutputLayout::Directory,
+            fidelity,
+            diagnostics: Vec::new(),
             element_map: None,
         })
     }
@@ -288,8 +326,12 @@ impl EmitResult {
     }
 }
 
-fn validate_inventory(directory: bool, artifacts: &mut [MemoryArtifact]) -> Result<(), Error> {
-    if artifacts.is_empty() || (!directory && artifacts.len() != 1) {
+fn validate_inventory<'a>(
+    directory: bool,
+    artifacts: impl ExactSizeIterator<Item = &'a ArtifactPath>,
+) -> Result<(), Error> {
+    let count = artifacts.len();
+    if count == 0 || (!directory && count != 1) {
         return Err(Error::new(
             &crate::codes::REQUEST_OUTPUT_INVALID_LAYOUT,
             if directory {
@@ -299,30 +341,25 @@ fn validate_inventory(directory: bool, artifacts: &mut [MemoryArtifact]) -> Resu
             },
         ));
     }
-    artifacts.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     let mut names = BTreeSet::new();
-    for artifact in artifacts.iter() {
-        if !portable_output_path(artifact.name.as_str()) {
+    for name in artifacts {
+        if !portable_output_path(name.as_str()) {
             return Err(Error::new(
                 &crate::codes::REQUEST_OUTPUT_INVALID_ARTIFACT_PATH,
-                format!(
-                    "output artifact '{}' is not portable across platforms",
-                    artifact.name
-                ),
+                format!("output artifact '{name}' is not portable across platforms"),
             ));
         }
-        if !names.insert(artifact.name.as_str()) {
+        if !names.insert(name.as_str()) {
             return Err(Error::new(
                 &crate::codes::REQUEST_OUTPUT_DUPLICATE_ARTIFACT,
-                format!("duplicate output artifact '{}'", artifact.name),
+                format!("duplicate output artifact '{name}'"),
             ));
         }
     }
     // Every proper `/`-delimited ancestor of every name is checked against the
     // full name set, so an artifact can never also be a directory of another,
     // whatever the names sort like.
-    for artifact in artifacts.iter() {
-        let name = artifact.name.as_str();
+    for &name in &names {
         for (offset, _) in name.match_indices('/') {
             let ancestor = &name[..offset];
             if names.contains(ancestor) {
@@ -373,6 +410,38 @@ fn commit_path_output(
     directory: bool,
     artifacts: &[MemoryArtifact],
 ) -> Result<Vec<PathBuf>, Error> {
+    stage_output(target, directory, |staging| {
+        if directory {
+            for artifact in artifacts {
+                write_directory_artifact(staging.path(), &artifact.name, |file| {
+                    file.write_all(&artifact.bytes)
+                })?;
+            }
+            Ok(())
+        } else {
+            let file = staging
+                .file_mut()
+                .expect("one file staging owns its open file");
+            write_and_sync(file, &artifacts[0].name, |file| {
+                file.write_all(&artifacts[0].bytes)
+            })
+        }
+    })?;
+    Ok(if directory {
+        artifacts
+            .iter()
+            .map(|artifact| target.join(artifact.name.as_str()))
+            .collect()
+    } else {
+        vec![target.to_path_buf()]
+    })
+}
+
+fn stage_output(
+    target: &Path,
+    directory: bool,
+    write: impl FnOnce(&mut StagingGuard) -> Result<(), Error>,
+) -> Result<(), Error> {
     if target.as_os_str().is_empty() {
         return Err(Error::new(
             &crate::codes::REQUEST_OUTPUT_INVALID_LAYOUT,
@@ -401,74 +470,107 @@ fn commit_path_output(
     }
 
     let mut staging = StagingGuard::create(target, directory)?;
-    let result = if directory {
-        write_directory_artifacts(staging.path(), artifacts)
-    } else {
-        write_single_artifact(
-            staging
-                .file_mut()
-                .expect("one file staging owns its open file"),
-            &artifacts[0],
-        )
-    };
-    if let Err(error) = result {
+    if let Err(error) = write(&mut staging) {
         return Err(staging.cleanup_after(error));
     }
-    staging.commit(target)?;
-
-    Ok(if directory {
-        artifacts
-            .iter()
-            .map(|artifact| target.join(artifact.name.as_str()))
-            .collect()
-    } else {
-        vec![target.to_path_buf()]
-    })
+    staging.commit(target)
 }
 
-fn write_single_artifact(file: &mut File, artifact: &MemoryArtifact) -> Result<(), Error> {
-    file.write_all(&artifact.bytes).map_err(|cause| {
+fn write_and_sync(
+    file: &mut File,
+    name: &ArtifactPath,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    write(file).map_err(|cause| {
         Error::new(
             &crate::codes::EMIT_IO_WRITE,
-            format!("cannot write output artifact '{}'", artifact.name),
+            format!("cannot write output artifact '{name}'"),
         )
         .with_cause(cause)
     })?;
     file.sync_all().map_err(|cause| {
         Error::new(
             &crate::codes::EMIT_IO_WRITE,
-            format!("cannot flush output artifact '{}'", artifact.name),
+            format!("cannot flush output artifact '{name}'"),
         )
         .with_cause(cause)
     })
 }
 
-fn write_directory_artifacts(staging: &Path, artifacts: &[MemoryArtifact]) -> Result<(), Error> {
-    for artifact in artifacts {
-        let path = staging.join(artifact.name.as_str());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|cause| {
-                Error::new(
-                    &crate::codes::EMIT_IO_WRITE,
-                    format!("cannot create directory for artifact '{}'", artifact.name),
-                )
-                .with_cause(cause)
-            })?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|cause| {
-                Error::new(
-                    &crate::codes::EMIT_IO_WRITE,
-                    format!("cannot create output artifact '{}'", artifact.name),
-                )
-                .with_cause(cause)
-            })?;
-        write_single_artifact(&mut file, artifact)?;
+fn write_directory_artifact(
+    staging: &Path,
+    name: &ArtifactPath,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    let path = staging.join(name.as_str());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|cause| {
+            Error::new(
+                &crate::codes::EMIT_IO_WRITE,
+                format!("cannot create directory for artifact '{name}'"),
+            )
+            .with_cause(cause)
+        })?;
     }
-    Ok(())
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|cause| {
+            Error::new(
+                &crate::codes::EMIT_IO_WRITE,
+                format!("cannot create output artifact '{name}'"),
+            )
+            .with_cause(cause)
+        })?;
+    write_and_sync(&mut file, name, write)
+}
+
+// Bound both the number of open files and the workspace used by writers.
+// The calling thread runs one lane. The scope joins every writer before
+// the staging guard may publish or clean up the directory.
+fn write_files<T: Sync>(
+    entries: &[T],
+    write: impl Fn(&T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    let workers = if cfg!(target_family = "wasm") {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(entries.len())
+    };
+    if workers <= 1 {
+        return entries.iter().try_for_each(write);
+    }
+    let run = |first| {
+        entries
+            .iter()
+            .skip(first)
+            .step_by(workers)
+            .try_for_each(&write)
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for first in 1..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || run(first))
+                    .map_err(|cause| {
+                        Error::new(&crate::codes::EMIT_IO_WRITE, "cannot start output writer")
+                            .with_cause(cause)
+                    })?,
+            );
+        }
+        let result = run(0);
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| Error::new(&crate::codes::EMIT_IO_WRITE, "output writer failed"))??;
+        }
+        result
+    })
 }
 
 /// Commit one already staged file onto `target` without replacing an entry
@@ -1021,6 +1123,46 @@ mod tests {
         assert_eq!(error.category(), crate::ErrorCategory::Request);
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn streamed_directory_validates_before_writing_and_cleans_up_on_failure() {
+        let parent = test_root("stream");
+        let path = parent.join("profiles");
+        let names = |second: &str| {
+            vec![
+                (ArtifactPath::new("eq.xml").unwrap(), false),
+                (ArtifactPath::new(second).unwrap(), true),
+            ]
+        };
+        let error = Destination::path(&path)
+            .__write_directory(
+                Fidelity::Canonical,
+                names("eq.xml"),
+                |_| unreachable!(),
+                |_, _| panic!("duplicate names must fail before any writes"),
+            )
+            .unwrap_err();
+        assert_eq!(error.category(), crate::ErrorCategory::Request);
+        assert!(!parent.exists());
+
+        let error = Destination::path(&path)
+            .__write_directory(
+                Fidelity::Canonical,
+                names("other/ssh.xml"),
+                |_| unreachable!(),
+                |fail, out| {
+                    out.write_all(b"prefix")?;
+                    if *fail {
+                        return Err(std::io::Error::other("injected failure"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("other/ssh.xml"));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        std::fs::remove_dir(parent).unwrap();
     }
 
     #[test]

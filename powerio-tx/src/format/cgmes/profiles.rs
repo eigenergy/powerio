@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Write};
 
-use powerio_core::{ArtifactPath, Destination, EmitResult, Fidelity, MemoryArtifact, Source};
+use powerio_core::{ArtifactPath, Destination, EmitResult, Fidelity, Source};
 use quick_xml::events::attributes::{Attr, Attribute};
 
 use super::flat::{self, Item};
@@ -233,29 +234,84 @@ impl Section {
         &self.values[start as usize..self.rows[at].end as usize]
     }
 
-    fn encode(sections: &[Self]) -> MemoryArtifact {
-        let first = &sections[0];
+    fn encode(sections: &[Self]) -> Vec<u8> {
         let mut xml = String::with_capacity(
             sections
                 .iter()
                 .map(|s| s.values.len() + 68 * s.rows.len())
                 .sum(),
         );
-        xml.push_str(concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" ",
-            "xmlns:md=\"http://iec.ch/TC57/61970-552/ModelDescription/1#\" ",
-            "xmlns:eu=\"http://iec.ch/TC57/CIM100-European#\" ",
-            "xmlns:entsoe=\"http://entsoe.eu/CIM/SchemaExtension/3/1#\" ",
-            "xmlns:cim=\""
-        ));
-        xml.push_str(&first.namespace);
-        xml.push_str("\">\n");
-        for section in sections {
-            section.write_body(&mut xml);
+        for (i, section) in sections.iter().enumerate() {
+            section.append(&mut xml, i, sections.len());
         }
-        xml.push_str("</rdf:RDF>\n");
-        MemoryArtifact::new(first.name.clone(), xml.into_bytes())
+        xml.into_bytes()
+    }
+
+    fn stream(sections: &[Self], output: &mut dyn Write) -> io::Result<()> {
+        // For large profiles, overlap encoding the next section with writing
+        // the current one. Small files already run in parallel across profiles.
+        if sections.len() >= 16
+            && !cfg!(target_family = "wasm")
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            return Self::pipeline(sections, output);
+        }
+        let first = &sections[0];
+        let mut xml = String::with_capacity(CHUNK.min(first.values.len() + 68 * first.rows.len()));
+        for (i, section) in sections.iter().enumerate() {
+            section.append(&mut xml, i, sections.len());
+            output.write_all(xml.as_bytes())?;
+            xml.clear();
+        }
+        Ok(())
+    }
+
+    fn pipeline(sections: &[Self], output: &mut dyn Write) -> io::Result<()> {
+        std::thread::scope(|scope| {
+            // A rendezvous leaves at most one buffer on each side. Return
+            // each written buffer before taking the next one. Dropping the
+            // receiver on an I/O error also releases a blocked encoder.
+            let (send, ready) = std::sync::mpsc::sync_channel(0);
+            let (recycle, spare) = std::sync::mpsc::channel::<String>();
+            let encoder = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for (i, section) in sections.iter().enumerate() {
+                    let mut xml = spare
+                        .try_recv()
+                        .unwrap_or_else(|_| String::with_capacity(CHUNK));
+                    xml.clear();
+                    section.append(&mut xml, i, sections.len());
+                    if send.send(xml).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            for xml in ready {
+                output.write_all(xml.as_bytes())?;
+                let _ = recycle.send(xml);
+            }
+            encoder
+                .join()
+                .map_err(|_| io::Error::other("CIM XML encoder failed"))
+        })
+    }
+
+    fn append(&self, xml: &mut String, index: usize, count: usize) {
+        if index == 0 {
+            xml.push_str(concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" ",
+                "xmlns:md=\"http://iec.ch/TC57/61970-552/ModelDescription/1#\" ",
+                "xmlns:eu=\"http://iec.ch/TC57/CIM100-European#\" ",
+                "xmlns:entsoe=\"http://entsoe.eu/CIM/SchemaExtension/3/1#\" ",
+                "xmlns:cim=\""
+            ));
+            xml.push_str(&self.namespace);
+            xml.push_str("\">\n");
+        }
+        self.write_body(xml);
+        if index + 1 == count {
+            xml.push_str("</rdf:RDF>\n");
+        }
     }
 
     fn write_body(&self, xml: &mut String) {
@@ -699,9 +755,14 @@ impl CimProfiles {
         let artifacts = self
             .sections
             .chunk_by(|a, b| a.name == b.name)
-            .map(Section::encode)
+            .map(|sections| (sections[0].name.clone(), sections))
             .collect();
-        destination.__commit_artifacts(true, Fidelity::Canonical, artifacts, Vec::new())
+        destination.__write_directory(
+            Fidelity::Canonical,
+            artifacts,
+            |sections| Section::encode(sections),
+            |sections, output| Section::stream(sections, output),
+        )
     }
 }
 
@@ -765,6 +826,38 @@ mod tests {
 
         let truncated = xml.strip_suffix("</rdf:RDF>").unwrap();
         assert!(CimProfiles::read(in_memory(truncated)).is_err());
+    }
+
+    #[test]
+    fn disk_and_memory_profiles_have_identical_order_and_escaping() {
+        let mut xml = String::from(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:cim=\"http://iec.ch/TC57/CIM100#\">",
+        );
+        let text = "中".repeat(10_000);
+        for i in 0..32 {
+            write!(xml, "<cim:Terminal rdf:ID=\"_{i}\"><cim:IdentifiedObject.name>{text}&amp;&#13;{i}</cim:IdentifiedObject.name></cim:Terminal>").unwrap();
+        }
+        xml.push_str("</rdf:RDF>");
+        let profiles = CimProfiles::read(in_memory(&xml)).unwrap();
+        assert!(profiles.sections.len() > 1);
+        let memory = profiles.emit(Destination::memory("data").unwrap()).unwrap();
+        let powerio_core::EmittedOutput::Memory { artifacts } = memory.output() else {
+            panic!("memory output expected")
+        };
+        let expected = artifacts[0].bytes();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("profiles");
+        profiles.emit(Destination::path(&path)).unwrap();
+        assert_eq!(std::fs::read(path.join("eq.xml")).unwrap(), expected);
+        assert!(profiles.emit(Destination::path(&path)).is_err());
+
+        // Exercise the concurrent encoder even on a single-core test runner.
+        let mut written = Vec::new();
+        Section::pipeline(&profiles.sections, &mut written).unwrap();
+        assert_eq!(written, expected);
+        let mut short = &mut [0_u8; 8][..];
+        let error = Section::pipeline(&profiles.sections, &mut short).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]
