@@ -49,11 +49,19 @@ Optional ratings that are unlimited are left out.
 The adapter maps AC buses, area membership, lines, transformer circuits,
 two- and three-winding transformers, fixed and switched admittances, constant-power and ZIP
 loads, static generators, reservoir storage, and generic HVDC lines. Optional
-source data remains in the module extension `org.eigenergy.powerio.sienna`,
-which survives PowerIO IR serialization. Diagnostics identify data that has no
-active electrical mapping. A same-version write overlays edited electrical
-values on the retained document. Cross-version writes report source-only fields
-that require a separate migration.
+source data remains in the module extension `org.eigenergy.powerio.sienna`.
+This extension stores a partial document. It keeps component IDs, names, unit
+bases, generator metadata, associations and unknown fields at their original
+JSON paths. Read electrical values such as load power from the typed network.
+Use the writer to obtain a complete document.
+
+An unchanged module can replay its original bytes. After edits or an IR
+round trip, a same-version write combines the typed electrical values with
+the retained fields. Independent load maxima keep their units when the
+component base changes. A maximum equal to the original demand follows
+edits to that demand. Older IR files with full documents still load and use
+the same merge rules. Cross-version writes report source-only fields that
+require a separate migration.
 
 Sienna's `ext` map carries PowerIO identifiers and fields without a native schema
 counterpart under `org.eigenergy.powerio`, keyed by component ID. Native schema
@@ -129,8 +137,11 @@ diagnostics state.
 The native adapter shares the electrical mapping above, including explicit star
 circuits for three-winding equipment. Parallel devices share their native arc.
 PowerSystems companion time-series files and masked components remain outside
-this standalone electrical projection. Unknown native records stay in
-`org.eigenergy.powerio.powersystems` in a serialized PowerIO module.
+this standalone electrical projection. The
+`org.eigenergy.powerio.powersystems` extension keeps unknown native
+records, component order, UUIDs and references. As for Sienna, the writer
+rebuilds electrical fields from the network and accepts older IR files
+containing the full native document.
 
 ## PyPSA binary files
 

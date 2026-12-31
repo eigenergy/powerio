@@ -64,7 +64,6 @@ fn scale(value: &mut Value, factor: f64) {
 /// previous value back into the row, even if the new value is unbounded.
 fn generated_optional(kind: &str, key: &str) -> bool {
     match key {
-        "reactive_power_limits" => true,
         "rating_b" | "rating_c" => matches!(kind, "Line" | "TransformerCircuit"),
         "control_objective"
         | "control_limits"
@@ -87,14 +86,33 @@ fn retain_fields(kind: &str, row: &mut Value, previous: &Value) -> Result<()> {
         None
     };
     let fields = row.as_object_mut().expect("generated component");
+    let owner = super::retention::Kind::of(kind);
     // A retained row matched by numeric id is necessarily an object.
-    for (key, value) in previous.as_object().expect("component with id") {
-        if fields.contains_key(key) || generated_optional(kind, key) {
+    let previous = previous.as_object().expect("component with id");
+    for (key, value) in previous {
+        if owner.regenerated().contains(&key.as_str()) || key == "reactive_power_limits" {
+            // Only the schema endpoints of a pair belong to the writer.
+            if let (Some(source), Some(pair)) = (
+                value.as_object(),
+                fields.get_mut(key).and_then(Value::as_object_mut),
+            ) {
+                for (field, extra) in source {
+                    if !pair.contains_key(field) {
+                        pair.insert(field.clone(), extra.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let maximum = owner.independent_maximum(key, previous);
+        let load_name =
+            matches!(kind, "PowerLoad" | "StandardLoad") && key == "name" && value.is_string();
+        if generated_optional(kind, key) || (fields.contains_key(key) && !maximum && !load_name) {
             continue;
         }
         let mut retained = value.clone();
         if let Some(factor) = factor
-            && POWER_FIELDS.contains(&key.as_str())
+            && (maximum || POWER_FIELDS.contains(&key.as_str()))
         {
             scale(&mut retained, factor);
         }

@@ -1,8 +1,30 @@
 //! Versioned Sienna electrical exchange through the public module API.
 mod helpers;
 use helpers::{emit_module, emit_value};
-use powerio_core::{FormatId, Source};
+use powerio_core::{FormatId, PioModule, Source};
 use powerio_tx::TargetFormat;
+
+// Compare against the historical full extension with the same typed edit.
+// Replaying bytes alone cannot exercise the sparse overlay or UUID mapping.
+fn check_overlay(
+    module: &PioModule<powerio_tx::BalancedNetwork>,
+    format: TargetFormat,
+    key: &str,
+    text: &str,
+) {
+    let full: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(module.extensions()[key].to_string().len() < full.to_string().len());
+    assert_eq!(emit_module(module, format).unwrap().text, text);
+    let mut compact = module.clone();
+    compact.value_mut().loads_mut()[0].p = 7.5;
+    compact.value_mut().branches_mut()[0].x = 0.125;
+    let mut historical = compact.clone();
+    historical.insert_extension(key, full).unwrap();
+    let expected = emit_module(&historical, format).unwrap();
+    let actual = emit_module(&compact, format).unwrap();
+    assert_eq!(actual.text, expected.text);
+    assert_eq!(actual.render_diagnostics(), expected.render_diagnostics());
+}
 
 #[test]
 fn export_reference_cases() {
@@ -18,9 +40,11 @@ fn export_reference_cases() {
                     .unwrap()
                     .with_format(FormatId::new(format.token()).unwrap());
             let recovered = powerio_tx::parse(source).unwrap();
-            assert_eq!(
-                recovered.extensions()["org.eigenergy.powerio.sienna"],
-                serde_json::from_str::<serde_json::Value>(&written.text).unwrap()
+            check_overlay(
+                &recovered,
+                format,
+                "org.eigenergy.powerio.sienna",
+                &written.text,
             );
             assert_eq!(
                 module.value().buses().len(),
@@ -38,7 +62,6 @@ fn export_reference_cases() {
                 module.value().shunts().len(),
                 recovered.value().shunts().len()
             );
-            assert_eq!(emit_module(&recovered, format).unwrap().text, written.text);
             if let Some(dir) = std::env::var_os("POWERIO_SIENNA_OUTPUT_DIR") {
                 let dir = std::path::PathBuf::from(dir).join(format!("0.{version}.0"));
                 std::fs::create_dir_all(&dir).unwrap();
@@ -263,9 +286,11 @@ fn powersystems_native_reference_cases() {
             Source::from_memory("system.json", out.text.as_bytes().to_vec()).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            recovered.extensions()["org.eigenergy.powerio.powersystems"],
-            serde_json::from_str::<serde_json::Value>(&out.text).unwrap()
+        check_overlay(
+            &recovered,
+            TargetFormat::PowerSystemsJson,
+            "org.eigenergy.powerio.powersystems",
+            &out.text,
         );
         assert_eq!(
             recovered.value().buses().len(),

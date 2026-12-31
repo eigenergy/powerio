@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Sienna and PowerSystems imports store fewer duplicate electrical fields
+  in PowerIO IR. Source-only fields and associations stay in the module,
+  and older files with full documents still load (#824).
+
 - PyPSA NetCDF and HDF5 exports now import the network once per time series.
   Sienna bundles use fewer JSON passes and store numeric arrays as base64 in
   IR. Older lists still load. Export new arrays with an updated wheel (#848).
