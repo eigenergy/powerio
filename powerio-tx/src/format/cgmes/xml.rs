@@ -19,8 +19,8 @@ use std::rc::Rc;
 
 use crate::{Error, Result};
 
-const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const MD_NS: &str = "http://iec.ch/TC57/61970-552/ModelDescription/1#";
+pub(super) const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+pub(super) const MD_NS: &str = "http://iec.ch/TC57/61970-552/ModelDescription/1#";
 
 /// An owned vocabulary name shared within one parsed document. It does not
 /// borrow the XML input, so merged objects do not keep whole documents alive.
@@ -150,10 +150,14 @@ pub(crate) struct CimDocument {
 /// Strip `urn:uuid:`, any `…#` prefix, and one leading `_` — the three id
 /// spellings 61970-552 allows — to the bare identifier both `rdf:ID` and
 /// `rdf:resource` forms share.
-fn normalize_id(raw: &str) -> String {
+pub(super) fn bare_id(raw: &str) -> &str {
     let s = raw.strip_prefix("urn:uuid:").unwrap_or(raw);
     let s = s.rsplit_once('#').map_or(s, |(_, frag)| frag);
-    s.strip_prefix('_').unwrap_or(s).to_string()
+    s.strip_prefix('_').unwrap_or(s)
+}
+
+fn normalize_id(raw: &str) -> String {
+    bare_id(raw).to_owned()
 }
 
 /// A property/class name with its namespace collapsed to the conventional
@@ -209,8 +213,80 @@ fn xml_err(e: impl std::fmt::Display) -> Error {
 }
 
 /// Parse one CIMXML instance file into its header and object soup.
-#[allow(clippy::too_many_lines)] // one event loop, one arm per event kind
 pub(crate) fn parse_cimxml(text: &str) -> Result<CimDocument> {
+    if let Some(doc) = flat_document(text) {
+        return Ok(doc);
+    }
+    parse_general(text)
+}
+
+fn flat_document(text: &str) -> Option<CimDocument> {
+    use super::flat::{Item, visit};
+    let mut names = NamePool::default();
+    let mut objects = Vec::new();
+    let mut current = None;
+    let mut header = None;
+    let mut in_header = false;
+    let mut recent: [CimName; 256] = {
+        let empty = CimName::default();
+        std::array::from_fn(|_| empty.clone())
+    };
+    let mut intern = |name: &str| {
+        let slot = &mut recent[super::flat::name_slot(name)];
+        let local = name.strip_prefix("cim:").unwrap_or(name);
+        if slot.as_str() != local {
+            *slot = names.intern(local);
+        }
+        slot.clone()
+    };
+    let namespace = visit(text, |item| match item {
+        Item::Object {
+            class,
+            id,
+            definition,
+        } => {
+            if let Some(object) = current.take() {
+                objects.push(object);
+            }
+            in_header = class == "md:FullModel";
+            let id = normalize_id(id);
+            if in_header {
+                header.get_or_insert_with(ModelHeader::default).identity = Some(id);
+            } else {
+                current = Some(CimObject {
+                    class: intern(class),
+                    id,
+                    definition,
+                    props: Vec::new(),
+                });
+            }
+        }
+        Item::Text { name, value } => push_prop(
+            in_header,
+            &mut header,
+            &mut current,
+            intern(name),
+            PropValue::Text(value.trim().to_owned()),
+        ),
+        Item::Reference { name, target } => push_prop(
+            in_header,
+            &mut header,
+            &mut current,
+            intern(name),
+            PropValue::Ref(normalize_id(target)),
+        ),
+    })?;
+    objects.extend(current);
+    Some(CimDocument {
+        cim_namespaces: BTreeSet::from([namespace]),
+        header,
+        objects,
+    })
+}
+
+/// Parse one CIMXML instance file into its header and object soup.
+#[allow(clippy::too_many_lines)] // one event loop, one arm per event kind
+fn parse_general(text: &str) -> Result<CimDocument> {
     let mut reader = NsReader::from_str(text);
 
     let mut cim_namespaces = BTreeSet::new();
@@ -496,6 +572,45 @@ fn push_prop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_and_general_readers_agree_and_special_syntax_falls_back() {
+        let xml = r##"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+              xmlns:md="http://iec.ch/TC57/61970-552/ModelDescription/1#"
+              xmlns:cim="http://iec.ch/TC57/CIM100#"
+              xmlns:eu="http://iec.ch/TC57/CIM100-European#">
+          <md:FullModel rdf:about="urn:uuid:m">
+            <md:Model.profile>profile</md:Model.profile>
+          </md:FullModel>
+          <cim:Terminal rdf:ID="_t">
+            <cim:IdentifiedObject.name> ÅΩ </cim:IdentifiedObject.name>
+            <eu:Terminal.phase>AB</eu:Terminal.phase>
+            <cim:Terminal.TopologicalNode rdf:resource="#_n" />
+          </cim:Terminal>
+          <cim:TopologicalNode rdf:about="#_n"/>
+        </rdf:RDF>"##;
+        let fast = flat_document(xml).unwrap();
+        let slow = parse_general(xml).unwrap();
+        assert_eq!(fast.cim_namespaces, slow.cim_namespaces);
+        let (a, b) = (fast.header.unwrap(), slow.header.unwrap());
+        assert_eq!((a.identity, a.profiles), (b.identity, b.profiles));
+        assert_eq!(fast.objects.len(), slow.objects.len());
+        for (a, b) in fast.objects.iter().zip(&slow.objects) {
+            assert_eq!(a.class, b.class);
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.definition, b.definition);
+            assert_eq!(a.props, b.props);
+        }
+        for special in ["A&amp;B", "<![CDATA[A&B]]>", "A<!--note-->&amp;B"] {
+            let other = xml.replace("ÅΩ", special);
+            assert!(flat_document(&other).is_none());
+            let doc = parse_cimxml(&other).unwrap();
+            assert_eq!(doc.objects[0].props[0].1.as_str(), "A&B");
+        }
+        let malformed = xml.replace("</cim:Terminal>", "</cim:Load>");
+        assert!(parse_cimxml(&malformed).is_err());
+        assert!(parse_cimxml(&xml.replace("ÅΩ", "&external;")).is_err());
+    }
 
     #[test]
     fn repeated_names_share_ownership_after_namespace_resolution() {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- CGMES reads and fresh exports run faster on flat XML. The electrical
+  converter still accepts the broader CGMES syntax (#848, #1137).
+
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its
