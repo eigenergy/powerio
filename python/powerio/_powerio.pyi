@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, final, overload
 __version__: str
 _has_gridfm: bool
 __all__ = [
+    "PANIC_CODE",
+    "SIMAUTO_CODE",
     "ActivePower",
     "ApparentPower",
     "CalculationUpdate",
@@ -18,6 +20,7 @@ __all__ = [
     "Diagnostic",
     "NetworkUpdate",
     "OperatingPointUpdate",
+    "PanicException",
     "PowerIODataError",
     "PowerIOError",
     "PowerIOParseError",
@@ -48,6 +51,8 @@ __all__ = [
     "UpdateChange",
     "UpdateReport",
     "_BalancedNetwork",
+    "_BusMerge",
+    "_Collection",
     "_MulticonductorNetwork",
     "_PioModule",
     "__version__",

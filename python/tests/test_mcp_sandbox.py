@@ -462,7 +462,9 @@ def test_empty_root_entries_are_rejected(monkeypatch, tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
 def test_directory_assembly_remains_private(monkeypatch, tmp_path):
     out = tmp_path / "dataset"
-    out.mkdir(mode=0o755)
+    out.mkdir()
+    # Set the starting permissions explicitly, even under a restrictive umask.
+    out.chmod(0o755)
     (out / "keep").write_text("old")
     copytree = sandbox.shutil.copytree
 

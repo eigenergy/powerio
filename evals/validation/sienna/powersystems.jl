@@ -66,6 +66,9 @@ for name in ["case9", "case14", "case30", "case57", "case118"]
     end
 end
 if pkgversion(PowerSystems).major >= 5
+    twins = System(joinpath(exports, "powersystems-5", "duplicate_names.json"))
+    @test get_number(get_component(ACBus, twins, "SAME 2")) == 2
+    @test get_number(get_component(ACBus, twins, "SAME 3")) == 3
     for path in filter(p -> startswith(basename(p), "three_winding"), readdir(joinpath(exports,"powersystems-5"); join=true))
         restored = System(path)
         @test length(get_components(ThreeWindingTransformer, restored)) == 1

@@ -18,6 +18,17 @@ component bases and natural units into the neutral electrical model. Voltage
 angles and phase shifts change between Sienna radians and PowerIO degrees.
 Storage dispatch changes between injection and consumption sign conventions.
 
+When writing `powersystems-json`, PowerIO makes component names unique within
+each native type. Two buses named `SAME` with numbers 2 and 3 become `SAME 2`
+and `SAME 3`. Other components use their
+stable IDs when available and document IDs otherwise. If a proposed name
+already exists, the writer appends ` (2)`, ` (3)` and so on. Each rename
+produces an `EMIT.SIENNA.VALUE_SUBSTITUTED` warning. The element map keys
+use the written names. Unchanged source replay preserves the original bytes.
+PowerSystems derives arc names by joining endpoint names with ` -> `. If
+two different arcs still yield the same name, rename a bus containing
+the arrow before exporting.
+
 PowerSystems.jl distinguishes `REF` and `SLACK`. PowerIO 0.12 maps both
 labels on available buses to `BusType::Ref`. Unavailable buses become
 isolated. A `SLACK` input produces

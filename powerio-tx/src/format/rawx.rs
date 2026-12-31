@@ -527,6 +527,7 @@ pub(super) fn parse_rawx_source(
     read_detailed_connectivity(network, &mut parsed, warnings)?;
     let detailed = parsed.detailed_connectivity().clone();
     apply_regulating_terminals(network, &mut parsed, detailed.as_deref(), warnings)?;
+    super::psse::project_open_terminals(&mut parsed, warnings)?;
     parsed.check_references(FMT)?;
     Ok(parsed)
 }

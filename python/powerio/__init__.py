@@ -40,6 +40,7 @@ from collections import namedtuple
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Union
+from typing import Protocol as _Protocol
 
 from . import _powerio
 from ._guard import guard as _guard
@@ -2238,9 +2239,14 @@ def _memory_from_source(source: Any, name: Optional[str]) -> tuple[bytes, str]:
     return data, name
 
 
+class _Readable(_Protocol):
+    def read(self) -> str | bytes | bytearray | memoryview:
+        pass
+
+
 @_guard
 def parse(
-    source: Any,
+    source: str | _os.PathLike[str] | bytes | bytearray | memoryview | _Readable,
     *,
     format: Optional[str] = None,
     name: Optional[str] = None,
@@ -2252,6 +2258,11 @@ def parse(
     dss_max_properties: Optional[int] = None,
 ) -> PioModule:
     """Parse a path, file object, or bytes-like source.
+
+    For a file, use ``powerio.parse("case9.m")`` or pass a ``pathlib.Path``.
+    PowerIO uses the path and contents to detect the format. Use ``format``
+    to override detection. Pass bytes directly if already in memory, with
+    an optional ``name`` for detection and diagnostics.
 
     A string is always a path. Pass raw text through ``io.StringIO`` or
     another file object. ``sincal_multiconductor`` requires explicit format
@@ -2285,13 +2296,13 @@ def parse(
         if named_buffers is not None or acquisition_root is not None or sincal_balanced is not None or sincal_multiconductor is not None:
             raise ValueError("PyPSA binary containers are standalone sources")
         if name is not None and _path_from_source(source) is not None:
-            raise ValueError("name is only valid for memory and file object sources")
+            raise ValueError("name is only valid for memory and file object sources. Use parse(path) for a file.")
         return _pypsa_files.parse(source, binary_format, name=name)
     balanced_selection, selection = _native_selections(sincal_balanced, sincal_multiconductor)
     path = _path_from_source(source)
     if path is not None:
         if name is not None:
-            raise ValueError("name is only valid for memory and file object sources")
+            raise ValueError("name is only valid for memory and file object sources. Use parse(path) for a file.")
         if named_buffers is not None:
             raise ValueError("named_buffers applies only to memory and file object sources")
         root = _path_from_source(acquisition_root) if acquisition_root is not None else None

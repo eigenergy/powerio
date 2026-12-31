@@ -8,6 +8,12 @@
 - PowerIO IR now writes compact JSON and still reads indented files (#1130).
   Repeated DC, AC Jacobian and GridFM calculations reuse unchanged network
   inputs across scenarios (#14, #1076).
+- PowerSystems JSON now gives duplicate component names unique keys within
+  each type and reports every rename (#1132). Python shows path inputs in
+  the signature and help for `powerio.parse("case.m")`.
+- PSS/E RAW and RAWX can read a three-winding transformer whose open winding
+  names an undeclared bus. For supported fixed taps, the reader reports a
+  two-winding equivalent and preserves the original bytes for replay (#1056).
 
 ## 0.12.9
 

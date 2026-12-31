@@ -224,6 +224,35 @@ fn transformer_control_modes_and_generation_types() {
 }
 
 #[test]
+fn powersystems_duplicate_bus_names_load_in_the_native_consumer() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/case9.m");
+    let module = powerio_tx::parse(Source::open(root).unwrap()).unwrap();
+    let mut net = module.value().clone();
+    for bus in &mut net.buses_mut()[1..=2] {
+        bus.name = Some("SAME".into());
+    }
+    let out = emit_value(&net, TargetFormat::PowerSystemsJson).unwrap();
+    let recovered = powerio_tx::parse(
+        Source::from_memory("system.json", out.text.as_bytes().to_vec()).unwrap(),
+    )
+    .unwrap();
+    let buses = recovered.value().buses();
+    assert_eq!(buses[1].name.as_deref(), Some("SAME 2"));
+    assert_eq!(buses[2].name.as_deref(), Some("SAME 3"));
+    assert_eq!(
+        emit_module(&recovered, TargetFormat::PowerSystemsJson)
+            .unwrap()
+            .text,
+        out.text
+    );
+    if let Some(dir) = std::env::var_os("POWERIO_SIENNA_OUTPUT_DIR") {
+        let dir = std::path::PathBuf::from(dir).join("powersystems-5");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("duplicate_names.json"), out.text).unwrap();
+    }
+}
+
+#[test]
 fn powersystems_native_reference_cases() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data");
     for case in ["case9", "case14", "case30", "case57", "case118"] {
