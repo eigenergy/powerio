@@ -156,11 +156,16 @@ pub(super) fn branch_rating(row: &Value, k: &str, scale: f64) -> Result<f64> {
     )
 }
 fn thermal_limit(v: &Value, k: &str, scale: f64) -> Result<f64> {
-    let value = match v.get(k) {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(number(v, k)?),
-    };
-    crate::thermal_limit::scaled(crate::thermal_limit::from_option(value)?, scale)
+    let rating = crate::thermal_limit::json_rating(&v[k]).ok_or_else(|| {
+        error(format!(
+            "{k} must be a finite number in component {}",
+            v["id"]
+        ))
+    })?;
+    if rating.is_infinite() {
+        return Ok(rating);
+    }
+    crate::thermal_limit::scaled(rating, scale)
 }
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k)
@@ -1588,6 +1593,13 @@ mod tests {
             2.5
         );
         assert!(thermal_limit(&json!({"rating": -1.0}), "rating", 1.0).is_err());
+        let invalid = json!({"id":42,"rating":"Infinity"});
+        assert!(
+            thermal_limit(&invalid, "rating", 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("rating must be a finite number in component 42")
+        );
     }
     #[test]
     fn component_bases_and_natural_units_agree() {

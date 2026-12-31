@@ -1,6 +1,7 @@
 //! Numeric rating checks and format-boundary conversions.
 
-use serde::Deserialize;
+use crate::network::{BranchRatingSet, Extras};
+use serde_json::Value;
 
 use crate::{Error, Result};
 
@@ -30,16 +31,54 @@ pub(crate) fn from_option(value: Option<f64>) -> Result<f64> {
     value.map_or(Ok(f64::INFINITY), finite)
 }
 
-/// Decode the JSON spelling used by rating extensions: null means unlimited,
-/// while a numeric zero remains a finite zero rating. The field itself must
-/// still be present in the containing object.
-pub(crate) fn deserialize_unlimited_when_null<'de, D>(
-    deserializer: D,
-) -> std::result::Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+/// Decode a JSON rating. Null is unlimited, zero is finite and a
+/// nonnumeric value is foreign to this codec. The caller decides whether
+/// an absent key is allowed and where to report invalid magnitudes.
+pub(crate) fn json_rating(value: &Value) -> Option<f64> {
+    match value {
+        Value::Null => Some(f64::INFINITY),
+        _ => value.as_f64().filter(|n| n.is_finite()),
+    }
+}
+
+/// PowerModels and egret use JSON null for unlimited ratings. IR uses
+/// its own serializer, including the string "Infinity" in typed extras.
+pub(crate) fn write_sets(sets: &[BranchRatingSet]) -> Value {
+    serde_json::to_value(sets).expect("rating sets are plain JSON data")
+}
+
+/// A foreign extension must survive intact, even if only the last entry
+/// is malformed. Validate the complete array before moving any names.
+/// Negative numbers remain typed for the network's thermal-limit check.
+pub(crate) fn take_sets(extras: &mut Extras) -> Option<Vec<BranchRatingSet>> {
+    let rows = extras.get_mut("rating_sets")?.as_array_mut()?;
+    // Keep small sets exact and match Serde's 1 MiB initial allocation
+    // ceiling for an untrusted length. Valid larger arrays grow as needed.
+    let capacity = rows.len().min((1 << 20) / size_of::<BranchRatingSet>());
+    let mut sets = Vec::with_capacity(capacity);
+    for row in &*rows {
+        // Serde accepts both named and positional struct fields.
+        let (name, rate) = match row {
+            Value::Object(map) => (map.get("name")?, map.get("rate_mva")?),
+            Value::Array(pair) if pair.len() == 2 => (&pair[0], &pair[1]),
+            _ => return None,
+        };
+        name.as_str()?;
+        sets.push(BranchRatingSet::new(String::new(), json_rating(rate)?));
+    }
+    for (row, set) in rows.iter_mut().zip(&mut sets) {
+        let name = if row.is_array() {
+            row.get_mut(0)
+        } else {
+            row.get_mut("name")
+        };
+        let Some(Value::String(name)) = name else {
+            unreachable!("checked above")
+        };
+        set.name = std::mem::take(name);
+    }
+    extras.remove("rating_sets");
+    Some(sets)
 }
 
 /// Formats such as MATPOWER use zero to mean no bound.
@@ -84,23 +123,42 @@ mod tests {
 
     #[test]
     fn null_rating_deserialization_preserves_numeric_zero() {
-        #[derive(Deserialize)]
-        struct StatedRating {
-            #[serde(deserialize_with = "deserialize_unlimited_when_null")]
-            rate_mva: f64,
+        assert_eq!(json_rating(&Value::Null), Some(f64::INFINITY));
+        assert_eq!(json_rating(&0.into()), Some(0.0));
+        assert_eq!(json_rating(&12.5.into()), Some(12.5));
+        assert_eq!(json_rating(&"Infinity".into()), None);
+    }
+
+    #[test]
+    fn rating_sets_require_every_rate_and_preserve_foreign_extensions() {
+        use serde_json::json;
+        let mut extras = Extras::new();
+        for invalid in [
+            json!({"name":"missing"}),
+            json!({"name":"text","rate_mva":"Infinity"}),
+            json!(["extra", 0, 1]),
+            json!({"name":2, "rate_mva":null}),
+        ] {
+            let rows = json!([{"name":"first","rate_mva":null}, invalid]);
+            extras.insert("rating_sets".into(), rows.clone());
+            assert!(take_sets(&mut extras).is_none());
+            assert_eq!(extras["rating_sets"], rows);
         }
-
-        let unlimited: StatedRating = serde_json::from_str(r#"{"rate_mva":null}"#).unwrap();
-        let zero: StatedRating = serde_json::from_str(r#"{"rate_mva":0.0}"#).unwrap();
-        let finite: StatedRating = serde_json::from_str(r#"{"rate_mva":12.5}"#).unwrap();
-
-        assert_eq!(unlimited.rate_mva, f64::INFINITY);
-        assert_eq!(zero.rate_mva, 0.0);
-        assert_eq!(finite.rate_mva, 12.5);
-        assert_eq!(from_option(None).unwrap(), f64::INFINITY);
-        assert_eq!(from_option(Some(0.0)).unwrap(), 0.0);
-        assert!(from_option(Some(-1.0)).is_err());
-        assert!(serde_json::from_str::<StatedRating>(r#"{"rate_mva":"Infinity"}"#).is_err());
+        extras.insert(
+            "rating_sets".into(),
+            json!([{"name":"limit","rate_mva":null},["zero",-0.0],["negative",-2]]),
+        );
+        let sets = take_sets(&mut extras).unwrap();
+        assert_eq!(extras, Extras::new());
+        assert_eq!(sets[1].rate_mva.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(
+            write_sets(&sets).to_string(),
+            serde_json::to_string(&sets).unwrap()
+        );
+        assert_eq!(
+            write_sets(&sets),
+            json!([{"name":"limit","rate_mva":null},{"name":"zero","rate_mva":-0.0},{"name":"negative","rate_mva":-2.0}])
+        );
     }
 
     #[test]
