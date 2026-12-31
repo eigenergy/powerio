@@ -51,6 +51,8 @@ change in the linked pull request.
   led to [preserving three-phase delta–delta transformers in BMOPF](https://github.com/eigenergy/powerio/commit/9c9d9093c4f208597b505f9ae12ed99d64292da1).
   The [open-switch case](https://github.com/eigenergy/powerio/issues/991)
   led to [#1017](https://github.com/eigenergy/powerio/pull/1017).
+  The [compact IR proposal](https://github.com/eigenergy/powerio/issues/1130)
+  led to [#1131](https://github.com/eigenergy/powerio/pull/1131).
   The [BMOPFTools comparisons](https://github.com/eigenergy/powerio/issues/1018)
   led to fixes for [unequal winding phase counts](https://github.com/eigenergy/powerio/pull/1022),
   [center-tap limits](https://github.com/eigenergy/powerio/pull/1021) and
@@ -78,7 +80,10 @@ change in the linked pull request.
   [#631](https://github.com/eigenergy/powerio/pull/631), and wrote the
   MG-RAVENS JSON readers and writers for both profiles
   ([#27](https://github.com/eigenergy/powerio/issues/27)), whose commits
-  this repository carries.
+  this repository carries. The
+  [Sienna retention review](https://github.com/eigenergy/powerio/pull/821#discussion_r4508245321)
+  prompted [#824](https://github.com/eigenergy/powerio/issues/824) and
+  [#1136](https://github.com/eigenergy/powerio/pull/1136).
 - [qian-harvard](https://github.com/qian-harvard) reported and cross-checked
   PSS/E reader defects against actual exports in
   [#592](https://github.com/eigenergy/powerio/issues/592), then implemented
@@ -95,6 +100,14 @@ change in the linked pull request.
   [#1125](https://github.com/eigenergy/powerio/pull/1125), and the DYR
   documentation gap in [#958](https://github.com/eigenergy/powerio/issues/958),
   addressed in [#1123](https://github.com/eigenergy/powerio/pull/1123).
+  The reports on [duplicate PowerSystems names](https://github.com/eigenergy/powerio/issues/1132)
+  and [open transformer windings](https://github.com/eigenergy/powerio/issues/1056)
+  led to [#1135](https://github.com/eigenergy/powerio/pull/1135).
+  The same contributor tracked repeated work in [#1134](https://github.com/eigenergy/powerio/issues/1134)
+  and Sienna retention in [#824](https://github.com/eigenergy/powerio/issues/824),
+  addressed in
+  [#1133](https://github.com/eigenergy/powerio/pull/1133) and
+  [#1136](https://github.com/eigenergy/powerio/pull/1136).
 
 These are selected merged contributions for each listed person, not a complete
 catalog of their work. See [Contributor credit](CONTRIBUTING.md#contributor-credit)

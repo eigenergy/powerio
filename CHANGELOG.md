@@ -2,22 +2,24 @@
 
 ## Unreleased
 
-- Sienna and PowerSystems imports store fewer duplicate electrical fields
-  in PowerIO IR. Source-only fields and associations stay in the module,
-  and older files with full documents still load (#824).
+## 0.12.10
 
+- Python now shows the direct path form `powerio.parse("case.m")` in its
+  signature and help. PowerSystems JSON exports give duplicate component
+  names unique keys within each type and report each rename (#1132, #1135).
+- PSS/E RAW and RAWX accept a fixed three-winding transformer when its
+  only missing bus is on the open winding. The reader reports the
+  two-winding equivalent. Replay preserves the original record (#1056, #1135).
+- PowerIO IR now writes compact JSON and still reads indented files
+  (#1130, #1131, @frederikgeth). Repeated DC, AC Jacobian and GridFM
+  calculations reuse unchanged network inputs (#14, #1076, #1131).
 - PyPSA NetCDF and HDF5 exports now import the network once per time series.
-  Sienna bundles use fewer JSON passes and store numeric arrays as base64 in
-  IR. Older lists still load. Export new arrays with an updated wheel (#848).
-- PowerIO IR now writes compact JSON and still reads indented files (#1130).
-  Repeated DC, AC Jacobian and GridFM calculations reuse unchanged network
-  inputs across scenarios (#14, #1076).
-- PowerSystems JSON now gives duplicate component names unique keys within
-  each type and reports every rename (#1132). Python shows path inputs in
-  the signature and help for `powerio.parse("case.m")`.
-- PSS/E RAW and RAWX can read a three-winding transformer whose open winding
-  names an undeclared bus. For supported fixed taps, the reader reports a
-  two-winding equivalent and preserves the original bytes for replay (#1056).
+  Sienna bundles store numeric arrays as base64 in IR. Older lists still
+  load. Use an updated wheel to export new arrays (#1133, #1134).
+- Sienna and PowerSystems imports keep fewer duplicate electrical fields
+  in IR. Read electrical values from the typed network. Source-only fields
+  and associations stay in the module. Older IR files with full documents
+  still load (#824, #1136).
 
 ## 0.12.9
 
