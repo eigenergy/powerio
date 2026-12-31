@@ -165,6 +165,18 @@ fn bench_dc_scenarios(c: &mut Criterion) {
             }
         });
     });
+    c.bench_function("dc_rhs_1000_case118", |b| {
+        b.iter(|| {
+            let mut ops = DcOperators::build(black_box(&instances[0])).unwrap();
+            black_box(ops.reference_constrained_matrix().unwrap());
+            black_box(ops.reference_constrained_rows().unwrap());
+            black_box(ops.calc_reference_constrained_rhs().unwrap());
+            for instance in &instances[1..] {
+                ops.update(black_box(instance)).unwrap();
+                black_box(ops.calc_reference_constrained_rhs().unwrap());
+            }
+        });
+    });
 }
 
 fn bench_dcopf_parts(c: &mut Criterion) {

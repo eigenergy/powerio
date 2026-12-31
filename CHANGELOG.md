@@ -22,6 +22,9 @@
 - PowerIO IR now writes compact JSON and still reads indented files
   (#1130, #1131, @frederikgeth). Repeated DC, AC Jacobian and GridFM
   calculations reuse unchanged network inputs (#14, #1076, #1131).
+- Rust DC solvers can borrow the grounded matrix and its row mapping and
+  calculate just the right hand side after an injection update
+  (#1126, @BurhanAbdullah).
 - PyPSA NetCDF and HDF5 exports now import the network once per time series.
   Sienna bundles store numeric arrays as base64 in IR. Older lists still
   load. Use an updated wheel to export new arrays (#1133, #1134).

@@ -13,14 +13,11 @@
 //! ```
 //!
 //! and the nodal balance is `p_bus = -B * va + p_shift`, all in per unit on
-//! the network MVA base. The reference constrained linear system a solver
-//! factors is stated over the internal positive factor weights (the positive
-//! semidefinite Laplacian, the negation of the public susceptances), with the
-//! sign conversion confined to filling public results.
+//! the network MVA base. The reference constrained system uses the weighted
+//! Laplacian `L = -B`, the negation of the public bus susceptance matrix.
 //!
-//! Injections update in place from the instance's specifications; the network
-//! dependent matrices are built once and an operating point update never
-//! reconstructs them.
+//! Injection-only updates refresh the specifications in place and keep the
+//! grounded matrix. Changing the reference rows or angles invalidates the cache.
 
 use std::sync::{Arc, OnceLock};
 
@@ -58,21 +55,28 @@ struct Grounded {
     reference_load: Vec<f64>,
 }
 
+impl Grounded {
+    fn rhs(&self, net_injection: &[f64]) -> Vec<f64> {
+        self.retained_rows
+            .iter()
+            .map(|&row| net_injection[row] - self.shift[row] - self.reference_load[row])
+            .collect()
+    }
+}
+
 /// The stable row identity a mapping row reports: the element uid when one
 /// exists, else `table:row`.
 fn row_identity(uid: Option<&str>, table: &str, row: usize) -> String {
     uid.map_or_else(|| format!("{table}:{row}"), str::to_owned)
 }
 
-/// The reference constrained linear system: the positive definite matrix a
-/// sparse solver factors, its right hand side, and the mapping from reduced
-/// rows back to bus rows.
+/// The reference constrained linear system for a sparse solver, including
+/// the mapping from reduced rows back to bus rows.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ReferenceConstrainedSystem {
-    /// The reference grounded positive semidefinite matrix, `n - r` square:
-    /// the internal positive factor weights, the negation of the public bus
-    /// susceptance matrix with the reference rows and columns removed.
+    /// The grounded matrix, `n - r` square. This is the weighted Laplacian
+    /// `L = -B` with the reference rows and columns removed.
     pub matrix: SparseMatrix,
     /// The right hand side: net injection minus phase shift injection at the
     /// retained buses, plus coupling from eliminated reference buses, per unit.
@@ -146,7 +150,7 @@ pub struct DcOperators {
     reference_rows: Vec<usize>,
     /// The stated reference angle, radians, dense over every bus row.
     /// Meaningful only at a row listed in `reference_rows`; every other row
-    /// holds zero and is never read.
+    /// holds zero for the Laplacian product.
     reference_va_radians: Vec<f64>,
     branch_susceptance_formula: BranchSusceptanceFormula,
 }
@@ -300,8 +304,8 @@ impl DcOperators {
     }
 
     /// Refresh the injection vectors and reference rows from the instance's
-    /// current specifications. The network dependent matrices are untouched:
-    /// an operating point update goes through here and reconstructs nothing.
+    /// current specifications. Injection-only changes keep the cached system.
+    /// Changing reference rows or angles clears it until the next request.
     ///
     /// # Errors
     /// The source bus specification axis differs from the built axis, or the
@@ -517,7 +521,7 @@ impl DcOperators {
     /// `p_shift = Aᵀ * (b .* shift)` in bus order.
     #[must_use]
     pub fn calc_bus_phase_shift_injection(&self) -> Vec<f64> {
-        // The positive factor weight is the negated public susceptance; the
+        // The factor weight is the negated public susceptance; the
         // scatter is the crate's one phase shift withdrawal over it.
         crate::matrix::calc_dc_phase_shift_withdrawal(
             self.bus_ids.len(),
@@ -546,7 +550,7 @@ impl DcOperators {
                 ),
             ));
         }
-        // The positive factor weight is the negated public susceptance; the
+        // The factor weight is the negated public susceptance; the
         // flow is the crate's one DC flow over it.
         Ok(crate::matrix::calc_dc_branch_flow(
             voltage_angles,
@@ -572,15 +576,48 @@ impl DcOperators {
         ))
     }
 
-    /// Calculate the reference constrained linear system over the internal positive
-    /// factor weights: the reference grounded positive semidefinite matrix
-    /// `L = -B` with reference rows and columns removed, and the right hand
-    /// side at the retained buses is `p - p_shift` (from `p = -B va +
-    /// p_shift`) plus the coupling carried in from every eliminated
-    /// reference bus's stated angle, radians, so `L_grounded va = rhs`
-    /// solves the stated problem with each reference bus fixed at the angle
-    /// it states rather than at zero. Sign conversion from the public
-    /// susceptances is confined to this fill.
+    /// Borrow the weighted Laplacian `L = -B` with reference rows and columns removed.
+    /// Positive weights and a reference in every island give a positive definite
+    /// matrix. Negative weights or an ungrounded island can invalidate that assumption.
+    ///
+    /// The first request for any part of the system fills the cache. Injection
+    /// updates reuse it. A change to reference rows or angles invalidates it.
+    ///
+    /// A solver can factor this matrix once, end the borrow, then call
+    /// [`Self::calc_reference_constrained_rhs`] after each injection-only
+    /// [`Self::update`]. A change to the reference rows requires a new factorization.
+    ///
+    /// # Errors
+    /// An instance with no reference row.
+    pub fn reference_constrained_matrix(&self) -> Result<&SparseMatrix, Error> {
+        Ok(&self.grounded()?.matrix)
+    }
+
+    /// Borrow the mapping from reduced rows to dense bus rows for the current
+    /// [`Self::reference_constrained_matrix`] and right hand side.
+    ///
+    /// # Errors
+    /// An instance with no reference row.
+    pub fn reference_constrained_rows(&self) -> Result<&[usize], Error> {
+        Ok(&self.grounded()?.retained_rows)
+    }
+
+    /// Calculate the per unit right hand side in [`Self::reference_constrained_rows`]
+    /// order, including phase shifts and the stated reference angles. This
+    /// returns the same vector as [`Self::calc_reference_constrained_system`]
+    /// without copying the matrix or row mapping.
+    ///
+    /// # Errors
+    /// An instance with no reference row.
+    pub fn calc_reference_constrained_rhs(&self) -> Result<Vec<f64>, Error> {
+        Ok(self.grounded()?.rhs(&self.net_injection))
+    }
+
+    /// Calculate the complete reference constrained linear system. The matrix
+    /// is [`Self::reference_constrained_matrix`] and the right hand side is
+    /// `p - p_shift - L va_ref` at retained buses, with `va_ref` in radians
+    /// and zero outside the reference rows. Solving `L_grounded va = rhs`
+    /// fixes each reference bus at its stated angle.
     ///
     /// The first call caches the grounded matrix and RHS corrections until
     /// the reference rows or angles change. Each result owns its matrix,
@@ -589,13 +626,22 @@ impl DcOperators {
     /// # Errors
     /// An instance with no reference row.
     pub fn calc_reference_constrained_system(&self) -> Result<ReferenceConstrainedSystem, Error> {
+        let grounded = self.grounded()?;
+        Ok(ReferenceConstrainedSystem {
+            matrix: grounded.matrix.clone(),
+            retained_rows: grounded.retained_rows.clone(),
+            rhs: grounded.rhs(&self.net_injection),
+        })
+    }
+
+    fn grounded(&self) -> Result<&Grounded, Error> {
         if self.reference_rows.is_empty() {
             return Err(Error::new(
                 &codes::BUILD_INSTANCE_NO_REFERENCE_BUS,
                 "the instance states no reference bus to ground the system",
             ));
         }
-        let grounded = self.grounded.get_or_init(|| {
+        Ok(self.grounded.get_or_init(|| {
             let weights: Vec<f64> = self.branch_susceptance.iter().map(|b| -b).collect();
             let laplacian = crate::matrix::calc_weighted_laplacian(&self.incidence, &weights);
             let grounding = crate::matrix::Grounding::new(&self.reference_rows);
@@ -605,18 +651,7 @@ impl DcOperators {
                 shift: self.calc_bus_phase_shift_injection(),
                 reference_load: reference_load(&laplacian, &self.reference_va_radians),
             })
-        });
-        Ok(ReferenceConstrainedSystem {
-            matrix: grounded.matrix.clone(),
-            retained_rows: grounded.retained_rows.clone(),
-            rhs: grounded
-                .retained_rows
-                .iter()
-                .map(|&row| {
-                    self.net_injection[row] - grounded.shift[row] - grounded.reference_load[row]
-                })
-                .collect(),
-        })
+        }))
     }
 }
 
@@ -677,7 +712,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn injection_edits_keep_the_grounded_projection() {
+    fn rhs_initializes_the_lazy_projection_and_clones_keep_their_own_injections() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/case118.m");
         let net = powerio_tx::parse(powerio_core::Source::open(path).unwrap())
             .unwrap()
@@ -685,13 +720,17 @@ mod tests {
         let mut ops =
             DcOperators::build(&DcPfInstance::from_network(net.clone()).unwrap()).unwrap();
         assert!(ops.grounded.get().is_none());
-        ops.calc_reference_constrained_system().unwrap();
-        for k in 1..=1000 {
-            let mut edited = net.clone();
-            edited.loads_mut()[0].p += f64::from(k) / 100.0;
-            ops.update(&DcPfInstance::from_network(edited).unwrap())
-                .unwrap();
-            assert!(ops.grounded.get().is_some());
-        }
+        let rhs = ops.calc_reference_constrained_rhs().unwrap();
+        let snapshot = ops.clone();
+        let mut edited = net;
+        edited.loads_mut()[0].p += 1.0;
+        ops.update(&DcPfInstance::from_network(edited).unwrap())
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            ops.grounded.get().unwrap(),
+            snapshot.grounded.get().unwrap()
+        ));
+        assert_ne!(ops.calc_reference_constrained_rhs().unwrap(), rhs);
+        assert_eq!(snapshot.calc_reference_constrained_rhs().unwrap(), rhs);
     }
 }

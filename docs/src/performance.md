@@ -92,6 +92,13 @@ reference corrections. Changing reference angles or rows invalidates that
 cache. A change to branch parameters, topology, bus order, formula or base
 requires a new build. Factorization and solves remain downstream.
 
+For an external solver that keeps its own factors, compare
+`dc_rhs_1000_case118` with `dc_batch_1000_case118`. The former borrows
+`DcOperators::reference_constrained_matrix` and the reduced bus mapping
+from `reference_constrained_rows` once, then calculates only the right hand
+side with `calc_reference_constrained_rhs` for each scenario. Both benchmarks
+include construction and checked updates. Neither times a solve.
+
 GridFM batches reuse the previous scenario's sorted Y bus rows when the
 lowered bus order, active branch parameters and shunts agree. Loads, dispatch
 and ratings can vary. Each scenario keeps its ID, branch records and flows.

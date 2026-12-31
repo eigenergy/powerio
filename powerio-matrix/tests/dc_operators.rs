@@ -406,6 +406,47 @@ fn zero_impedance_refuses_and_the_merge_resolves() {
 }
 
 #[test]
+fn case118_injection_batch_reuses_the_grounded_matrix_for_1000_scenarios() {
+    let network = case118();
+    let original = DcPfInstance::from_network(network.clone()).unwrap();
+    let mut operators = DcOperators::build(&original).unwrap();
+    let baseline = operators.calc_reference_constrained_system().unwrap();
+    let matrix_storage = operators
+        .reference_constrained_matrix()
+        .unwrap()
+        .data()
+        .as_ptr();
+    let row_storage = operators.reference_constrained_rows().unwrap().as_ptr();
+    assert_ne!(matrix_storage, baseline.matrix.data().as_ptr());
+
+    for scenario in 1..=1_000 {
+        let mut edited = network.clone();
+        for load in edited.loads_mut() {
+            load.p *= 1.0 + f64::from(scenario) * 1e-5;
+        }
+        let instance = DcPfInstance::from_network(edited).unwrap();
+        operators.update(&instance).unwrap();
+
+        let rhs = operators.calc_reference_constrained_rhs().unwrap();
+        let matrix = operators.reference_constrained_matrix().unwrap();
+        let rows = operators.reference_constrained_rows().unwrap();
+        assert_eq!(matrix.data().as_ptr(), matrix_storage);
+        assert_eq!(rows.as_ptr(), row_storage);
+        assert_eq!(rows, baseline.retained_rows);
+        assert_ne!(rhs, baseline.rhs);
+        if scenario == 1_000 {
+            let fresh = DcOperators::build(&instance)
+                .unwrap()
+                .calc_reference_constrained_system()
+                .unwrap();
+            assert_eq!(*matrix, fresh.matrix);
+            assert_eq!(rows, fresh.retained_rows);
+            assert_eq!(rhs, fresh.rhs);
+        }
+    }
+}
+
+#[test]
 fn injection_updates_preserve_operator_storage() {
     let net = case9();
     let instance = DcPfInstance::from_network(net.clone()).unwrap();
@@ -1157,6 +1198,8 @@ fn scenario_refresh_matches_independent_dc_solves() {
     net.branches_mut()[1].in_service = false;
     ops.update(&DcPfInstance::from_network(net).unwrap())
         .unwrap_err();
+    assert_eq!(ops.calc_reference_constrained_rhs().unwrap(), before.rhs);
+    assert_eq!(ops.reference_constrained_matrix().unwrap(), &before.matrix);
     assert_eq!(ops.calc_reference_constrained_system().unwrap(), before);
 }
 
@@ -1164,20 +1207,33 @@ fn scenario_refresh_matches_independent_dc_solves() {
 fn changing_reference_angles_or_rows_refreshes_grounding() {
     let mut net = case9();
     let mut ops = DcOperators::build(&DcPfInstance::from_network(net.clone()).unwrap()).unwrap();
-    for (kind, angle) in [
-        (BusType::Pv, 0.0),
-        (BusType::Pv, 10.0),
-        (BusType::Ref, 10.0),
-        (BusType::Pv, 0.0),
+    let initial_rows = ops.reference_constrained_rows().unwrap().to_vec();
+    for (first, second, angle) in [
+        (BusType::Ref, BusType::Pv, 0.0),
+        (BusType::Ref, BusType::Pv, 10.0),
+        (BusType::Ref, BusType::Ref, 10.0),
+        (BusType::Ref, BusType::Pv, 0.0),
+        (BusType::Pv, BusType::Ref, 0.0),
     ] {
+        net.buses_mut()[0].kind = first;
         net.buses_mut()[0].va = angle;
-        net.buses_mut()[1].kind = kind;
+        net.buses_mut()[1].kind = second;
+        net.buses_mut()[1].va = 0.0;
         let instance = DcPfInstance::from_network(net.clone()).unwrap();
         ops.update(&instance).unwrap();
-        let fresh = DcOperators::build(&instance).unwrap();
+        let fresh = DcOperators::build(&instance)
+            .unwrap()
+            .calc_reference_constrained_system()
+            .unwrap();
         assert_eq!(
-            ops.calc_reference_constrained_system().unwrap(),
-            fresh.calc_reference_constrained_system().unwrap()
+            ops.reference_constrained_rows().unwrap(),
+            fresh.retained_rows
         );
+        assert_eq!(ops.reference_constrained_matrix().unwrap(), &fresh.matrix);
+        assert_eq!(ops.calc_reference_constrained_rhs().unwrap(), fresh.rhs);
+        assert_eq!(ops.calc_reference_constrained_system().unwrap(), fresh);
     }
+    let swapped_rows = ops.reference_constrained_rows().unwrap();
+    assert_eq!(swapped_rows.len(), initial_rows.len());
+    assert_ne!(swapped_rows, initial_rows);
 }
