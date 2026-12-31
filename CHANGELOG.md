@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CGMES reads and fresh exports run faster on flat XML. The electrical
+  converter still accepts the broader CGMES syntax (#848, #1137).
 - BMOPF reads older drafts with fewer allocations and looks up regulator
   voltages by bus. PowerModels JSON and Sienna share the same handling of
   unlimited ratings. Their JSON spelling stays unchanged (#848).
