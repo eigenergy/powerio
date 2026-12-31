@@ -2,15 +2,6 @@
 
 ## Unreleased
 
-- Rust and Python users can query source properties across unpacked CIM
-  profiles and write them back with the read-only `CimProfiles` view
-  (#848, #1138).
-- CGMES reads and fresh exports run faster on flat XML. The electrical
-  converter still accepts the broader CGMES syntax (#848, #1137).
-- BMOPF reads older drafts with fewer allocations and looks up regulator
-  voltages by bus. PowerModels JSON and Sienna share the same handling of
-  unlimited ratings. Their JSON spelling stays unchanged (#848).
-
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its
@@ -29,6 +20,15 @@
   in IR. Read electrical values from the typed network. Source-only fields
   and associations stay in the module. Older IR files with full documents
   still load (#824, #1136).
+- Rust and Python users can query source properties across unpacked CIM
+  profiles and write them back with the read-only `CimProfiles` view
+  (#848, #1138).
+- CGMES reads and fresh exports run faster on flat XML. The electrical
+  converter still accepts the broader CGMES syntax (#848, #1137).
+- BMOPF reads older drafts with fewer allocations and looks up regulator
+  voltages by bus. PowerModels and egret JSON also use fewer allocations
+  for named rating sets. The meaning of zero and unlimited ratings stays
+  the same in each format (#848, #1127, #1142, @BurhanAbdullah).
 
 ## 0.12.9
 
