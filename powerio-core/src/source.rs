@@ -688,6 +688,66 @@ impl Source {
         }
     }
 
+    /// Internal single-pass reader for formats that consume a directory
+    /// without retaining source bytes. A shared or previously acquired source
+    /// must still observe the same snapshots and budgets as `buffer`.
+    #[doc(hidden)]
+    pub fn __visit_entries<E>(
+        mut self,
+        names: &[crate::ArtifactPath],
+        convert: impl Fn(&Error) -> E,
+        mut visit: impl FnMut(&crate::ArtifactPath, &mut dyn Read, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let acquisition = match Arc::get_mut(&mut self.provider) {
+            Some(SourceProvider::Directory { acquisition })
+                if acquisition.lock().cache.is_empty() =>
+            {
+                Some(acquisition)
+            }
+            _ => None,
+        };
+        if let Some(acquisition) = acquisition {
+            let mut state = acquisition.lock();
+            for name in names {
+                let key = name.as_str();
+                let segments = resolve_segments(&[], key).map_err(|e| convert(&e))?;
+                let (mut file, budget) = acquisition
+                    .open_entry(&mut state, &segments, key, u64::MAX)
+                    .map_err(|e| convert(&e))?;
+                let size = checked_length(&file, key, budget).map_err(|e| convert(&e))?;
+                let mut reader = file.by_ref().take(size as u64);
+                visit(name, &mut reader, size)?;
+                // Require exact consumption and probe one extra byte for growth.
+                if reader.limit() != 0
+                    || file.read(&mut [0]).map_err(|cause| {
+                        convert(
+                            &Error::new(
+                                &crate::codes::READ_IO_READ,
+                                format!("cannot read source buffer `{key}`"),
+                            )
+                            .with_cause(cause),
+                        )
+                    })? != 0
+                {
+                    return Err(convert(&Error::new(
+                        &crate::codes::READ_IO_SOURCE_CHANGED,
+                        format!("source buffer `{key}` changed length while it was read"),
+                    )));
+                }
+                state.files += 1;
+                state.bytes += size as u64;
+            }
+        } else {
+            for name in names {
+                let buffer = self.buffer(name).map_err(|e| convert(&e))?;
+                let mut bytes = buffer.bytes();
+                let size = bytes.len();
+                visit(name, &mut bytes, size)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Acquire and retain one file of a directory source by its root relative
     /// name.
     pub fn buffer(&self, name: &crate::ArtifactPath) -> Result<SourceBuffer, Error> {
@@ -1074,29 +1134,13 @@ impl FileAcquisition {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Read and retain one file beneath the root. The lock is held across the
-    /// read so a file is read once, retained once, and charged once even under
-    /// concurrent requests. The remaining byte budget bounds the allocation
-    /// itself: it is computed before the read and handed to the reader, so a
-    /// file that would overrun the budget is refused before its bytes are
-    /// reserved.
-    fn acquire(&self, segments: &[String]) -> Result<SourceBuffer, Error> {
-        self.acquire_with_limit(segments, u64::MAX)
-    }
-
-    fn acquire_with_limit(
+    fn open_entry(
         &self,
+        state: &mut AcquisitionState,
         segments: &[String],
+        key: &str,
         max_bytes: u64,
-    ) -> Result<SourceBuffer, Error> {
-        let key = segments.join("/");
-        let mut state = self.lock();
-        if let Some(buffer) = state.cache.get(&key) {
-            if buffer.bytes().len() as u64 > max_bytes {
-                return Err(ReadBudget::ReferencedBuffer(max_bytes).exceeded(&key));
-            }
-            return Ok(buffer.clone());
-        }
+    ) -> Result<(std::fs::File, ReadBudget), Error> {
         if state.files >= MAX_REFERENCED_FILES {
             return Err(Error::new(
                 &crate::codes::READ_IO_REFERENCE_BUDGET,
@@ -1127,6 +1171,33 @@ impl FileAcquisition {
                 .with_cause(error)
             }
         })?;
+        Ok((file, budget))
+    }
+
+    /// Read and retain one file beneath the root. The lock is held across the
+    /// read so a file is read once, retained once, and charged once even under
+    /// concurrent requests. The remaining byte budget bounds the allocation
+    /// itself: it is computed before the read and handed to the reader, so a
+    /// file that would overrun the budget is refused before its bytes are
+    /// reserved.
+    fn acquire(&self, segments: &[String]) -> Result<SourceBuffer, Error> {
+        self.acquire_with_limit(segments, u64::MAX)
+    }
+
+    fn acquire_with_limit(
+        &self,
+        segments: &[String],
+        max_bytes: u64,
+    ) -> Result<SourceBuffer, Error> {
+        let key = segments.join("/");
+        let mut state = self.lock();
+        if let Some(buffer) = state.cache.get(&key) {
+            if buffer.bytes().len() as u64 > max_bytes {
+                return Err(ReadBudget::ReferencedBuffer(max_bytes).exceeded(&key));
+            }
+            return Ok(buffer.clone());
+        }
+        let (file, budget) = self.open_entry(&mut state, segments, &key, max_bytes)?;
         let bytes = read_open_file(file, &key, budget)?;
         let directory = segments[..segments.len() - 1].to_vec();
         let buffer = SourceBuffer::new(SourceId::new(&key)?, key.clone(), bytes, directory);
@@ -1290,13 +1361,7 @@ fn listing_error(display: &str, cause: std::io::Error) -> Error {
     }
 }
 
-/// Read an already opened regular file completely. The handle was opened with
-/// symbolic links refused, and the regular file check runs on the open
-/// descriptor, so no path is consulted twice. The budget bounds the
-/// allocation itself: a file whose declared length exceeds it is refused
-/// before any bytes are reserved, and the reader is capped so a file that
-/// grows past the bound during the read is refused rather than read.
-fn read_open_file(file: std::fs::File, name: &str, budget: ReadBudget) -> Result<Arc<[u8]>, Error> {
+fn checked_length(file: &std::fs::File, name: &str, budget: ReadBudget) -> Result<usize, Error> {
     let max_bytes = budget.bytes();
     let metadata = file.metadata().map_err(|cause| {
         Error::new(
@@ -1322,6 +1387,19 @@ fn read_open_file(file: std::fs::File, name: &str, budget: ReadBudget) -> Result
         )
         .with_cause(cause)
     })?;
+    Ok(capacity)
+}
+
+/// Read an already opened regular file completely. The handle was opened with
+/// symbolic links refused, and the regular file check runs on the open
+/// descriptor, so no path is consulted twice. The budget bounds the
+/// allocation itself: a file whose declared length exceeds it is refused
+/// before any bytes are reserved, and the reader is capped so a file that
+/// grows past the bound during the read is refused rather than read.
+fn read_open_file(file: std::fs::File, name: &str, budget: ReadBudget) -> Result<Arc<[u8]>, Error> {
+    let max_bytes = budget.bytes();
+    let capacity = checked_length(&file, name, budget)?;
+    let declared_length = capacity as u64;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(capacity).map_err(|cause| {
         Error::new(
@@ -2447,6 +2525,73 @@ mod tests {
         assert_eq!(source.acquisition_byte_limit().unwrap(), 7);
         let directory = Source::open_with_limits(&root, lookup(Some("1"), Some("5"))).unwrap();
         assert_eq!(directory.acquisition_byte_limit().unwrap(), 5);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn streaming_visits_bound_allocations_and_charge_all_entries() {
+        let root = test_root("visit");
+        std::fs::create_dir(&root).unwrap();
+        let size = 4 * 1024 * 1024;
+        std::fs::File::create(root.join("a.xml"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        std::fs::write(root.join("b.xml"), b"extra").unwrap();
+        let source = Source::open_with_limits(&root, |var| {
+            (var == REFERENCED_LIMIT_VAR).then(|| OsString::from(size.to_string()))
+        })
+        .unwrap();
+        let names = source.entry_names().unwrap();
+        let mut visited = 0;
+        let (result, allocated) = measured_bytes(|| {
+            source.__visit_entries(&names, ToString::to_string, |_, reader, len| {
+                assert_eq!(len as u64, size);
+                assert_eq!(std::io::copy(reader, &mut std::io::sink()).unwrap(), size);
+                visited += 1;
+                Ok(())
+            })
+        });
+        assert_eq!(visited, 1);
+        assert!(result.unwrap_err().contains("acquisition budget"));
+        assert!(allocated < 512 * 1024, "allocated {allocated} bytes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn streaming_rejects_growth_and_respects_shared_snapshots() {
+        use std::io::Write;
+        let root = test_root("changing");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("a.xml");
+        std::fs::write(&path, b"first").unwrap();
+        let source = Source::open(&root).unwrap();
+        let names = source.entry_names().unwrap();
+        let error = source
+            .__visit_entries(&names, ToString::to_string, |_, reader, _| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"!")
+                    .unwrap();
+                assert_eq!(std::io::copy(reader, &mut std::io::sink()).unwrap(), 5);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("changed length"), "{error}");
+
+        let source = Source::open(&root).unwrap();
+        for copy in [source.clone(), source] {
+            copy.__visit_entries(&names, ToString::to_string, |_, reader, _| {
+                let mut data = String::new();
+                reader.read_to_string(&mut data).unwrap();
+                assert_eq!(data, "first!");
+                Ok(())
+            })
+            .unwrap();
+            std::fs::write(&path, b"second").unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
