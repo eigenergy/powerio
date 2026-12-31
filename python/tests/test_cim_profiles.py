@@ -56,9 +56,11 @@ def test_merge_query_and_regenerate(tmp_path):
     [
         profile(EQ + EQ),
         profile(EQ.replace("&amp;", "&undeclared;")),
+        profile(EQ.replace("#_level", "#_level&amp")),
         profile(EQ.replace("&amp;", "&#1;")),
         profile(EQ.replace("&amp;", "\x00")),
         '<?xml version="1.0" encoding="ISO-8859-1"?>' + profile(EQ),
+        '<?xml version="1.1"?>' + profile(EQ.replace("A &amp; B", "A\u0085B")),
         profile(EQ.replace("A &amp; B", "<cim:Nested/>")),
         profile(EQ.replace("</cim:ConformLoad>", "</cim:Other>")),
         profile(EQ.replace('rdf:ID="_load"', 'rdf:ID="_load" xmlns:cim="urn:other"')),
@@ -73,11 +75,15 @@ def test_rejects_invalid_or_unsupported_input(tmp_path, xml):
 
 def test_mixed_versions_and_total_acquisition_budget(tmp_path, monkeypatch):
     (tmp_path / "eq.xml").write_text(profile(EQ))
-    (tmp_path / "ssh.xml").write_text(profile(SSH).replace("CIM100#", "2013/CIM-schema-cim16#"))
+    (tmp_path / "ssh.xml").write_text(
+        profile(SSH).replace("CIM100#", "2013/CIM-schema-cim16#")
+    )
     with pytest.raises(powerio.PowerIOError, match="mixed CIM"):
         powerio.CimProfiles.read(tmp_path)
     (tmp_path / "ssh.xml").write_text(profile(SSH))
-    monkeypatch.setenv("POWERIO_MAX_REFERENCED_BYTES", str(len(profile(EQ)) + len(profile(SSH)) - 1))
+    monkeypatch.setenv(
+        "POWERIO_MAX_REFERENCED_BYTES", str(len(profile(EQ)) + len(profile(SSH)) - 1)
+    )
     with pytest.raises(powerio.PowerIOError):
         powerio.CimProfiles.read(tmp_path)
 
@@ -94,6 +100,41 @@ def test_literal_line_breaks_and_fragment_ids(tmp_path):
     out = tmp_path / "out"
     data.write(out)
     assert ET.parse(out / "source.xml").getroot()[0][0].text == "A\nB\nC\r&<"
+
+
+def test_attribute_whitespace_and_references_round_trip(tmp_path):
+    source = tmp_path / "in"
+    source.mkdir()
+    eq = EQ.replace(' rdf:ID="_load">', '\n  rdf:ID = "_lo&#97;d" >').replace(
+        ' rdf:resource="#_level"/>',
+        '\t rdf:resource = "https://example.org/a?x=1&amp;y=&quot;2&quot;&#10;\tz" />',
+    )
+    (source / "eq.xml").write_text(profile(eq).replace("</rdf:RDF>", "</rdf:RDF\t>"))
+    (source / "ssh.xml").write_text(profile(SSH.replace("#_load", "&#35;_load")))
+    profiles = powerio.CimProfiles.read(source)
+    out = tmp_path / "out"
+    profiles.write(out)
+    for path in source.glob("*.xml"):
+        expected = [elem.attrib for elem in ET.parse(path).iter()]
+        assert [elem.attrib for elem in ET.parse(out / path.name).iter()] == expected
+    for data in (profiles, powerio.CimProfiles.read(out)):
+        assert len(data) == 1
+        assert data.ids("ConformLoad") == ["load"]
+        assert data.values("load", "Equipment.inService") == ["true"]
+        assert data.values("load", "Equipment.EquipmentContainer") == [
+            'https://example.org/a?x=1&y="2"\n z'
+        ]
+
+
+def test_header_and_object_must_not_share_a_query_key(tmp_path):
+    root = ROOT.replace(
+        "<rdf:RDF",
+        '<rdf:RDF xmlns:md="http://iec.ch/TC57/61970-552/ModelDescription/1#"',
+    )
+    header = '<md:FullModel rdf:about="urn:uuid:load"/>'
+    (tmp_path / "eq.xml").write_text(root + header + EQ + "</rdf:RDF>")
+    with pytest.raises(powerio.PowerIOError, match="model header and object"):
+        powerio.CimProfiles.read(tmp_path)
 
 
 def test_refuses_to_skip_archived_profiles(tmp_path):

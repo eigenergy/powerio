@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
 use powerio_core::{ArtifactPath, Destination, EmitResult, Fidelity, MemoryArtifact, Source};
+use quick_xml::events::attributes::{Attr, Attribute};
 
 use super::flat::{self, Item};
 use super::xml::bare_id;
@@ -107,6 +108,17 @@ fn append_literal(values: &mut String, value: &str) -> bool {
     true
 }
 
+// Normalize before indexing so an escaped fragment joins the same
+// subject as its literal spelling in another file.
+fn append_attribute(values: &mut String, name: &str, value: &str) -> bool {
+    let attr = Attribute::from(Attr::DoubleQ(name, value));
+    let Ok(decoded) = crate::format::xml::attribute_value(&attr) else {
+        return false;
+    };
+    values.push_str(&decoded);
+    true
+}
+
 impl Section {
     fn read(
         index: usize,
@@ -132,29 +144,15 @@ impl Section {
                     class,
                     id,
                     definition,
-                } => {
-                    let key = bare_id(id);
-                    invalid |= key.is_empty();
-                    let start = rows.len() as u32;
-                    if let Some(last) = parts.last_mut() {
-                        last.end = start;
-                    }
-                    parts.push(Part {
-                        hash: hash.hash_one(key),
-                        section: index,
-                        start,
-                        end: 0,
-                    });
-                    (
-                        if definition {
-                            Kind::Definition
-                        } else {
-                            Kind::About
-                        },
-                        class,
-                        id,
-                    )
-                }
+                } => (
+                    if definition {
+                        Kind::Definition
+                    } else {
+                        Kind::About
+                    },
+                    class,
+                    id,
+                ),
                 Item::Text { name, value } => (Kind::Text, name, value),
                 Item::Reference { name, target } => (Kind::Resource, name, target),
             };
@@ -167,10 +165,27 @@ impl Section {
                 *slot = (qname, kind, tag);
             }
             let tag = slot.2;
-            if kind == Kind::Text && escaped {
+            let begin = values.len();
+            if kind != Kind::Text {
+                invalid |= !append_attribute(&mut values, qname, value);
+            } else if escaped {
                 invalid |= !append_literal(&mut values, value);
             } else {
                 values.push_str(value);
+            }
+            if matches!(kind, Kind::Definition | Kind::About) {
+                let key = bare_id(&values[begin..]);
+                invalid |= key.is_empty();
+                let start = rows.len() as u32;
+                if let Some(last) = parts.last_mut() {
+                    last.end = start;
+                }
+                parts.push(Part {
+                    hash: hash.hash_one(key),
+                    section: index,
+                    start,
+                    end: 0,
+                });
             }
             rows.push(Row {
                 tag,
@@ -250,10 +265,9 @@ impl Section {
                 close = &tag.close;
             }
             xml.push_str(&tag.open);
-            if self.escaped
-                && tag.kind == Kind::Text
-                && self.value(i).contains(['&', '<', '>', '\r'])
-            {
+            if self.escaped && tag.kind != Kind::Text {
+                xml.push_str(&Attribute::from((tag.name.as_str(), self.value(i))).value);
+            } else if self.escaped && self.value(i).contains(['&', '<', '>', '\r']) {
                 xml.push_str(
                     &quick_xml::escape::partial_escape(self.value(i)).replace('\r', "&#13;"),
                 );
@@ -347,9 +361,20 @@ impl Index {
         let mut start = 0;
         for group in parts.chunk_by(|a, b| a.hash == b.hash && a.id(sections) == b.id(sections)) {
             let mut defined = false;
+            let mut header = None;
             for part in group {
                 let section = &sections[part.section];
                 let tag = &section.tags[section.rows[part.start as usize].tag as usize];
+                let is_header = tag.name == "md:FullModel";
+                if header
+                    .replace(is_header)
+                    .is_some_and(|was| was != is_header)
+                {
+                    return Err(format_error(format!(
+                        "model header and object share the normalized identifier {}",
+                        part.id(sections)
+                    )));
+                }
                 if tag.kind == Kind::Definition && std::mem::replace(&mut defined, true) {
                     return Err(format_error(format!(
                         "duplicate CIM definition for {}",

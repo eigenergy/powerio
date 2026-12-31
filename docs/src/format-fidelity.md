@@ -495,10 +495,12 @@ literals and original resource strings in file and document order.
 classes. Use unprefixed names for CIM and retain `md:`, `eu:` and `entsoe:`
 for other namespaces.
 
-Supply a directory of unpacked, flat UTF-8 XML files with the standard
+Supply a directory of unpacked, flat UTF-8 XML 1.0 files with the standard
 namespace prefixes and a single CIM version. Objects have one double-quoted
 `rdf:ID` or `rdf:about` attribute. Properties contain text or a self-closing
-`rdf:resource` reference. Unsupported forms such as nested elements, CDATA,
+`rdf:resource` reference. The reader decodes XML references before joining
+identifiers. It rejects a model header and an object that would share the
+same normalized query key. Unsupported forms such as nested elements, CDATA,
 comments and local namespace changes raise an error. The view does no schema
 validation or electrical conversion. Use `powerio.parse` with `format="cgmes"`
 for the electrical model, ZIP inputs and broader XML syntax.
