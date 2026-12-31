@@ -12,6 +12,7 @@
 //! Indices narrow to `i32` to match SciPy's default index width.
 //! `coo_triplets` checks the bound before conversion.
 
+mod cim;
 mod collection;
 
 use std::collections::HashMap;
@@ -5845,6 +5846,7 @@ fn _powerio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PANIC_CODE", codes::BIND_PY_PANIC.code)?;
     m.add("SIMAUTO_CODE", codes::BIND_PY_SIMAUTO.code)?;
     m.add_class::<PyBalancedNetwork>()?;
+    m.add_class::<cim::PyCimProfiles>()?;
     m.add_class::<PyBusMerge>()?;
     m.add_class::<PyMulticonductorNetwork>()?;
     m.add_class::<PyPioModule>()?;

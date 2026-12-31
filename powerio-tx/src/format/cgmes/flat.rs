@@ -66,10 +66,15 @@ impl Namespaces {
                     let body = xml
                         .get(offset..)?
                         .trim_end_matches([' ', '\r', '\n', '\t'])
-                        .strip_suffix("</rdf:RDF>")?;
+                        .strip_suffix('>')?
+                        .trim_end_matches([' ', '\r', '\n', '\t'])
+                        .strip_suffix("</rdf:RDF")?;
                     return rdf.then_some((ns, body));
                 }
                 Event::Decl(decl) => {
+                    if decl.version().ok()? != "1.0" {
+                        return None;
+                    }
                     if let Some(encoding) = decl.encoding()
                         && !encoding.ok()?.eq_ignore_ascii_case("utf-8")
                     {
@@ -112,20 +117,30 @@ fn whitespace(input: &str) -> &str {
     &input[n..]
 }
 
-fn quoted(input: &str) -> Option<(&str, &str)> {
-    let end = memchr3(b'"', b'&', b'<', input.as_bytes())?;
+fn tag(input: &str) -> Option<(&str, &str)> {
+    let input = input.strip_prefix('<')?;
+    let end = memchr2(b'>', b' ', input.as_bytes())?;
+    let end = memchr3(b'\n', b'\r', b'\t', &input.as_bytes()[..end]).unwrap_or(end);
+    let (name, tail) = input.split_at(end);
+    Some((name, whitespace(tail)))
+}
+
+fn quoted<const ENTITIES: bool>(input: &str) -> Option<(&str, &str)> {
+    let input = whitespace(whitespace(input).strip_prefix('=')?).strip_prefix('"')?;
+    let end = if ENTITIES {
+        memchr2(b'"', b'<', input.as_bytes())?
+    } else {
+        memchr3(b'"', b'&', b'<', input.as_bytes())?
+    };
     let (value, rest) = input.split_at(end);
-    if memchr3(b'\n', b'\r', b'\t', value.as_bytes()).is_some() {
+    if !ENTITIES && memchr3(b'\n', b'\r', b'\t', value.as_bytes()).is_some() {
         return None;
     }
-    Some((value, rest.strip_prefix('"')?))
+    Some((value, whitespace(rest.strip_prefix('"')?)))
 }
 
 fn close<'a>(input: &'a str, name: &str) -> Option<&'a str> {
-    input
-        .strip_prefix("</")?
-        .strip_prefix(name)?
-        .strip_prefix('>')
+    whitespace(input.strip_prefix("</")?.strip_prefix(name)?).strip_prefix('>')
 }
 
 /// Return the CIM namespace actually used by the document. Declarations
@@ -154,23 +169,23 @@ pub(super) fn section<'a, const ENTITIES: bool>(
         if rest.is_empty() {
             return Some(used_cim);
         }
-        let (class, attrs) = rest.strip_prefix('<')?.split_once(' ')?;
+        let (class, attrs) = tag(rest)?;
         if !ns.accepts(class) {
             return None;
         }
         used_cim |= class.starts_with("cim:");
-        let (definition, raw) = if let Some(id) = attrs.strip_prefix("rdf:ID=\"") {
+        let (definition, raw) = if let Some(id) = attrs.strip_prefix("rdf:ID") {
             (true, id)
         } else {
-            (false, attrs.strip_prefix("rdf:about=\"")?)
+            (false, attrs.strip_prefix("rdf:about")?)
         };
-        let (id, tail) = quoted(raw)?;
+        let (id, tail) = quoted::<ENTITIES>(raw)?;
         emit(Item::Object {
             class,
             id,
             definition,
         });
-        if let Some(next) = whitespace(tail).strip_prefix("/>") {
+        if let Some(next) = tail.strip_prefix("/>") {
             rest = next;
             continue;
         }
@@ -181,9 +196,7 @@ pub(super) fn section<'a, const ENTITIES: bool>(
                 rest = close(rest, class)?;
                 break;
             }
-            let property = rest.strip_prefix('<')?;
-            let at = memchr2(b'>', b' ', property.as_bytes())?;
-            let (name, tail) = property.split_at(at);
+            let (name, tail) = tag(rest)?;
             let slot = name_slot(name);
             if name.is_empty() {
                 return None;
@@ -205,8 +218,8 @@ pub(super) fn section<'a, const ENTITIES: bool>(
                 rest = close(tail, name)?;
                 emit(Item::Text { name, value });
             } else {
-                let (target, tail) = quoted(tail.strip_prefix(" rdf:resource=\"")?)?;
-                rest = whitespace(tail).strip_prefix("/>")?;
+                let (target, tail) = quoted::<ENTITIES>(tail.strip_prefix("rdf:resource")?)?;
+                rest = tail.strip_prefix("/>")?;
                 emit(Item::Reference { name, target });
             }
         }

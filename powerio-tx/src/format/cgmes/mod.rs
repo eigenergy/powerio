@@ -24,6 +24,8 @@
 //! reported as an assumption.
 
 mod flat;
+mod profiles;
+pub use profiles::CimProfiles;
 mod read;
 mod write;
 mod xml;
