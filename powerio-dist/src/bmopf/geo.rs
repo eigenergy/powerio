@@ -219,6 +219,11 @@ pub(super) fn read(
         );
         retain_collection(net, collection);
     }
+    // Most electrical documents have no geometry. Avoid building the
+    // element indexes after checking any declared metadata and collection.
+    if !collection_valid && located_elements(doc) == 0 {
+        return;
+    }
     // The typed `geo` fields are the schema form and win; the
     // `extras.geojson` layer is read only when no element carries one.
     let embedded = typed_geometry_wins(doc, collection_valid.then_some(collection), diagnostics);

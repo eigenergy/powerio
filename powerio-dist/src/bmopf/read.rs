@@ -11,6 +11,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use super::legacy;
 use super::profile::{self, OlderDraft};
 use crate::diagnostics::codes as C;
 use crate::error::{Error, Result};
@@ -46,26 +47,23 @@ pub(crate) fn parse_bmopf_collecting(
     report_non_numeric_fields(&doc, diags);
     let stated = report_schema_version(&doc, diags);
     let states_current = stated.current;
-    let lowercase_tokens = canonical_tokens(&mut doc);
+    let mut spellings = canonical_tokens(&mut doc);
     super::validate::report(&doc, diags, states_current);
     super::capacitor::lower(&mut doc, diags)?;
+    let tables = legacy::normalize(&mut doc, &mut spellings);
+    if stated.schema_key {
+        *spellings.entry("meta.$schema").or_default() += 1;
+    }
     let mut rd = Reader {
         net: &mut net,
         diagnostics: crate::diagnostics::Diagnostics::new(),
         frequency_stated: false,
-        states_current,
-        legacy_spellings: if states_current {
-            lowercase_tokens
-        } else {
-            std::collections::BTreeMap::new()
-        },
     };
-    if stated.schema_key {
-        rd.note_legacy_spelling("meta.$schema");
-    }
-    rd.document(&doc);
+    rd.document(&doc, tables);
     rd.line_s_max_per_conductor(&doc);
-    rd.report_legacy_spellings();
+    if states_current {
+        rd.report_legacy_spellings(&spellings);
+    }
     let found = std::mem::take(&mut rd.diagnostics);
     diags.absorb(found);
     super::geo::read(&doc, &mut net, diags);
@@ -442,20 +440,21 @@ fn report_schema_version(
     }
 }
 
-fn uniform_bound(value: Option<&Value>) -> Option<f64> {
-    let values = floats(value)?;
-    let first = *values.first()?;
-    values
-        .iter()
-        .all(|&v| v.to_bits() == first.to_bits())
-        .then_some(first)
-}
-
-fn nonuniform_bound(value: Option<&Value>) -> Option<Vec<f64>> {
-    uniform_bound(value)
-        .is_none()
-        .then(|| floats(value))
-        .flatten()
+/// The electrical model stores either a scalar or the original per-phase
+/// values. A uniform bound needs no intermediate vector.
+fn voltage_bound(value: Option<&Value>) -> (Option<f64>, Option<Vec<f64>>) {
+    let Some(values) = value.and_then(Value::as_array) else {
+        return (None, None);
+    };
+    if let Some(first) = values.first().map(f)
+        && values
+            .iter()
+            .skip(1)
+            .all(|v| f(v).to_bits() == first.to_bits())
+    {
+        return (Some(first), None);
+    }
+    (None, Some(values.iter().map(f).collect()))
 }
 
 /// Numeric field names shared with the first draft, plus draft energy prices. Derived from
@@ -619,24 +618,24 @@ fn report_non_numeric_fields(doc: &Map<String, Value>, diags: &mut crate::collec
     walk(doc, "", diags);
 }
 
+struct TransformerBus {
+    row: usize,
+    source_voltage: Option<f64>,
+}
+
+type TransformerBuses = std::collections::BTreeMap<String, TransformerBus>;
+
 struct Reader<'a> {
     net: &'a mut MulticonductorNetwork,
     /// The reader's findings, flushed into the network once the parse is
     /// done so a helper never borrows the network the caller is writing into.
     diagnostics: crate::diagnostics::Diagnostics,
     frequency_stated: bool,
-    /// Whether the document states the schema PowerIO writes. Decides
-    /// whether a legacy field spelling gets a finding.
-    states_current: bool,
-    /// Earlier field spellings a document stating the current version used,
-    /// with the number of records that used each; reported once.
-    legacy_spellings: std::collections::BTreeMap<&'static str, usize>,
 }
 
 /// The bus fields the reader types; anything else lands in the bus's extras.
-/// `vpg_*` is the phase to ground bound since the revised draft, `v_*` the first
-/// draft's spelling, `vng_max` the neutral to ground cap in the current schema, `vn_max` its
-/// earlier spelling, `geo` the current location, `longitude`/`latitude` and
+/// `vpg_*` is the phase to ground bound, `vng_max` the neutral to ground cap,
+/// `geo` the current location, `longitude`/`latitude` and
 /// `vsym_*` pre-schema BMOPFTools fields.
 const BUS_KNOWN_FIELDS: &[&str] = &[
     "terminal_names",
@@ -646,8 +645,6 @@ const BUS_KNOWN_FIELDS: &[&str] = &[
     "geo",
     "vpg_min",
     "vpg_max",
-    "v_min",
-    "v_max",
     "vpn_min",
     "vpn_max",
     "vpp_min",
@@ -657,7 +654,6 @@ const BUS_KNOWN_FIELDS: &[&str] = &[
     "vneg_max",
     "vzero_max",
     "vng_max",
-    "vn_max",
     "vsym_min",
     "vsym_max",
 ];
@@ -691,52 +687,6 @@ fn first_float(v: Option<&Value>) -> Option<f64> {
 fn delta_roll_value(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_i64)
         .filter(|roll| matches!(*roll, -1 | 1))
-}
-
-fn value_alias<'a>(o: &'a Map<String, Value>, primary: &str, legacy: &str) -> Option<&'a Value> {
-    o.get(primary).or_else(|| o.get(legacy))
-}
-
-/// Folds `extras.transformer.<subtype>.<name>` fields back onto the raw
-/// transformer objects (the reverse of the writer's overflow split). The
-/// in-place field wins over the overlay on a key collision.
-fn merge_transformer_overlay(
-    subtypes: &Map<String, Value>,
-    overlay: &Map<String, Value>,
-) -> Map<String, Value> {
-    let mut merged = subtypes.clone();
-    for (subtype, names) in overlay {
-        let Value::Object(names) = names else {
-            continue;
-        };
-        if matches!(
-            subtype.as_str(),
-            "n_winding" | "single_phase_autotransformer" | "open_delta_regulator"
-        ) {
-            let table = merged
-                .entry(subtype.clone())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(table) = table.as_object_mut() {
-                for (name, fields) in names {
-                    table.entry(name.clone()).or_insert_with(|| fields.clone());
-                }
-            }
-        }
-        let Some(Value::Object(table)) = merged.get_mut(subtype) else {
-            continue;
-        };
-        for (name, fields) in names {
-            let (Value::Object(fields), Some(Value::Object(target))) =
-                (fields, table.get_mut(name))
-            else {
-                continue;
-            };
-            for (key, value) in fields {
-                target.entry(key.clone()).or_insert_with(|| value.clone());
-            }
-        }
-    }
-    merged
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -906,19 +856,15 @@ fn take_extras(
 }
 
 impl Reader<'_> {
-    fn document(&mut self, doc: &Map<String, Value>) {
+    fn document(&mut self, doc: &Map<String, Value>, tables: legacy::Tables) {
         if let Some(name) = doc.get("name").and_then(Value::as_str) {
             *self.net.name_mut() = Some(name.to_string());
         }
         // The first draft carries the frequency in `meta`; the top-level
         // spellings are the pre-draft vintage.
-        if let Some(frequency) = first_float(
-            doc.get("meta")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("frequency")),
-        )
-        .or_else(|| first_float(doc.get("base_frequency")))
-        .or_else(|| first_float(doc.get("frequency")))
+        if let Some(frequency) = first_float(doc.get("meta").and_then(|m| m.get("frequency")))
+            .or_else(|| first_float(doc.get("base_frequency")))
+            .or_else(|| first_float(doc.get("frequency")))
             && frequency.is_finite()
             && frequency > 0.0
         {
@@ -933,20 +879,18 @@ impl Reader<'_> {
         if let Some(Value::Object(items)) = doc.get("linecode") {
             self.line_codes(items);
         }
-        // `ibr` and `control_profile` can also arrive under `extras`, and the
-        // reader keeps whichever copy it reads first. Key order alone decides
-        // that: `control_profile` sorts before `extras` and `ibr` sorts after,
-        // so the same document would resolve the two classes in opposite
-        // directions. Read both canonical tables here, ahead of `extras`, so
-        // the top-level copy always wins and the rule holds whatever the key
-        // order is.
-        for (key, read) in [
-            ("ibr", Self::ibrs as fn(&mut Self, &Map<String, Value>)),
-            ("control_profile", Self::control_profiles),
-        ] {
-            if let Some(Value::Object(items)) = doc.get(key) {
-                read(self, items);
-            }
+        // Canonical records come before the supplemental tables even if
+        // their names would sort in the opposite order.
+        if let Some(Value::Object(items)) = doc.get("ibr") {
+            self.ibrs(items, &tables.ibr.duplicates);
+        }
+        if let Some(Value::Object(items)) = doc.get("control_profile") {
+            self.control_profiles(items, &tables.profiles.duplicates);
+        }
+        if !tables.retained.is_empty() {
+            self.net
+                .extras_mut()
+                .insert("bmopf_extras".into(), Value::Object(tables.retained));
         }
         for (key, value) in doc {
             let Value::Object(items) = value else {
@@ -969,8 +913,17 @@ impl Reader<'_> {
                 "generator" => self.generators(items),
                 "capacitor" => self.capacitors(items),
                 "shunt" => self.shunts(items),
-                "voltage_source" => self.sources_with_overlay(items, doc),
-                "extras" => self.extras_block(items),
+                "voltage_source" => self.sources(items),
+                "extras" => {
+                    self.control_profiles(
+                        &tables.profiles.supplemental,
+                        &tables.profiles.supplemental_duplicates,
+                    );
+                    self.ibrs(
+                        &tables.ibr.supplemental,
+                        &tables.ibr.supplemental_duplicates,
+                    );
+                }
                 // The phase/neutral label conventions block: no typed slot,
                 // stashed whole so a round trip keeps it (the meta pattern).
                 "terminal_conventions" => {
@@ -1011,70 +964,20 @@ impl Reader<'_> {
                 }
             }
         }
-        let empty = Map::new();
-        let items = doc
-            .get("transformer")
-            .and_then(Value::as_object)
-            .unwrap_or(&empty);
-        let overlay = doc
-            .get("extras")
-            .and_then(|e| e.get("transformer"))
-            .and_then(Value::as_object);
-        if let Some(overlay) = overlay {
-            self.transformers(&merge_transformer_overlay(items, overlay));
-        } else {
+        if let Some(Value::Object(items)) = doc.get("transformer")
+            && !items.is_empty()
+        {
             self.transformers(items);
         }
-
-        self.warn_orphan_transformer_overlay(doc);
-        if !self.frequency_stated {
-            crate::model::warn_defaulted_frequency(self.net, "frequency", &mut self.diagnostics);
-        }
-    }
-
-    /// Report parameter overlays that have no declared transformer target.
-    fn warn_orphan_transformer_overlay(&mut self, doc: &Map<String, Value>) {
-        let overlay = doc
-            .get("extras")
-            .and_then(Value::as_object)
-            .and_then(|e| e.get("transformer"))
-            .and_then(Value::as_object)
-            .filter(|o| !o.is_empty());
-        if overlay.is_some() && self.net.transformers().is_empty() {
+        if tables.transformer_overlay && self.net.transformers().is_empty() {
             self.diagnostics.push(
                 &C::READ_BMOPF_FIELD_DROPPED,
                 "`extras.transformer` carries fields for transformers the document does \
                  not declare; the fields are dropped",
             );
         }
-    }
-
-    /// The top-level `extras` escape hatch (the first draft). The IBR and
-    /// control profile tables that lost their top-level slots read typed from
-    /// here, the transformer overflow is consumed by the transformer merge,
-    /// the geometry layer (`geojson`, `powerio_geo`) is consumed by the
-    /// geometry reader, and everything else is stashed verbatim for the
-    /// writer to re-emit.
-    fn extras_block(&mut self, items: &Map<String, Value>) {
-        let mut stash = Map::new();
-        for (key, value) in items {
-            match (key.as_str(), value) {
-                ("ibr", Value::Object(table)) => self.ibrs(table),
-                ("control_profile", Value::Object(table)) => self.control_profiles(table),
-                // The transformer overflow is consumed by the transformer
-                // merge; the geometry layer is typed into bus locations and
-                // line routes, then re-emitted from the model (a stashed copy
-                // would go stale on an edit).
-                ("transformer", Value::Object(_)) | ("geojson" | "powerio_geo", _) => {}
-                _ => {
-                    stash.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        if !stash.is_empty() {
-            self.net
-                .extras_mut()
-                .insert("bmopf_extras".into(), Value::Object(stash));
+        if !self.frequency_stated {
+            crate::model::warn_defaulted_frequency(self.net, "frequency", &mut self.diagnostics);
         }
     }
 
@@ -1119,7 +1022,11 @@ impl Reader<'_> {
         }
     }
 
-    fn ibrs(&mut self, items: &Map<String, Value>) {
+    fn ibrs(
+        &mut self,
+        items: &Map<String, Value>,
+        duplicates: &std::collections::BTreeSet<String>,
+    ) {
         const TYPED: &[&str] = &[
             "bus",
             "terminal_map",
@@ -1136,36 +1043,19 @@ impl Reader<'_> {
             "voltage_aggregation",
             "geo",
         ];
-        let mut taken: std::collections::BTreeSet<String> = self
-            .net
-            .ibrs()
-            .iter()
-            .map(|x| x.name.to_ascii_lowercase())
-            .collect();
         for (name, v) in items {
             let Value::Object(o) = v else { continue };
-            if self.reject_duplicate("ibr", name, &taken) {
+            if self.reject_duplicate("ibr", name, duplicates) {
                 continue;
             }
-            taken.insert(name.to_ascii_lowercase());
             let topology = enum_field::<IbrTopology>(
                 o.get("topology"),
                 &format!("ibr {name} topology"),
                 &mut self.diagnostics,
             )
             .unwrap_or(IbrTopology::SinglePhase);
-            // The schema removed DSTATCOM, a synonym of STATCOM.
-            let dstatcom = o.get("prime_mover").and_then(Value::as_str) == Some("DSTATCOM");
-            if dstatcom {
-                self.note_legacy_spelling("ibr.prime_mover DSTATCOM");
-            }
-            let statcom = Value::from("STATCOM");
             let prime_mover = enum_field::<IbrPrimeMover>(
-                if dstatcom {
-                    Some(&statcom)
-                } else {
-                    o.get("prime_mover")
-                },
+                o.get("prime_mover"),
                 &format!("ibr {name} prime_mover"),
                 &mut self.diagnostics,
             )
@@ -1175,12 +1065,6 @@ impl Reader<'_> {
                 if !TYPED.contains(&key.as_str()) {
                     extras.insert(key.clone(), value.clone());
                 }
-            }
-            // The schema prices an inverter with `energy_cost_rate` only;
-            // the earlier `cost` spelling reads as it.
-            if let Some(cost) = extras.remove("cost") {
-                self.note_legacy_spelling("ibr.cost");
-                extras.entry("energy_cost_rate".to_owned()).or_insert(cost);
             }
             self.net.ibrs_mut().push(DistIbr {
                 name: name.clone(),
@@ -1209,19 +1093,14 @@ impl Reader<'_> {
         }
     }
 
-    /// True when `name` (case-insensitive) is already in `taken`. Schema
-    /// The first draft moved the IBR and control profile tables under `extras`, and the
-    /// reader accepts both places, so a part-migrated document can declare
-    /// the same name twice. Two elements of one name double every count and
-    /// let the writer silently keep only the last, so the second reads as a
-    /// duplicate and drops with a warning.
+    /// Report duplicates where the original traversal encountered them.
     fn reject_duplicate(
         &mut self,
         class: &str,
         name: &str,
-        taken: &std::collections::BTreeSet<String>,
+        duplicates: &std::collections::BTreeSet<String>,
     ) -> bool {
-        if !taken.contains(&name.to_ascii_lowercase()) {
+        if !duplicates.contains(name) {
             return false;
         }
         self.diagnostics.push(
@@ -1234,19 +1113,16 @@ impl Reader<'_> {
         true
     }
 
-    fn control_profiles(&mut self, items: &Map<String, Value>) {
-        let mut taken: std::collections::BTreeSet<String> = self
-            .net
-            .control_profiles()
-            .iter()
-            .map(|x| x.name.to_ascii_lowercase())
-            .collect();
+    fn control_profiles(
+        &mut self,
+        items: &Map<String, Value>,
+        duplicates: &std::collections::BTreeSet<String>,
+    ) {
         for (name, v) in items {
             let Value::Object(o) = v else { continue };
-            if self.reject_duplicate("control_profile", name, &taken) {
+            if self.reject_duplicate("control_profile", name, duplicates) {
                 continue;
             }
-            taken.insert(name.to_ascii_lowercase());
             let mut profile = DistControlProfile::new(name.clone());
             if let Some(Value::Object(pf)) = o.get("power_factor") {
                 profile.power_factor =
@@ -1261,11 +1137,14 @@ impl Reader<'_> {
                     ),
                     breakpoints: floats(vv.get("breakpoints")).unwrap_or_default(),
                     q_limits: floats(vv.get("q_limits")).unwrap_or_default(),
-                    q_unit: enum_field::<ReactivePowerUnit>(
-                        self.unit_token(vv.get("q_unit")).as_ref(),
-                        &format!("control_profile {name} volt_var q_unit"),
-                        &mut self.diagnostics,
-                    ),
+                    q_unit: match vv.get("q_unit") {
+                        Some(value) if value == "PU" => Some(ReactivePowerUnit::VaFraction),
+                        value => enum_field(
+                            value,
+                            &format!("control_profile {name} volt_var q_unit"),
+                            &mut self.diagnostics,
+                        ),
+                    },
                     q_ref: enum_field::<ReactivePowerReference>(
                         vv.get("q_ref"),
                         &format!("control_profile {name} volt_var q_ref"),
@@ -1284,11 +1163,14 @@ impl Reader<'_> {
                     ),
                     breakpoints: floats(vw.get("breakpoints")).unwrap_or_default(),
                     p_limits: floats(vw.get("p_limits")).unwrap_or_default(),
-                    p_unit: enum_field::<ActivePowerUnit>(
-                        self.unit_token(vw.get("p_unit")).as_ref(),
-                        &format!("control_profile {name} volt_watt p_unit"),
-                        &mut self.diagnostics,
-                    ),
+                    p_unit: match vw.get("p_unit") {
+                        Some(value) if value == "PU" => Some(ActivePowerUnit::VaFraction),
+                        value => enum_field(
+                            value,
+                            &format!("control_profile {name} volt_watt p_unit"),
+                            &mut self.diagnostics,
+                        ),
+                    },
                     p_ref: enum_field::<ActivePowerReference>(
                         vw.get("p_ref"),
                         &format!("control_profile {name} volt_watt p_ref"),
@@ -1375,21 +1257,16 @@ impl Reader<'_> {
                     ),
                 );
             }
-            // Renamed bounds read under either spelling, the current one
-            // first: the phase to ground bounds are `vpg_min`/`vpg_max` since
-            // the revised draft (the first draft's `v_min`/`v_max`), and the neutral to ground
-            // cap is `vng_max` in the current schema (earlier `vn_max`).
-            let vpg_min = self.renamed_bus_field(o, "vpg_min", "v_min");
-            let vpg_max = self.renamed_bus_field(o, "vpg_max", "v_max");
-            let vng_max = self.renamed_bus_field(o, "vng_max", "vn_max");
+            let (v_min, v_min_phase) = voltage_bound(o.get("vpg_min"));
+            let (v_max, v_max_phase) = voltage_bound(o.get("vpg_max"));
             self.net.buses_mut().push(DistBus {
                 id: id.clone(),
                 terminals: strings(o.get("terminal_names")),
                 grounded: strings(o.get("perfectly_grounded_terminals")),
-                v_min: uniform_bound(vpg_min),
-                v_max: uniform_bound(vpg_max),
-                v_min_phase: nonuniform_bound(vpg_min),
-                v_max_phase: nonuniform_bound(vpg_max),
+                v_min,
+                v_max,
+                v_min_phase,
+                v_max_phase,
                 vpn_min: floats(o.get("vpn_min")),
                 vpn_max: floats(o.get("vpn_max")),
                 vpp_min: floats(o.get("vpp_min")),
@@ -1398,71 +1275,10 @@ impl Reader<'_> {
                 vpos_max: first_float(o.get("vpos_max")).or(legacy_vpos_max),
                 vneg_max: first_float(o.get("vneg_max")).or(legacy_vneg_max),
                 vzero_max: first_float(o.get("vzero_max")).or(legacy_vzero_max),
-                vn_max: first_float(vng_max),
+                vn_max: first_float(o.get("vng_max")),
                 location,
                 extras,
             });
-        }
-    }
-
-    /// A bus field the schema spells differently from an earlier version:
-    /// the current spelling, else the earlier one. A document that states
-    /// the current schema and uses the earlier spelling is noted for the one
-    /// `READ.BMOPF.SCHEMA_LEGACY` finding, since that schema rejects it; a
-    /// document stating an earlier version, or none, already has its one
-    /// schema finding. Both spellings disagreeing is
-    /// `READ.BMOPF.SEMANTIC_INVALID` (see `validate.rs`).
-    fn renamed_bus_field<'v>(
-        &mut self,
-        o: &'v Map<String, Value>,
-        current: &str,
-        legacy: &'static str,
-    ) -> Option<&'v Value> {
-        let old = o.get(legacy);
-        if old.is_some() {
-            self.note_legacy_spelling(legacy);
-        }
-        o.get(current).or(old)
-    }
-
-    /// A regulator record with its ratio under the name the model keeps,
-    /// `tap_ratio` (with `_min`/`_max`). The schema names it
-    /// `voltage_ratio`, the regulated over source voltage, in the record and
-    /// in its `time_series` references; the earlier `tap_ratio` spelling is
-    /// noted for the one legacy finding.
-    fn regulator_ratio_spelling(&mut self, o: &Map<String, Value>) -> Map<String, Value> {
-        let mut o = o.clone();
-        for (model, current) in [
-            ("tap_ratio", "voltage_ratio"),
-            ("tap_ratio_min", "voltage_ratio_min"),
-            ("tap_ratio_max", "voltage_ratio_max"),
-        ] {
-            if let Some(value) = o.remove(current) {
-                o.insert(model.to_owned(), value);
-            } else if o.contains_key(model) {
-                self.note_legacy_spelling("regulator tap_ratio");
-            }
-            if let Some(Value::Object(refs)) = o.get_mut("time_series")
-                && let Some(value) = refs.remove(model)
-            {
-                refs.insert(current.to_owned(), value);
-                self.note_legacy_spelling("regulator tap_ratio");
-            }
-        }
-        o
-    }
-
-    /// A control limit's unit token as the model names it. The schema calls
-    /// a limit stated per unit of its base `PU`; the model's `VA_FRACTION` is
-    /// the earlier spelling, noted for the one legacy finding.
-    fn unit_token(&mut self, value: Option<&Value>) -> Option<Value> {
-        match value.and_then(Value::as_str) {
-            Some("PU") => Some(Value::from("VA_FRACTION")),
-            Some("VA_FRACTION") => {
-                self.note_legacy_spelling("control_profile VA_FRACTION");
-                value.cloned()
-            }
-            _ => value.cloned(),
         }
     }
 
@@ -1481,14 +1297,23 @@ impl Reader<'_> {
             if limits.len() == conductors {
                 continue;
             }
-            let phases =
-                DistBus::new("", line.terminal_map_from.clone()).phase_indices(conventions);
-            if limits.len() != phases.len() {
-                continue;
-            }
+            let terminals = &line.terminal_map_from;
             let mut per_conductor = vec![f64::INFINITY; conductors];
-            for (&index, &limit) in phases.iter().zip(limits) {
-                per_conductor[index] = limit;
+            let mut next = limits.iter();
+            let mut complete = true;
+            for (slot, terminal) in per_conductor.iter_mut().zip(terminals) {
+                if crate::calc_terminal_role(terminals, terminal, conventions)
+                    == crate::TerminalRole::Phase
+                {
+                    let Some(&limit) = next.next() else {
+                        complete = false;
+                        break;
+                    };
+                    *slot = limit;
+                }
+            }
+            if !complete || next.next().is_some() {
+                continue;
             }
             line.s_max = Some(per_conductor);
             inferred.push(line.name.clone());
@@ -1504,24 +1329,13 @@ impl Reader<'_> {
         }
     }
 
-    /// Notes a field spelled the way an earlier schema version spells it,
-    /// for the one `READ.BMOPF.SCHEMA_LEGACY` finding of a document that
-    /// states the current schema; a document stating an earlier version, or none, already
-    /// has its one schema finding.
-    fn note_legacy_spelling(&mut self, field: &'static str) {
-        if self.states_current {
-            *self.legacy_spellings.entry(field).or_default() += 1;
-        }
-    }
-
     /// One `READ.BMOPF.SCHEMA_LEGACY` finding for a document that states the
     /// current version but uses earlier field spellings.
-    fn report_legacy_spellings(&mut self) {
-        if self.legacy_spellings.is_empty() {
+    fn report_legacy_spellings(&mut self, spellings: &Rewrites) {
+        if spellings.is_empty() {
             return;
         }
-        let fields = self
-            .legacy_spellings
+        let fields = spellings
             .iter()
             .map(|(field, count)| format!("`{field}` ({count})"))
             .collect::<Vec<_>>()
@@ -1843,7 +1657,6 @@ impl Reader<'_> {
                 "q_max",
                 "s_max",
                 "i_max",
-                "cost",
                 "energy_cost_rate",
                 "bus",
                 "configuration",
@@ -1863,7 +1676,7 @@ impl Reader<'_> {
             // Cost is a per-phase array in the schema, kept exactly as
             // stated. A bare scalar is still accepted for documents written
             // before the first draft and reads as a one-entry statement.
-            let cost = match o.get("energy_cost_rate").or_else(|| o.get("cost")) {
+            let cost = match o.get("energy_cost_rate") {
                 Some(Value::Array(a)) => Some(a.iter().map(f).collect::<Vec<f64>>()),
                 Some(v) => Some(vec![f(v)]),
                 None => None,
@@ -1931,27 +1744,6 @@ impl Reader<'_> {
         }
     }
 
-    fn sources_with_overlay(&mut self, items: &Map<String, Value>, doc: &Map<String, Value>) {
-        let mut merged = items.clone();
-        if let Some(overlay) = doc
-            .get("extras")
-            .and_then(|e| e.get("voltage_source"))
-            .and_then(Value::as_object)
-        {
-            for (name, fields) in overlay {
-                if let (Some(target), Some(fields)) = (
-                    merged.get_mut(name).and_then(Value::as_object_mut),
-                    fields.as_object(),
-                ) {
-                    for (key, value) in fields {
-                        target.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
-                }
-            }
-        }
-        self.sources(&merged);
-    }
-
     fn sources(&mut self, items: &Map<String, Value>) {
         for (name, v) in items {
             let Value::Object(o) = v else { continue };
@@ -1961,15 +1753,9 @@ impl Reader<'_> {
                 "bus",
                 "terminal_map",
                 "energy_cost_rate",
-                "cost",
                 "geo",
             ];
-            // The schema prices a source with `energy_cost_rate` only; the
-            // earlier `cost` spelling reads as it.
-            if o.contains_key("cost") {
-                self.note_legacy_spelling("voltage_source.cost");
-            }
-            let energy_cost_rate = floats(o.get("energy_cost_rate").or_else(|| o.get("cost")));
+            let energy_cost_rate = floats(o.get("energy_cost_rate"));
             self.net.sources_mut().push(VoltageSource {
                 reference_terminal: None,
                 name: name.clone(),
@@ -1990,17 +1776,35 @@ impl Reader<'_> {
     }
 
     fn transformers(&mut self, subtypes: &Map<String, Value>) {
-        // Every regulator and center tap winding resolves its voltage base
-        // from a bus by id; buses are fully read before `transformers` runs
-        // (see `document`), so one index built here replaces a bus table
-        // scan per winding with a lookup.
-        let bus_index: std::collections::BTreeMap<String, usize> = self
-            .net
-            .buses()
-            .iter()
-            .enumerate()
-            .map(|(row, bus)| (bus.id.clone(), row))
-            .collect();
+        // Only regulators and center taps look up bus voltages. A missing
+        // band falls back to the first positive source magnitude on that bus.
+        let regulators = subtypes.contains_key("single_phase_autotransformer")
+            || subtypes.contains_key("open_delta_regulator");
+        let mut bus_index = TransformerBuses::new();
+        if regulators || subtypes.contains_key("center_tap") {
+            for (row, bus) in self.net.buses().iter().enumerate() {
+                bus_index.insert(
+                    bus.id.clone(),
+                    TransformerBus {
+                        row,
+                        source_voltage: None,
+                    },
+                );
+            }
+        }
+        if regulators {
+            for source in self.net.sources() {
+                if let Some(bus) = bus_index.get_mut(&source.bus)
+                    && bus.source_voltage.is_none()
+                {
+                    bus.source_voltage = source
+                        .v_magnitude
+                        .iter()
+                        .copied()
+                        .find(|v| v.is_finite() && *v > 0.0);
+                }
+            }
+        }
         for (subtype, group) in subtypes {
             let Value::Object(items) = group else {
                 continue;
@@ -2013,12 +1817,10 @@ impl Reader<'_> {
                         self.net.transformers_mut().push(t);
                     }
                     "single_phase_autotransformer" => {
-                        let o = &self.regulator_ratio_spelling(o);
                         let t = self.autotransformer_regulator(name, o, &bus_index);
                         self.net.transformers_mut().push(t);
                     }
                     "open_delta_regulator" => {
-                        let o = &self.regulator_ratio_spelling(o);
                         for t in self.open_delta_regulator(name, o, &bus_index) {
                             self.net.transformers_mut().push(t);
                         }
@@ -2038,7 +1840,7 @@ impl Reader<'_> {
         subtype: &str,
         name: &str,
         o: &Map<String, Value>,
-        bus_index: &std::collections::BTreeMap<String, usize>,
+        bus_index: &TransformerBuses,
     ) -> DistTransformer {
         let known = [
             "bus_from",
@@ -2048,8 +1850,6 @@ impl Reader<'_> {
             "s_rating",
             "v_nom_from",
             "v_nom_to",
-            "v_ref_from",
-            "v_ref_to",
             "g_no_load",
             "b_no_load",
             "no_load_shunt",
@@ -2063,9 +1863,6 @@ impl Reader<'_> {
             "x_neutral_from",
             "r_neutral_to",
             "x_neutral_to",
-            "tap",
-            "tap_min",
-            "tap_max",
             "tap_ratio",
             "tap_ratio_min",
             "tap_ratio_max",
@@ -2084,8 +1881,8 @@ impl Reader<'_> {
             );
         }
         let s = o.get("s_rating").map_or(f64::NAN, f);
-        let v_from = value_alias(o, "v_nom_from", "v_ref_from").map_or(f64::NAN, f);
-        let v_to = value_alias(o, "v_nom_to", "v_ref_to").map_or(f64::NAN, f);
+        let v_from = o.get("v_nom_from").map_or(f64::NAN, f);
+        let v_to = o.get("v_nom_to").map_or(f64::NAN, f);
         let positive = |v: f64| v.is_finite() && v > 0.0;
         if !positive(s) || !positive(v_from) || !positive(v_to) {
             self.diagnostics.push(
@@ -2155,7 +1952,7 @@ impl Reader<'_> {
                 v_ref: v_from,
                 s_rating: s,
                 r_pct: r_from_pct,
-                tap: first_float(o.get("tap_ratio").or_else(|| o.get("tap"))).unwrap_or(1.0),
+                tap: first_float(o.get("tap_ratio")).unwrap_or(1.0),
                 r_neutral: first_float(o.get("r_neutral_from")),
                 x_neutral: first_float(o.get("x_neutral_from")),
             },
@@ -2175,6 +1972,7 @@ impl Reader<'_> {
             subtype,
             &mut windings,
             self.net.buses(),
+            bus_index,
             self.net.terminal_conventions(),
         );
         if subtype == "center_tap"
@@ -2200,7 +1998,7 @@ impl Reader<'_> {
             &[],
         );
         for (key, current) in [("tap_min", "tap_ratio_min"), ("tap_max", "tap_ratio_max")] {
-            if let Some(value) = o.get(current).or_else(|| o.get(key)) {
+            if let Some(value) = o.get(current) {
                 extras.insert(key.into(), value.clone());
             }
         }
@@ -2249,11 +2047,11 @@ impl Reader<'_> {
         &mut self,
         name: &str,
         o: &Map<String, Value>,
-        bus_index: &std::collections::BTreeMap<String, usize>,
+        bus_index: &TransformerBuses,
     ) -> DistTransformer {
         let tm_from = strings(o.get("terminal_map_from"));
         let tm_to = strings(o.get("terminal_map_to"));
-        let ratio = first_float(o.get("tap_ratio")).unwrap_or(1.0);
+        let ratio = first_float(o.get("voltage_ratio")).unwrap_or(1.0);
         self.regulator_rows(
             name,
             o,
@@ -2275,7 +2073,7 @@ impl Reader<'_> {
         &mut self,
         name: &str,
         o: &Map<String, Value>,
-        bus_index: &std::collections::BTreeMap<String, usize>,
+        bus_index: &TransformerBuses,
     ) -> Vec<DistTransformer> {
         let connection = o.get("connection").and_then(Value::as_str).unwrap_or("");
         let Some((first_pair, second_pair)) = open_delta_pairs_of(connection) else {
@@ -2288,7 +2086,7 @@ impl Reader<'_> {
             );
             let tm_from = strings(o.get("terminal_map_from"));
             let tm_to = strings(o.get("terminal_map_to"));
-            let ratio = first_float(o.get("tap_ratio")).unwrap_or(1.0);
+            let ratio = first_float(o.get("voltage_ratio")).unwrap_or(1.0);
             return vec![self.regulator_rows(
                 name,
                 o,
@@ -2299,7 +2097,7 @@ impl Reader<'_> {
                 bus_index,
             )];
         };
-        let ratios = match o.get("tap_ratio") {
+        let ratios = match o.get("voltage_ratio") {
             Some(Value::Array(a)) => {
                 let vals: Vec<f64> = a.iter().map(f).collect();
                 [
@@ -2356,7 +2154,7 @@ impl Reader<'_> {
         tm_from: Vec<String>,
         tm_to: Vec<String>,
         ratio: f64,
-        bus_index: &std::collections::BTreeMap<String, usize>,
+        bus_index: &TransformerBuses,
     ) -> DistTransformer {
         let known = [
             "bus_from",
@@ -2371,9 +2169,9 @@ impl Reader<'_> {
             "g_no_load",
             "b_no_load",
             "no_load_shunt",
-            "tap_ratio",
-            "tap_ratio_min",
-            "tap_ratio_max",
+            "voltage_ratio",
+            "voltage_ratio_min",
+            "voltage_ratio_max",
             "regulator_type",
             "i_max_from",
             "i_max_to",
@@ -2461,8 +2259,6 @@ impl Reader<'_> {
             "g_no_load",
             "b_no_load",
             "no_load_shunt",
-            "tap_ratio_min",
-            "tap_ratio_max",
             "regulator_type",
             "i_max_from",
             "i_max_to",
@@ -2473,6 +2269,14 @@ impl Reader<'_> {
         ] {
             if let Some(v) = o.get(key) {
                 extras.insert(key.into(), v.clone());
+            }
+        }
+        for (field, key) in [
+            ("voltage_ratio_min", "tap_ratio_min"),
+            ("voltage_ratio_max", "tap_ratio_max"),
+        ] {
+            if let Some(value) = o.get(field) {
+                extras.insert(key.into(), value.clone());
             }
         }
         extras.insert("bmopf_subtype".into(), subtype.into());
@@ -2516,7 +2320,7 @@ impl Reader<'_> {
                     continue;
                 };
                 let terminal_map = strings(w.get("terminal_map"));
-                let bmopf_v_nom = value_alias(w, "v_nom", "v_ref").map_or(f64::NAN, f);
+                let bmopf_v_nom = w.get("v_nom").map_or(f64::NAN, f);
                 let r_winding = w.get("r_winding").map_or(0.0, f);
                 let rating = w.get("s_rating").map_or(s, f);
                 let retained: Map<String, Value> =
@@ -2552,7 +2356,7 @@ impl Reader<'_> {
                 // the unit's phase count is known, below.
                 windings.push(DistWinding {
                     bus: string(w.get("bus")),
-                    terminal_map: terminal_map.clone(),
+                    terminal_map,
                     conn,
                     v_ref: bmopf_v_nom,
                     s_rating: rating,
@@ -2645,9 +2449,9 @@ impl Reader<'_> {
 fn phase_to_neutral_midpoint(
     w: &DistWinding,
     buses: &[DistBus],
-    index: &std::collections::BTreeMap<String, usize>,
+    index: &TransformerBuses,
 ) -> Option<f64> {
-    let bus = &buses[*index.get(&w.bus)?];
+    let bus = &buses[index.get(&w.bus)?.row];
     let lo = bus.vpn_min.as_ref()?.first()?;
     let hi = bus.vpn_max.as_ref()?.first()?;
     let mid = (lo + hi) / 2.0;
@@ -2663,9 +2467,10 @@ fn regulator_voltage(
     net: &crate::model::MulticonductorNetwork,
     bus: &str,
     terminal_map: &[String],
-    index: &std::collections::BTreeMap<String, usize>,
+    index: &TransformerBuses,
 ) -> Option<f64> {
-    let record = &net.buses()[*index.get(bus)?];
+    let entry = index.get(bus)?;
+    let record = &net.buses()[entry.row];
     let phase = |term: &String| term.parse::<u8>().ok().filter(|n| (1..=3).contains(n));
     let line_to_line = matches!(
         terminal_map,
@@ -2683,12 +2488,7 @@ fn regulator_voltage(
     if from_band.is_some() {
         return from_band;
     }
-    let magnitude = net
-        .sources()
-        .iter()
-        .filter(|source| source.bus == bus)
-        .flat_map(|source| source.v_magnitude.iter().copied())
-        .find(|v| v.is_finite() && *v > 0.0)?;
+    let magnitude = entry.source_voltage?;
     Some(if line_to_line {
         crate::electrical::calc_wye_line_voltage(magnitude)
     } else {
@@ -2711,13 +2511,15 @@ fn expand_center_tap_windings(
     subtype: &str,
     windings: &mut Vec<DistWinding>,
     buses: &[DistBus],
+    bus_index: &TransformerBuses,
     conventions: Option<&Value>,
 ) {
     if subtype != "center_tap" || windings[1].terminal_map.len() < 3 {
         return;
     }
     let to = windings.pop().expect("secondary winding exists");
-    let neutral_idx = center_tap_neutral_index(&to, buses, conventions);
+    let bus = bus_index.get(&to.bus).map(|entry| &buses[entry.row]);
+    let neutral_idx = center_tap_neutral_index(&to, bus, conventions);
     let canonical = neutral_idx == 1;
     let common = to
         .terminal_map
@@ -2765,10 +2567,9 @@ fn expand_center_tap_windings(
 /// else the last.
 fn center_tap_neutral_index(
     to: &DistWinding,
-    buses: &[DistBus],
+    bus: Option<&DistBus>,
     conventions: Option<&Value>,
 ) -> usize {
-    let bus = buses.iter().find(|bus| bus.id == to.bus);
     if let Some(bus) = bus
         && let Some((idx, _)) = to
             .terminal_map

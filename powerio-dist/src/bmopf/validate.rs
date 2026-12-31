@@ -1,6 +1,6 @@
 //! Cross-field checks over source data before conversion can normalize its shape.
 
-use crate::{collect::Diagnostics, diagnostics::codes as C, model::DistBus};
+use crate::{collect::Diagnostics, diagnostics::codes as C};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -138,9 +138,10 @@ fn strings(value: Option<&Value>) -> Vec<&str> {
 }
 
 fn phase_count(names: &[&str], roles: Option<&Value>) -> usize {
-    DistBus::new("", names.iter().map(|s| (*s).to_owned()).collect())
-        .phase_indices(roles)
-        .len()
+    names
+        .iter()
+        .filter(|n| crate::calc_terminal_role(names, n, roles) == crate::TerminalRole::Phase)
+        .count()
 }
 
 struct Check<'a> {
@@ -396,11 +397,14 @@ impl Check<'_> {
             return;
         };
         let terminals = strings(bus.get("terminal_names"));
-        let map = record
-            .get(map_key)
-            .and_then(Value::as_str)
-            .map_or_else(|| strings(record.get(map_key)), |terminal| vec![terminal]);
-        for terminal in map {
+        let map = record.get(map_key);
+        let single = map.and_then(Value::as_str);
+        let group = map
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        for terminal in single.into_iter().chain(group) {
             if terminal != "g" && !terminals.contains(&terminal) {
                 self.error(
                     &format!("{path}.{map_key}"),
@@ -412,25 +416,27 @@ impl Check<'_> {
 
     fn matrices(&mut self, record: &Map<String, Value>, n: usize, path: &str) {
         for key in record.keys() {
-            let parts: Vec<_> = key.rsplitn(3, '_').collect();
-            if parts.len() != 3
-                || !matches!(
-                    parts[2],
-                    "R_series"
-                        | "X_series"
-                        | "G_shunt"
-                        | "B_shunt"
-                        | "G_from"
-                        | "B_from"
-                        | "G_to"
-                        | "B_to"
-                        | "G"
-                        | "B"
-                )
-            {
+            let mut parts = key.rsplitn(3, '_');
+            let (Some(col), Some(row), Some(prefix)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if !matches!(
+                prefix,
+                "R_series"
+                    | "X_series"
+                    | "G_shunt"
+                    | "B_shunt"
+                    | "G_from"
+                    | "B_from"
+                    | "G_to"
+                    | "B_to"
+                    | "G"
+                    | "B"
+            ) {
                 continue;
             }
-            if let (Ok(i), Ok(j)) = (parts[1].parse::<usize>(), parts[0].parse::<usize>())
+            if let (Ok(i), Ok(j)) = (row.parse::<usize>(), col.parse::<usize>())
                 && (i == 0 || j == 0 || i > n || j > n)
             {
                 self.error(
@@ -442,7 +448,11 @@ impl Check<'_> {
     }
 
     fn tap_bounds(&mut self, value: &Value, record: &Map<String, Value>, path: &str) {
-        for root in ["tap", "tap_ratio", "voltage_ratio"] {
+        for (root, min, max) in [
+            ("tap", "tap_min", "tap_max"),
+            ("tap_ratio", "tap_ratio_min", "tap_ratio_max"),
+            ("voltage_ratio", "voltage_ratio_min", "voltage_ratio_max"),
+        ] {
             let count = if path.starts_with("transformer.open_delta_regulator.") {
                 2
             } else {
@@ -457,16 +467,12 @@ impl Check<'_> {
                     })
                 })
             };
-            for key in [
-                root.to_owned(),
-                format!("{root}_min"),
-                format!("{root}_max"),
-            ] {
-                self.dimension(value, &key, &[count], path);
+            for key in [root, min, max] {
+                self.dimension(value, key, &[count], path);
             }
             for i in 0..count {
-                let lo = at(&format!("{root}_min"), i);
-                let hi = at(&format!("{root}_max"), i);
+                let lo = at(min, i);
+                let hi = at(max, i);
                 let tap = at(root, i);
                 if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi)
                     || tap.is_some_and(|t| {
@@ -659,12 +665,12 @@ impl Check<'_> {
         if let (Some(old), Some(new)) = (
             record.get("cost").and_then(Value::as_array),
             record.get("energy_cost_rate").and_then(Value::as_array),
-        ) {
-            let old: Vec<_> = old.iter().map(Value::as_f64).collect();
-            let new: Vec<_> = new.iter().map(Value::as_f64).collect();
-            if old != new {
-                self.error(path, "cost and energy_cost_rate must agree in phase order");
-            }
+        ) && old
+            .iter()
+            .map(Value::as_f64)
+            .ne(new.iter().map(Value::as_f64))
+        {
+            self.error(path, "cost and energy_cost_rate must agree in phase order");
         }
     }
 
@@ -672,7 +678,9 @@ impl Check<'_> {
         match value {
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    self.walk(item, &format!("{path}[{i}]"));
+                    if item.is_object() || item.is_array() {
+                        self.walk(item, &format!("{path}[{i}]"));
+                    }
                 }
             }
             Value::Object(record) => {
@@ -684,14 +692,14 @@ impl Check<'_> {
                     self.map(value, bus, map, path);
                 }
                 let map = strings(record.get("terminal_map"));
-                let from = strings(record.get("terminal_map_from"));
-                let np = phase_count(&map, self.doc.get("terminal_conventions"));
                 if record.contains_key("terminal_map_from")
                     && (path.starts_with("line.") || path.starts_with("switch."))
                 {
+                    let from = strings(record.get("terminal_map_from"));
                     self.line_conductors(value, record, &from, path);
                 }
                 if record.contains_key("terminal_map") {
+                    let np = phase_count(&map, self.doc.get("terminal_conventions"));
                     self.matrices(record, map.len(), path);
                     if path.starts_with("voltage_source.") {
                         for key in ["v_magnitude", "v_angle"] {
@@ -736,7 +744,9 @@ impl Check<'_> {
                 self.tap_bounds(value, record, path);
                 self.references_and_profiles(value, record, path);
                 for (key, item) in record {
-                    if !matches!(key.as_str(), "meta" | "extras" | "provenance") {
+                    if (item.is_object() || item.is_array())
+                        && !matches!(key.as_str(), "meta" | "extras" | "provenance")
+                    {
                         self.walk(item, &format!("{path}.{key}"));
                     }
                 }

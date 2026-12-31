@@ -156,10 +156,16 @@ pub(super) fn branch_rating(row: &Value, k: &str, scale: f64) -> Result<f64> {
     )
 }
 fn thermal_limit(v: &Value, k: &str, scale: f64) -> Result<f64> {
-    match v.get(k) {
-        None | Some(Value::Null) => Ok(f64::INFINITY),
-        Some(_) => crate::thermal_limit::scaled(number(v, k)?, scale),
+    let rating = crate::thermal_limit::json_rating(&v[k]).ok_or_else(|| {
+        error(format!(
+            "{k} must be a finite number in component {}",
+            v["id"]
+        ))
+    })?;
+    if rating.is_infinite() {
+        return Ok(rating);
     }
+    crate::thermal_limit::scaled(rating, scale)
 }
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k)
@@ -1566,6 +1572,34 @@ mod tests {
     }
     fn decode(v: &Value) -> BalancedNetwork {
         read(v, None, 0, &mut Diagnostics::new()).unwrap()
+    }
+
+    #[test]
+    fn absent_null_zero_and_finite_ratings_share_the_common_codec() {
+        assert_eq!(
+            thermal_limit(&json!({}), "rating", 1.0).unwrap(),
+            f64::INFINITY
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": null}), "rating", 1.0).unwrap(),
+            f64::INFINITY
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": 0.0}), "rating", 1.0).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            thermal_limit(&json!({"rating": 250.0}), "rating", 0.01).unwrap(),
+            2.5
+        );
+        assert!(thermal_limit(&json!({"rating": -1.0}), "rating", 1.0).is_err());
+        let invalid = json!({"id":42,"rating":"Infinity"});
+        assert!(
+            thermal_limit(&invalid, "rating", 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("rating must be a finite number in component 42")
+        );
     }
     #[test]
     fn component_bases_and_natural_units_agree() {

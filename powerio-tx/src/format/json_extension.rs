@@ -7,13 +7,13 @@
 //! extras, as any other unknown key does, so a document another tool wrote
 //! with a key of the same name still reads.
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::network::{
-    Area, BalancedNetwork, Branch, BranchRatingSet, Bus, Extras, Generator, GeneratorEnergySource,
-    Hvdc, Shunt, Storage,
+    Area, BalancedNetwork, Branch, Bus, Extras, Generator, GeneratorEnergySource, Hvdc, Shunt,
+    Storage,
 };
 
 /// Preserve source-assigned identities and untyped fields without replacing
@@ -138,7 +138,12 @@ pub(super) fn write_branch(branch: &Branch, row: &mut Map<String, Value>) {
     put(row, "control", branch.control.as_ref());
     put(row, "route", branch.route.as_ref());
     if !branch.rating_sets.is_empty() {
-        put(row, "rating_sets", Some(&branch.rating_sets));
+        // These fields are required. There are no absent options to filter,
+        // so the rating codec can write them in one serialization.
+        row.insert(
+            "rating_sets".into(),
+            crate::thermal_limit::write_sets(&branch.rating_sets),
+        );
     }
 }
 
@@ -146,27 +151,9 @@ pub(super) fn read_branch(branch: &mut Branch) {
     branch.name = take(&mut branch.extras, "name").or(branch.name.take());
     branch.control = take(&mut branch.extras, "control").or(branch.control.take());
     branch.route = take(&mut branch.extras, "route").or(branch.route.take());
-    // Rating sets beyond rate_a, rate_b, and rate_c, each `{name, rate_mva}`
-    // in MVA; a set without a rate keeps the whole value an extra.
-    if let Some(sets) = take::<Vec<StatedRatingSet>>(&mut branch.extras, "rating_sets") {
-        branch.rating_sets = sets
-            .into_iter()
-            .map(|set| BranchRatingSet::new(set.name, set.rate_mva))
-            .collect();
+    if let Some(sets) = crate::thermal_limit::take_sets(&mut branch.extras) {
+        branch.rating_sets = sets;
     }
-}
-
-/// One `rating_sets` entry. JSON has no infinity, so the writer states an
-/// unlimited set's `rate_mva` as null; the rate itself must be present.
-#[derive(Deserialize)]
-struct StatedRatingSet {
-    name: String,
-    #[serde(deserialize_with = "unlimited_when_null")]
-    rate_mva: f64,
-}
-
-fn unlimited_when_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
 }
 
 pub(super) fn write_generator(generator: &Generator, row: &mut Map<String, Value>) {
