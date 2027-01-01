@@ -1,5 +1,5 @@
-pypowsybl==1.17.1
+pypowsybl==1.18.0
 pandas==3.1.2
-numpy==2.5.5
+numpy==2.6.0
 networkx==3.7
 prettytable==3.19.0
