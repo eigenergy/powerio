@@ -290,6 +290,10 @@ pub mod codes {
             "a non-extendable PyPSA line or transformer states s_nom * s_max_pu = 0, a zero flow bound";
         READ_PYPSA_VALUE_DEFAULTED = "READ.PYPSA.VALUE_DEFAULTED", Warning,
             "a PyPSA value the folder leaves out was read at PyPSA's own default";
+        READ_PYPSA_TYPE_UNRESOLVED = "READ.PYPSA.TYPE_UNRESOLVED", Warning,
+            "a PyPSA line or transformer names a type that was not read, so it keeps the values of its row";
+        READ_PYPSA_TYPE_OVERRIDES_VALUE = "READ.PYPSA.TYPE_OVERRIDES_VALUE", Warning,
+            "a PyPSA line states an impedance that differs from its line type, and the type's was read";
 
         READ_POWERWORLD_VALUE_DEFAULTED = "READ.POWERWORLD.VALUE_DEFAULTED", Warning,
             "a PowerWorld field this binary vintage does not locate was defaulted";

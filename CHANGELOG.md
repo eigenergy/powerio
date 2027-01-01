@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- PyPSA CSV lines with a `type` take r, x and b from `line_types.csv` or from
+  PyPSA's standard types. They were read with the r, x and b of their row,
+  which PyPSA leaves out, so the impedance was zero. A type that is not read
+  is reported.
+
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its

@@ -894,7 +894,15 @@ PyPSA CSV folders are canonicalized directory outputs rather than byte exact
 text conversions. The mapping covers static buses, generators, loads, lines
 (ohms on the bus0 voltage, as PyPSA computes them), transformers (rebased
 between the system base and the transformer `s_nom`), shunts, storage units,
-and base MVA. The reader maps links to HVDC with a warning, requires `v_nom`
+and base MVA. A line with a `type` takes r, x and b from that type, its
+`length` and `num_parallel`, as PyPSA's `apply_line_types` does. The types are
+PyPSA 1.2.4's standard ones and those of `line_types.csv`, which wins where
+both state a name. An unknown type is reported as `READ.PYPSA.TYPE_UNRESOLVED`
+and the line keeps the values of its row, and a stated value that the type
+replaces is reported as `READ.PYPSA.TYPE_OVERRIDES_VALUE`. A typed line with
+`num_parallel = 0` is read as out of service. Transformer types are not read,
+and a transformer that names one is reported.
+The reader maps links to HVDC with a warning, requires `v_nom`
 and balanced CSV quoting, and warns on stores, nonzero `g`, and each CSV it
 does not read (time series, carriers). The writer keys tables by bus name,
 falling back to the numeric id when names collide (warned), and warns on
