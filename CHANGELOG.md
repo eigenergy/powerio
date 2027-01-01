@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- PyPSA CSV lines with a `type` take r, x and b from `line_types.csv` or from
+  PyPSA's standard types. They were read with the r, x and b of their row,
+  which PyPSA leaves out, so the impedance was zero. An unknown type is
+  reported.
+- PyPSA CSV transformers have the admittance that PyPSA calculates: `type`,
+  the T model and `tap_side` are read, and half of the shunt stands at each
+  end. The writer states the shunt of both ends.
+
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its
