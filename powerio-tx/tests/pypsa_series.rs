@@ -227,3 +227,31 @@ fn branch_limits_use_each_components_own_nominal_rating() {
         assert!(parse(dir).is_err(), "accepted {invalid}");
     }
 }
+
+#[test]
+fn a_transformer_rating_series_scales_the_rated_power_of_the_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("typed");
+    write_folder(&dir, &STATIC_TABLES);
+    write_folder(
+        &dir,
+        &[
+            ("snapshots.csv", ",snapshot\n0,now\n1,later\n"),
+            (
+                "transformers.csv",
+                "name,bus0,bus1,type\nT1,B1,B2,160 MVA 380/110 kV\n",
+            ),
+            (
+                "transformers-s_max_pu.csv",
+                "snapshot,T1\nnow,0.5\nlater,1.0\n",
+            ),
+        ],
+    );
+    let (series, _diagnostics) = parse(&dir).unwrap();
+    let rates: Vec<f64> = series
+        .values()
+        .iter()
+        .map(|network| network.branches()[0].rate_a)
+        .collect();
+    assert_eq!(rates, [80.0, 160.0]);
+}

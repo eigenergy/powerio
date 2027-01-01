@@ -293,7 +293,7 @@ pub mod codes {
         READ_PYPSA_TYPE_UNRESOLVED = "READ.PYPSA.TYPE_UNRESOLVED", Warning,
             "a PyPSA line or transformer names a type that was not read, so it keeps the values of its row";
         READ_PYPSA_TYPE_OVERRIDES_VALUE = "READ.PYPSA.TYPE_OVERRIDES_VALUE", Warning,
-            "a PyPSA line states an impedance that differs from its line type, and the type's was read";
+            "a PyPSA line or transformer states a value that differs from its type, and the type's was read";
 
         READ_POWERWORLD_VALUE_DEFAULTED = "READ.POWERWORLD.VALUE_DEFAULTED", Warning,
             "a PowerWorld field this binary vintage does not locate was defaulted";

@@ -407,7 +407,7 @@ def test_extreme_finite_ratings_stay_finite(tmp_path):
         "buses.csv": "name,v_nom\na,110\nb,110\n",
         "lines.csv": "name,bus0,bus1,x,s_nom\nx,a,b,1,1\ny,a,b,1,1\nz,a,b,1,1\n",
         "snapshots.csv": ",snapshot\n0,first\n1,last\n",
-        "transformers.csv": "name,bus0,bus1,x,b,s_nom\nt,a,b,0.1,0.1,1\n",
+        "transformers.csv": "name,bus0,bus1,model,x,b,s_nom\nt,a,b,pi,0.1,0.1,1\n",
         "transformers-s_max_pu.csv": "snapshot,t\nfirst,1e-310\nlast,1e-8\n",
         "lines-s_max_pu.csv": "snapshot,x,y,z\nfirst,1e-300,1e300,1e300\nlast,1e300,1e-300,7e-24\n",
     }.items():

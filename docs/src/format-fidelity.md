@@ -897,11 +897,17 @@ between the system base and the transformer `s_nom`), shunts, storage units,
 and base MVA. A line with a `type` takes r, x and b from that type, its
 `length` and `num_parallel`, as PyPSA's `apply_line_types` does. The types are
 PyPSA 1.2.4's standard ones and those of `line_types.csv`, which wins where
-both state a name. An unknown type is reported as `READ.PYPSA.TYPE_UNRESOLVED`
-and the line keeps the values of its row, and a stated value that the type
-replaces is reported as `READ.PYPSA.TYPE_OVERRIDES_VALUE`. A typed line with
-`num_parallel = 0` is read as out of service. Transformer types are not read,
-and a transformer that names one is reported.
+both state a name. A transformer with a `type` takes its impedance, shunt,
+`s_nom`, tap ratio, tap side and phase shift from that type and its
+`tap_position`, as `apply_transformer_types` does. An unknown type is reported
+as `READ.PYPSA.TYPE_UNRESOLVED` and the row keeps its values, and a stated
+value that the type replaces is reported as
+`READ.PYPSA.TYPE_OVERRIDES_VALUE`. A typed row with `num_parallel = 0` is read
+as out of service.
+A transformer is read as the pi model that PyPSA's `calculate_Y` builds: half
+of `b` and `g` at each end, the T model (`model = t`, PyPSA's default)
+converted, and a tap at bus1 (`tap_side = 1`) moved to bus0. The writer states
+the sum of both ends, and reports a shunt that is not symmetric.
 The reader maps links to HVDC with a warning, requires `v_nom`
 and balanced CSV quoting, and warns on stores, nonzero `g`, and each CSV it
 does not read (time series, carriers). The writer keys tables by bus name,
