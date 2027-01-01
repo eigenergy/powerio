@@ -5,7 +5,7 @@
 //! facade acquires the directory through `Source` and routes it through
 //! `parse(..., Some("pypsa-csv"))`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 #[cfg(test)]
@@ -24,6 +24,7 @@ use crate::network::{
 };
 use crate::{Error, Result};
 
+mod line_types;
 pub(super) mod series;
 
 const FMT: &str = "PyPSA CSV";
@@ -395,6 +396,10 @@ fn read_pypsa_csv_static(
     // Non-extendable branches whose s_nom * s_max_pu is zero. PyPSA holds
     // their flow at zero; 0.11 read an absent or zero s_nom as no bound.
     let mut zero_bound = 0;
+    let line_types = line_types::read_line_types(&folder)?;
+    let mut unknown_types = BTreeSet::new();
+    let mut overridden = 0;
+    let mut without_circuit = 0;
     if let Some(table) = folder.optional("lines.csv")? {
         for (i, row) in table.rows.iter().enumerate() {
             let is_extendable =
@@ -405,17 +410,41 @@ fn read_pypsa_csv_static(
             // PyPSA per-unitizes line ohms on the BUS0 v_nom
             // (BalancedNetwork.calculate_dependent_values), not bus1.
             let zb = zbase(bus_kv(&buses, &bus_pos, from), base_mva);
-            let b = row.f("b").unwrap_or(0.0) * zb;
+            let mut in_service = read_bool_field(row, "lines.csv", i + 1, "active", true)?;
+            // A line type replaces the r, x and b of the row, as in PyPSA. A
+            // typed line with zero circuits carries no current: PyPSA's r and
+            // x are infinite there, and the network model has an open line.
+            let stated = ["r", "x", "b"].map(|key| row.f(key).unwrap_or(0.0));
+            let line_type = row.get("type").and_then(|name| {
+                let known = line_types.get(name);
+                if known.is_none() {
+                    unknown_types.insert(name.clone());
+                }
+                known
+            });
+            let [r, x, b] = line_type.map_or(stated, |line_type| {
+                let length = row.f("length").unwrap_or(0.0);
+                let circuits = row.f("num_parallel").unwrap_or(1.0);
+                if circuits == 0.0 {
+                    without_circuit += 1;
+                    in_service = false;
+                    return line_type.line(length, 1.0);
+                }
+                let typed = line_type.line(length, circuits);
+                let differs = |(s, t): (&f64, &f64)| *s != 0.0 && (s - t).abs() > 1e-5 * t.abs();
+                overridden += usize::from(stated.iter().zip(&typed).any(differs));
+                typed
+            });
+            let b = b * zb;
             let g = row.f("g").unwrap_or(0.0) * zb;
             let rate_a = thermal_limit(row, is_extendable)?;
-            let in_service = read_bool_field(row, "lines.csv", i + 1, "active", true)?;
             zero_bound += usize::from(rate_a == 0.0 && in_service && !is_extendable);
             branches.push(Branch {
                 name: None,
                 from,
                 to,
-                r: row.f("r").unwrap_or(0.0) / zb,
-                x: row.f("x").unwrap_or(0.0) / zb,
+                r: r / zb,
+                x: x / zb,
                 b,
                 charging: Some(BranchCharging {
                     g_fr: g / 2.0,
@@ -441,7 +470,36 @@ fn read_pypsa_csv_static(
             });
         }
     }
+    if !unknown_types.is_empty() {
+        let shown: Vec<&str> = unknown_types.iter().take(5).map(String::as_str).collect();
+        let ellipsis = if unknown_types.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        warnings.push(&codes::READ_PYPSA_TYPE_UNRESOLVED, format!(
+            "lines.csv names {} line type(s) that neither line_types.csv nor PyPSA's standard types hold, so those lines keep the r, x and b of their row: {}{ellipsis}",
+            unknown_types.len(),
+            shown.join(", ")
+        ));
+    }
+    if overridden > 0 {
+        warnings.push(&codes::READ_PYPSA_TYPE_OVERRIDES_VALUE, format!(
+            "{overridden} line(s) state an r, x or b that differs from their line type; the type's value is read, as in PyPSA"
+        ));
+    }
+    if without_circuit > 0 {
+        warnings.push(&codes::READ_PYPSA_VALUE_APPROXIMATED, format!(
+            "{without_circuit} line(s) with a line type and num_parallel = 0 read as out of service, with the impedance of one circuit"
+        ));
+    }
+    let mut typed_transformers = 0;
     if let Some(table) = folder.optional("transformers.csv")? {
+        typed_transformers = table
+            .rows
+            .iter()
+            .filter(|row| row.get("type").is_some())
+            .count();
         for (i, row) in table.rows.iter().enumerate() {
             let is_extendable =
                 read_bool_field(row, "transformers.csv", i + 1, "s_nom_extendable", false)?;
@@ -496,6 +554,11 @@ fn read_pypsa_csv_static(
         }
     }
 
+    if typed_transformers > 0 {
+        warnings.push(&codes::READ_PYPSA_TYPE_UNRESOLVED, format!(
+            "{typed_transformers} transformer(s) name a transformer type, which is not read; they keep the r, x, g, b, s_nom, tap ratio and phase shift of their row"
+        ));
+    }
     if zero_bound > 0 {
         warnings.push(&codes::READ_PYPSA_THERMAL_BOUND_ZERO, format!(
             "{zero_bound} in service non-extendable line(s) or transformer(s) have s_nom * s_max_pu = 0 (an absent s_nom is 0), so their flow is bounded at zero as PyPSA bounds it; state a positive s_nom, with s_max_pu = inf for no bound"
@@ -608,6 +671,7 @@ fn read_pypsa_csv_static(
         "shunt_impedances.csv",
         "generators.csv",
         "lines.csv",
+        "line_types.csv",
         "transformers.csv",
         "storage_units.csv",
         "links.csv",
@@ -2381,6 +2445,152 @@ mod tests {
             "{}",
             zero[0].message()
         );
+    }
+
+    /// r and x in ohm and b in siemens of each line, at 380 kV.
+    fn line_ohms(net: &BalancedNetwork) -> Vec<[f64; 3]> {
+        let zb = zbase(380.0, net.base_mva());
+        net.branches()
+            .iter()
+            .map(|line| [line.r * zb, line.x * zb, line.b / zb])
+            .collect()
+    }
+
+    fn assert_close(actual: &[[f64; 3]], expected: &[[f64; 3]]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - e).abs() <= 1e-12 * e.abs(), "{actual:?} {expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_type_gives_the_impedance_of_the_line() {
+        // PyPSA's exporter writes no r, x or b for a line that has only a
+        // type, and leaves its standard types out of the folder. The expected
+        // values of `standard` are PyPSA 1.2.4's after
+        // `calculate_dependent_values`.
+        let dir = folder(
+            "line-types",
+            &[
+                ("buses.csv", "name,v_nom\na,380\nb,380\n"),
+                (
+                    "line_types.csv",
+                    "name,f_nom,r_per_length,x_per_length,c_per_length\n\
+                     own,60,0.1,0.5,10\n\
+                     243-AL1/39-ST1A 110.0,50,1,2,0\n",
+                ),
+                (
+                    "lines.csv",
+                    "name,bus0,bus1,type,length,num_parallel,s_nom\n\
+                     standard,a,b,Al/St 240/40 4-bundle 380.0,80,1.5,1700\n\
+                     own,a,b,own,10,,1700\n\
+                     folder,a,b,243-AL1/39-ST1A 110.0,1,1,1700\n",
+                ),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        let own_b = std::f64::consts::TAU * 60.0 * 10.0 * 1e-9 * 10.0;
+        assert_close(
+            &line_ohms(&parsed.network),
+            &[
+                [1.6, 13.12, 0.000_520_247_743_434_469_7],
+                [1.0, 5.0, own_b],
+                [1.0, 2.0, 0.0],
+            ],
+        );
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{:?}",
+            parsed.render_diagnostics()
+        );
+    }
+
+    #[test]
+    fn a_line_type_overrides_the_row_and_says_so() {
+        let dir = folder(
+            "line-type-override",
+            &[
+                ("buses.csv", "name,v_nom\na,380\nb,380\n"),
+                (
+                    "line_types.csv",
+                    "name,r_per_length,x_per_length\nown,0.1,0.5\n",
+                ),
+                (
+                    "lines.csv",
+                    "name,bus0,bus1,type,length,r,x,s_nom\n\
+                     same,a,b,own,10,1,5,1700\n\
+                     other,a,b,own,10,9,5,1700\n",
+                ),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert_close(&line_ohms(&parsed.network), &[[1.0, 5.0, 0.0]; 2]);
+        let [finding] = parsed.diagnostics.as_slice() else {
+            panic!("{:?}", parsed.render_diagnostics());
+        };
+        assert_eq!(finding.code(), codes::READ_PYPSA_TYPE_OVERRIDES_VALUE.code);
+        assert!(finding.message().starts_with("1 line(s)"));
+    }
+
+    #[test]
+    fn a_type_that_is_not_read_is_reported() {
+        let dir = folder(
+            "unknown-types",
+            &[
+                ("buses.csv", "name,v_nom\na,380\nb,380\n"),
+                (
+                    "lines.csv",
+                    "name,bus0,bus1,type,length,r,x,s_nom\nl,a,b,nobody's,10,1,5,1700\n",
+                ),
+                (
+                    "transformers.csv",
+                    "name,bus0,bus1,type,x,s_nom\nt,a,b,160 MVA 380/110 kV,0.1,160\n",
+                ),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert_close(&line_ohms(&parsed.network)[..1], &[[1.0, 5.0, 0.0]]);
+        let messages: Vec<&str> = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code() == codes::READ_PYPSA_TYPE_UNRESOLVED.code)
+            .map(crate::diagnostics::Diagnostic::message)
+            .collect();
+        assert_eq!(messages.len(), 2, "{:?}", parsed.render_diagnostics());
+        assert!(messages[0].ends_with(": nobody's"), "{}", messages[0]);
+        assert!(
+            messages[1].starts_with("1 transformer(s)"),
+            "{}",
+            messages[1]
+        );
+    }
+
+    #[test]
+    fn a_typed_line_with_zero_circuits_is_out_of_service() {
+        // PyPSA divides by num_parallel, so r and x are infinite. PyPSA-Eur
+        // gives a line under construction zero circuits with `zero`.
+        let dir = folder(
+            "zero-circuits",
+            &[
+                ("buses.csv", "name,v_nom\na,380\nb,380\n"),
+                (
+                    "line_types.csv",
+                    "name,r_per_length,x_per_length\nown,0.1,0.5\n",
+                ),
+                (
+                    "lines.csv",
+                    "name,bus0,bus1,type,length,num_parallel,r,x,s_nom\n\
+                     planned,a,b,own,10,0,inf,inf,0\n",
+                ),
+            ],
+        );
+        let parsed = read_pypsa_csv_folder(&dir).unwrap();
+        assert!(!parsed.network.branches()[0].in_service);
+        assert_close(&line_ohms(&parsed.network), &[[1.0, 5.0, 0.0]]);
+        let [finding] = parsed.diagnostics.as_slice() else {
+            panic!("{:?}", parsed.render_diagnostics());
+        };
+        assert!(finding.message().contains("num_parallel = 0"));
     }
 
     #[test]
