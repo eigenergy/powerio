@@ -698,7 +698,7 @@ pub fn extract_dss_simulation(
                 .with_source(source.clone())
         })?;
 
-    let controllers = active_controllers(&raw);
+    let controllers = raw.active_controllers();
     let control_mode_override_recorded = if state.controlmode == "off" {
         false
     } else if options.override_controls_off {
@@ -805,37 +805,6 @@ fn render_cause(cause: &Diagnostic) -> String {
         }
         _ => rendered,
     }
-}
-
-/// OpenDSS classes that act on the circuit from the control queue.
-const CONTROLLER_CLASSES: [&str; 14] = [
-    "regcontrol",
-    "capcontrol",
-    "swtcontrol",
-    "invcontrol",
-    "expcontrol",
-    "storagecontroller",
-    "storagecontroller2",
-    "gendispatcher",
-    "espvlcontrol",
-    "upfccontrol",
-    "vvcontrol",
-    "relay",
-    "recloser",
-    "fuse",
-];
-
-/// Enabled controllers in script order, as `class.name`. With none, every
-/// `controlmode` gives the same solution.
-fn active_controllers(raw: &RawDss) -> Vec<String> {
-    raw.objects
-        .iter()
-        .enumerate()
-        .filter(|(index, object)| {
-            CONTROLLER_CLASSES.contains(&object.class.as_str()) && !raw.disabled(*index)
-        })
-        .map(|(_, object)| format!("{}.{}", object.class, object.name))
-        .collect()
 }
 
 type ExtractedProfiles = (

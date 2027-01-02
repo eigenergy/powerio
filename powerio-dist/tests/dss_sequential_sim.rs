@@ -591,8 +591,35 @@ fn an_active_controller_still_needs_controls_off() {
     }
 
     // OpenDSS never samples a disabled controller.
-    let disabled = format!("{regulator} enabled=no\nset mode=daily");
-    extract_dss_simulation(&feeder(&disabled), &DssSimulationImportOptions::default()).unwrap();
+    let capacitor = "new capacitor.c1 bus1=b phases=3 kvar=9 kv=0.4156921938\n\
+                     new capcontrol.cc element=line.l1 capacitor=c1 type=voltage";
+    let read = |extra: &str| {
+        extract_dss_simulation(
+            &feeder(&format!("{extra}\nset mode=daily")),
+            &DssSimulationImportOptions::default(),
+        )
+    };
+    read(&format!("{regulator} enabled=no")).unwrap();
+    read(&format!("{capacitor} enabled=no")).unwrap();
+    // `like=` copies the settings but not the disabled state, and a later
+    // command or edit decides.
+    for (extra, name) in [
+        (
+            format!("{capacitor} enabled=no\nnew capcontrol.c2 like=cc"),
+            "capcontrol.c2",
+        ),
+        (
+            format!("{capacitor} enabled=no\nedit capcontrol.cc enabled=yes"),
+            "capcontrol.cc",
+        ),
+        (
+            format!("{capacitor} enabled=no\nenable capcontrol.cc"),
+            "capcontrol.cc",
+        ),
+    ] {
+        let error = read(&extra).unwrap_err().to_string();
+        assert!(error.contains(name), "{extra}: {error}");
+    }
 }
 
 #[test]
@@ -618,6 +645,8 @@ fn a_refused_include_names_the_option_that_widens_the_root() {
         .to_string();
     assert!(message.contains("READ.DSS.INCLUDE_REFUSED"), "{message}");
     assert!(message.contains("with_acquisition_root"), "{message}");
+    // A source in memory has no root to widen, so the advice names both ways.
+    assert!(message.contains("merge them into the case"), "{message}");
 
     let widened = Source::open(&master)
         .unwrap()
