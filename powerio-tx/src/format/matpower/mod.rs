@@ -19,7 +19,9 @@ pub(crate) use writer::write_matpower_conversion;
 
 use self::locate::Assignment;
 use crate::collect::Diagnostics;
-use crate::diagnostics::codes::READ_MATPOWER_INDEXED_ASSIGNMENT;
+use crate::diagnostics::codes::{
+    READ_MATPOWER_INDEXED_ASSIGNMENT, READ_MATPOWER_RETAINED_SOURCE_ONLY,
+};
 use crate::network::{BalancedNetwork, BalancedNetworkTables, Generator, Hvdc, SourceFormat};
 use crate::{Error, Result};
 
@@ -69,6 +71,9 @@ fn matpower_function_name(source: &str) -> Option<&str> {
     None
 }
 
+// Bound each list of assignment warnings independently of the size of the file.
+const LISTED: usize = 1_000;
+
 fn parse_matpower_named(
     source: &str,
     name: &str,
@@ -79,18 +84,23 @@ fn parse_matpower_named(
     // from those borrowed slices in one pass; the typed model owns its data, so
     // the borrows end with `located` and the source Arc moves into the network.
     let located = locate::locate_assignments(source);
+    // Track the statements the AC reader actually uses. The scanner starts at
+    // the mpc token, while the locator includes leading whitespace.
+    let mut consumed = Vec::new();
     let mut net = build_case(
         name,
         |field| {
             located
                 .iter()
                 .find(|assignment| assignment.field == field)
+                .inspect(|a| consumed.push(a.start + a.text.len() - a.text.trim_start().len()))
                 .copied()
         },
         warnings,
     )?;
     acdc::read(source, &located, &mut net, explicit_acdc, warnings)?;
     let extended = explicit_acdc || located.iter().any(|a| acdc::dc_field(a.field));
+    let mut omitted = 0;
     let indexed = scan_assignments(source, |start, field| {
         if extended || acdc::dc_field(field) {
             // The literal reader consumes one complete assignment per line. A
@@ -106,9 +116,32 @@ fn parse_matpower_named(
                     "mpc.{field} requires a separate literal assignment"
                 )));
             }
+        } else if field != "version" && !consumed.contains(&start) {
+            omitted += 1;
+            if omitted <= LISTED {
+                let mut details = serde_json::Map::new();
+                details.insert("field".into(), field.into());
+                details.insert("retention".into(), "original_source_only".into());
+                warnings.enter_record(start, matlab_statement_end(source, start));
+                warnings.record(
+                    crate::Diagnostic::of(
+                        &READ_MATPOWER_RETAINED_SOURCE_ONLY,
+                        format!("The network omits this declaration of mpc.{field}. Only unchanged MATPOWER output preserves it."),
+                    )
+                    .with_details(details)
+                    .expect("two fixed detail keys fit the diagnostic bounds"),
+                );
+                warnings.leave_record();
+            }
         }
         Ok(())
     })?;
+    if omitted > LISTED {
+        warnings.push(
+            &READ_MATPOWER_RETAINED_SOURCE_ONLY,
+            format!("{omitted} MATPOWER declarations were omitted from the network. Only the first {LISTED} are listed."),
+        );
+    }
     if let Some(&(start, end, _)) = indexed.iter().find(|(_, _, field)| {
         explicit_acdc || net.ac_dc_equivalent().is_some() || acdc::dc_field(field)
     }) {
@@ -133,7 +166,6 @@ fn parse_matpower_named(
 fn warn_indexed_assignments(spans: &[(usize, usize, &str)], warnings: &mut Diagnostics) {
     // One diagnostic per assignment, up to a bound; a crafted file of millions
     // of assignments must not exceed the module's diagnostic cap.
-    const LISTED: usize = 1_000;
     if spans.len() > LISTED {
         warnings.push(
             &READ_MATPOWER_INDEXED_ASSIGNMENT,
@@ -482,7 +514,7 @@ fn matlab_statement_end(source: &str, start: usize) -> usize {
 /// [`Shunt`](crate::network::Shunt). The caller attaches the source afterward.
 fn build_case<'a>(
     name: &str,
-    get: impl Fn(&str) -> Option<Assignment<'a>>,
+    mut get: impl FnMut(&str) -> Option<Assignment<'a>>,
     warnings: &mut Diagnostics,
 ) -> Result<BalancedNetwork> {
     let base_mva = match get("baseMVA") {
@@ -522,11 +554,11 @@ fn build_case<'a>(
         warnings,
     )?;
 
-    let generators = parse_gens(&get, warnings)?;
-    let storage = parse_optional(&get, "storage", rows::storage_row, warnings)?;
-    let areas = parse_optional(&get, "areas", rows::area_row, warnings)?;
-    let mut hvdc = parse_optional(&get, "dcline", rows::hvdc_row, warnings)?;
-    attach_dcline_costs(&get, &mut hvdc, warnings)?;
+    let generators = parse_gens(&mut get, warnings)?;
+    let storage = parse_optional(&mut get, "storage", rows::storage_row, warnings)?;
+    let areas = parse_optional(&mut get, "areas", rows::area_row, warnings)?;
+    let mut hvdc = parse_optional(&mut get, "dcline", rows::hvdc_row, warnings)?;
+    attach_dcline_costs(&mut get, &mut hvdc, warnings)?;
 
     // Bus names live in a `{...}` cell array; pull them (quotes kept) and attach
     // by position when the count matches.
@@ -603,7 +635,7 @@ fn parse_rows<T>(
 
 /// Like [`parse_rows`] but for an optional `mpc.<field>` block (empty if absent).
 fn parse_optional<'a, T>(
-    get: &impl Fn(&str) -> Option<Assignment<'a>>,
+    get: &mut impl FnMut(&str) -> Option<Assignment<'a>>,
     field: &str,
     ctor: impl Fn(&[f64], usize) -> Result<T>,
     warnings: &mut Diagnostics,
@@ -622,7 +654,7 @@ fn parse_optional<'a, T>(
 /// back as no cost and write-then-read stays stable for networks whose lines
 /// carry none.
 fn attach_dcline_costs<'a>(
-    get: &impl Fn(&str) -> Option<Assignment<'a>>,
+    get: &mut impl FnMut(&str) -> Option<Assignment<'a>>,
     hvdc: &mut [Hvdc],
     warnings: &mut Diagnostics,
 ) -> Result<()> {
@@ -651,7 +683,7 @@ fn attach_dcline_costs<'a>(
 /// Parse `mpc.gen` and fold in the active-power block of `mpc.gencost`.
 /// Both are optional: a case with only power flow data has neither and gets no gens.
 fn parse_gens<'a>(
-    get: &impl Fn(&str) -> Option<Assignment<'a>>,
+    get: &mut impl FnMut(&str) -> Option<Assignment<'a>>,
     warnings: &mut Diagnostics,
 ) -> Result<Vec<Generator>> {
     let Some(assignment) = get("gen") else {

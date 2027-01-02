@@ -106,8 +106,20 @@ fn unsupported_or_ambiguous_blocks_keep_all_literal_values_and_diagnostics() {
             let (net, warnings) = parse(&source);
             assert_eq!(net.loads(), original.loads(), "{block}");
             assert_eq!(net.branches(), original.branches(), "{block}");
-            assert!(!warnings.is_empty(), "{block}");
-            assert!(warnings.records().iter().all(|record| {
+            let mut records = warnings.records();
+            if matches!(extra, "mpc.userdata = unknown();" | "mpc.baseMVA = 100;") {
+                let (unused, rest) = records.split_first().unwrap();
+                assert_eq!(unused.code(), "READ.MATPOWER.RETAINED_SOURCE_ONLY");
+                assert_eq!(unused.severity(), powerio_core::DiagnosticSeverity::Warning);
+                let span = &unused.spans()[0];
+                assert_eq!(
+                    &source[span.byte_start() as usize..span.byte_end() as usize],
+                    extra
+                );
+                records = rest;
+            }
+            assert!(!records.is_empty(), "{block}");
+            assert!(records.iter().all(|record| {
                 record.code() == "READ.MATPOWER.INDEXED_ASSIGNMENT"
                     && record.severity() == powerio_core::DiagnosticSeverity::Warning
                     && !record.spans().is_empty()

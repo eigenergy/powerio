@@ -1205,8 +1205,11 @@ fn emit_text(
     if let Some(text) = echo_text(module, format) {
         return Ok(TextEmission::faithful(text));
     }
-    let working = module.value().physical_for_emission().map_err(core_error)?;
+    let (working, omitted) =
+        prepare_for_emission(module, format.emit_family(), &EmitOptions::default())
+            .map_err(core_error)?;
     let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
+    conv.diagnostics.extend(omitted);
     warn_normalized_tap(module.value(), format, &mut conv);
     warn_psse_downgrade(module, format, &mut conv);
     Ok(conv)
@@ -1584,7 +1587,7 @@ pub fn emit_with_options(
     }
     if format == TargetFormat::Cgmes {
         let (working, mut diagnostics) =
-            prepare_for_emission(module.value(), options).map_err(core_error)?;
+            prepare_for_emission(module, format.emit_family(), options).map_err(core_error)?;
         let (artifacts, format_diagnostics) = cgmes::artifacts(&working).map_err(core_error)?;
         diagnostics.extend(format_diagnostics.into_records());
         diagnostics.extend(sincal_source_omitted(&working));
@@ -1647,7 +1650,7 @@ pub fn __emit_pypsa_csv_with_options(
         return Err(core_error(Error::UnsupportedAcDc));
     }
     let (working, diagnostics) =
-        prepare_for_emission(module.value(), options).map_err(core_error)?;
+        prepare_for_emission(module, &codes::EMIT_PYPSA, options).map_err(core_error)?;
     emit_pypsa_tables(
         &working,
         normalized_tap_warning(module.value()),
@@ -1708,7 +1711,7 @@ fn emit_text_with_options(
         return emit_text(module, format);
     }
     let (working, policy_warnings) =
-        prepare_for_emission(module.value(), options).map_err(core_error)?;
+        prepare_for_emission(module, format.emit_family(), options).map_err(core_error)?;
     let mut conv = emit_model_text(&working, format, module.extensions()).map_err(core_error)?;
     warn_normalized_tap(module.value(), format, &mut conv);
     conv.prepend(policy_warnings);
@@ -1718,19 +1721,31 @@ fn emit_text_with_options(
 /// Fresh writers and cost patches both expect physical units. Borrow
 /// ordinary networks unless the caller asked for a policy edit.
 fn prepare_for_emission<'a>(
-    net: &'a BalancedNetwork,
+    module: &'a PioModule<BalancedNetwork>,
+    family: &'static EmitFamily,
     options: &EmitOptions,
 ) -> Result<(std::borrow::Cow<'a, BalancedNetwork>, Vec<Diagnostic>)> {
-    let working = net.physical_for_emission()?;
+    let working = module.value().physical_for_emission()?;
+    let mut warnings = Diagnostics::new();
+    // A fresh writer has only the typed network. The reader's inventory
+    // survives edits and IR even when the source bytes are gone.
+    for read in module.diagnostics() {
+        if read.code() == codes::READ_MATPOWER_RETAINED_SOURCE_ONLY.code {
+            warnings.record(
+                Diagnostic::of(&family.extras_dropped, read.message())
+                    .with_details(read.details().clone())
+                    .expect("the reader's details already fit the diagnostic bounds"),
+            );
+        }
+    }
     if options.is_default() {
-        return Ok((working, Vec::new()));
+        return Ok((working, warnings.into_records()));
     }
     let mut working = working.into_owned();
     let report =
         working.apply_gen_cost_policy(&options.gen_cost_patches, options.missing_gen_cost)?;
-    let mut policy_warnings = Diagnostics::new();
     if report.patched > 0 {
-        policy_warnings.push(
+        warnings.push(
             &codes::TRANSFORM_GEN_COST_POLICY_APPLIED,
             format!(
                 "generator cost patch applied to {} generator(s)",
@@ -1739,7 +1754,7 @@ fn prepare_for_emission<'a>(
         );
     }
     if report.synthesized > 0 {
-        policy_warnings.push(
+        warnings.push(
             &codes::TRANSFORM_GEN_COST_POLICY_APPLIED,
             match options.missing_gen_cost {
                 MissingGenCostPolicy::Fill {
@@ -1757,10 +1772,7 @@ fn prepare_for_emission<'a>(
             },
         );
     }
-    Ok((
-        std::borrow::Cow::Owned(working),
-        policy_warnings.into_records(),
-    ))
+    Ok((std::borrow::Cow::Owned(working), warnings.into_records()))
 }
 
 /// Allocate a circuit id for an element keyed by `key` — a bus for loads/shunts,
