@@ -110,6 +110,8 @@ new load.l1 phases=1 bus1=src.1 kv=0.24 kva=100 pf=0.8 model=1 daily=sd yearly=s
 fn non_off_controlmode_requires_explicit_override_and_records_it() {
     let deck = "\
 new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3
+new transformer.t1 phases=3 windings=2 buses=[src.1.2.3 lv.1.2.3.0] conns=[wye wye] kvs=[0.4156921938 0.4156921938] kvas=[500 500] xhl=4
+new regcontrol.r1 transformer=t1 winding=2 vreg=120 ptratio=2
 new load.l1 phases=1 bus1=src.1 kv=0.24 kw=50 kvar=20 model=1
 set controlmode=off
 set mode=dutycycle
@@ -119,6 +121,7 @@ solve
     // `mode=dutycycle` resets `controlmode=time` AFTER `set controlmode=off`!
     let err = extract_dss_simulation(&src, &DssSimulationImportOptions::default()).unwrap_err();
     assert!(err.to_string().contains("controlmode"), "{err}");
+    assert!(err.to_string().contains("regcontrol.r1"), "{err}");
 
     let (sim, diags) = extract_dss_simulation(
         &src,
@@ -209,10 +212,6 @@ fn unsupported_sequences_and_missing_references_report_locations() {
         (
             "edit load.l1 daily=none\nset mode=daily controlmode=off\nsolve\n",
             "missing LoadShape `none`",
-        ),
-        (
-            "new monitor.m1 element=load.l1 terminal=1\nset mode=daily controlmode=off\nsolve\n",
-            "SIM_READINESS.OBSERVATION.NATIVE_METER_UNSUPPORTED",
         ),
         (
             // Only `Clear` resets the Solve history; a second circuit after
@@ -428,4 +427,231 @@ fn parse_budget_truncation_refuses_sequential_import() {
         "{err}: {:?}",
         err.diagnostics()
     );
+}
+
+/// A 0.4 kV feeder with one line, one load, and `extra` script lines.
+fn feeder(extra: &str) -> Source {
+    let deck = format!(
+        "new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n\
+         new line.l1 phases=3 bus1=src.1.2.3 bus2=b.1.2.3 r1=0.1 x1=0.1 r0=0.3 x0=0.3 c1=0 c0=0\n\
+         new load.d1 phases=1 bus1=b.1 kv=0.24 kw=10 kvar=2 model=1\n\
+         {extra}\nsolve\n"
+    );
+    Source::from_memory("feeder.dss", deck.into_bytes()).unwrap()
+}
+
+#[test]
+fn recorders_are_retained_with_a_warning_and_never_projected_away() {
+    let source = feeder(
+        "new energymeter.em element=line.l1 1\n\
+         new energymeter.em2 line.l1 2 action=clear\n\
+         new monitor.m1 line.l1 1 mode=1 ppolar=no\n\
+         new sensor.s1 element=line.l1 terminal=1 kvbase=0.4 currents=[9 9 9]\n\
+         set mode=daily controlmode=off number=3",
+    );
+    let (sim, diagnostics) =
+        extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap();
+    let names = |network: &powerio_dist::MulticonductorNetwork| -> Vec<String> {
+        network
+            .untyped_objects()
+            .iter()
+            .map(|o| format!("{}.{}", o.class, o.name))
+            .collect()
+    };
+    let recorders = [
+        "energymeter.em",
+        "energymeter.em2",
+        "monitor.m1",
+        "sensor.s1",
+    ];
+    assert_eq!(names(&sim.network), recorders);
+    let retained: Vec<_> = sim
+        .capability_report
+        .warnings()
+        .filter(|w| w.code == "SIM_READINESS.OBSERVATION.NATIVE_METER_RETAINED")
+        .collect();
+    assert_eq!(retained.len(), 4);
+    assert!(retained.iter().all(|w| w.component.is_some()));
+    for class in ["energymeter", "monitor", "sensor"] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code() == "READ.DSS.RETAINED_SOURCE_ONLY"
+                    && d.severity() == powerio_core::DiagnosticSeverity::Warning
+                    && d.message().contains(&format!("`{class}`"))),
+            "{class}: {diagnostics:?}"
+        );
+    }
+    let (projection, _) = project_fixed_state_network(
+        &sim.network,
+        true,
+        LoadLawQualificationPolicy::QualifiedDssSubset,
+    )
+    .unwrap();
+    assert_eq!(names(projection.network()), recorders);
+}
+
+#[test]
+fn meter_actions_that_change_the_circuit_are_refused() {
+    for meter in [
+        "new energymeter.em element=line.l1 action=allocate",
+        "new energymeter.em element=line.l1 act=Reduce",
+        "new energymeter.em line.l1 1 a",
+        "new energymeter.em line.l1 1\nenergymeter.em.action=r",
+        "new energymeter.em line.l1 1\nedit energymeter.em line.l1 1 reduce",
+        "new energymeter.em line.l1 1 action=allocate\nenergymeter.em.action=clear",
+        "new energymeter.em line.l1 1 action=unknown",
+        "new energymeter.em line.l1 1 action=allocate enabled=no",
+    ] {
+        let source = feeder(&format!("{meter}\nset mode=daily controlmode=off"));
+        let error =
+            extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SIM_READINESS.OBSERVATION.METER_ACTION_UNSUPPORTED"),
+            "{meter}: {error}"
+        );
+    }
+}
+
+#[test]
+fn recorders_do_not_hide_other_blockers() {
+    for (extra, expected) in [
+        (
+            "new load.d2 phases=1 bus1=b.2 kv=0.24 kw=1 model=5",
+            "SIM_READINESS.LOAD.MODEL_UNQUALIFIED",
+        ),
+        (
+            "new relay.r monitoredobj=line.l1 monitoredterm=1",
+            "SIM_READINESS.OBJECT.UNSUPPORTED",
+        ),
+    ] {
+        let source = feeder(&format!(
+            "new monitor.m1 line.l1 1\n{extra}\nset mode=daily controlmode=off"
+        ));
+        let error =
+            extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap_err();
+        assert!(error.to_string().contains(expected), "{extra}: {error}");
+    }
+}
+
+#[test]
+fn any_control_mode_imports_without_an_active_controller() {
+    for (mode, control) in [
+        ("daily", ""),
+        ("daily", "controlmode=static"),
+        ("yearly", "controlmode=event"),
+        ("dutycycle", ""),
+        ("daily", "controlmode=time"),
+    ] {
+        let source = feeder(&format!("set mode={mode} {control} number=2"));
+        let (sim, diagnostics) =
+            extract_dss_simulation(&source, &DssSimulationImportOptions::default()).unwrap();
+        assert!(sim.controls_off);
+        assert!(!sim.control_mode_override_recorded);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code() == "READ.DSS.SIMULATION_CONTROL_MODE_UNUSED"),
+            "{mode} {control}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn an_active_controller_still_needs_controls_off() {
+    let transformer = "new transformer.t1 phases=3 windings=2 buses=[b.1.2.3 lv.1.2.3.0] conns=[wye wye] \
+                       kvs=[0.4156921938 0.4156921938] kvas=[500 500] xhl=4";
+    let regulator = format!("{transformer}\nnew regcontrol.r1 transformer=t1 winding=2 vreg=120");
+    for (extra, name) in [
+        (regulator.as_str(), "regcontrol.r1"),
+        (
+            "new capacitor.c1 bus1=b phases=3 kvar=9 kv=0.4156921938\n\
+             new capcontrol.cc element=line.l1 capacitor=c1 type=voltage",
+            "capcontrol.cc",
+        ),
+        (
+            "new pvsystem.pv phases=1 bus1=b.1 kv=0.24 kva=5 pmpp=5\nnew invcontrol.ic mode=voltvar",
+            "invcontrol.ic",
+        ),
+        ("new fuse.f monitoredobj=line.l1", "fuse.f"),
+        ("new swtcontrol.sw switchedobj=line.l1", "swtcontrol.sw"),
+    ] {
+        let error = extract_dss_simulation(
+            &feeder(&format!("{extra}\nset mode=daily")),
+            &DssSimulationImportOptions::default(),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("effective controlmode is `static`") && message.contains(name),
+            "{message}"
+        );
+    }
+
+    // OpenDSS never samples a disabled controller.
+    let capacitor = "new capacitor.c1 bus1=b phases=3 kvar=9 kv=0.4156921938\n\
+                     new capcontrol.cc element=line.l1 capacitor=c1 type=voltage";
+    let read = |extra: &str| {
+        extract_dss_simulation(
+            &feeder(&format!("{extra}\nset mode=daily")),
+            &DssSimulationImportOptions::default(),
+        )
+    };
+    read(&format!("{regulator} enabled=no")).unwrap();
+    read(&format!("{capacitor} enabled=no")).unwrap();
+    // `like=` copies the settings but not the disabled state, and a later
+    // command or edit decides.
+    for (extra, name) in [
+        (
+            format!("{capacitor} enabled=no\nnew capcontrol.c2 like=cc"),
+            "capcontrol.c2",
+        ),
+        (
+            format!("{capacitor} enabled=no\nedit capcontrol.cc enabled=yes"),
+            "capcontrol.cc",
+        ),
+        (
+            format!("{capacitor} enabled=no\nenable capcontrol.cc"),
+            "capcontrol.cc",
+        ),
+    ] {
+        let error = read(&extra).unwrap_err().to_string();
+        assert!(error.contains(name), "{extra}: {error}");
+    }
+}
+
+#[test]
+fn a_refused_include_names_the_option_that_widens_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let case = root.path().join("case");
+    std::fs::create_dir(&case).unwrap();
+    std::fs::write(
+        root.path().join("loads.dss"),
+        "new load.d1 phases=1 bus1=src.1 kv=0.24 kw=10 kvar=2 model=1\n",
+    )
+    .unwrap();
+    let master = case.join("Master.dss");
+    std::fs::write(
+        &master,
+        "new circuit.c basekv=0.4156921938 pu=1.0 phases=3 bus1=src.1.2.3\n\
+         redirect ../loads.dss\nset mode=daily number=2\nsolve\n",
+    )
+    .unwrap();
+    let options = DssSimulationImportOptions::default();
+    let message = extract_dss_simulation(&Source::open(&master).unwrap(), &options)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("READ.DSS.INCLUDE_REFUSED"), "{message}");
+    assert!(message.contains("with_acquisition_root"), "{message}");
+    // A source in memory has no root to widen, so the advice names both ways.
+    assert!(message.contains("merge them into the case"), "{message}");
+
+    let widened = Source::open(&master)
+        .unwrap()
+        .with_acquisition_root(root.path())
+        .unwrap();
+    let (sim, _) = extract_dss_simulation(&widened, &options).unwrap();
+    assert_eq!(sim.bindings.len(), 1);
 }

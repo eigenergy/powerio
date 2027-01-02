@@ -247,6 +247,9 @@ pub struct RawDss {
     growth_shapes: BTreeMap<usize, super::growthshape::GrowthShapeRaw>,
     load_sim: BTreeMap<usize, static_loads::RawLoadSimBinding>,
     disabled_elements: std::collections::BTreeSet<usize>,
+    /// The same for controllers that the static reader keeps as plain source
+    /// records. Only the sequential import asks.
+    disabled_controllers: std::collections::BTreeSet<usize>,
     pub(super) sim_events: Vec<super::sim::RawSimEvent>,
     solve_seen: bool,
     /// Where a second `New Circuit` appeared without an intervening
@@ -1592,10 +1595,10 @@ impl<L: Loader> Executor<'_, L> {
     fn refuse_escape(&mut self, message: String) {
         let suggested_action = match self.boundary {
             IncludeBoundary::CaseDirectory => {
-                "place included files inside the case directory, or merge them into the case"
+                "place included files inside the case directory, or merge them into the case; a case file on disk can also be read with a wider acquisition root (`Source::with_acquisition_root`, `acquisition_root=` in Python, `--acquisition-root` in the CLI)"
             }
             IncludeBoundary::IncludeRoot => {
-                "place included files inside the include root, or merge them into the case"
+                "place included files inside the include root, or merge them into the case; a case file on disk can also be read with a wider acquisition root (`Source::with_acquisition_root`, `acquisition_root=` in Python, `--acquisition-root` in the CLI)"
             }
         };
         self.refuse(
@@ -2156,6 +2159,7 @@ impl<L: Loader> Executor<'_, L> {
                 if enabled::supported(&class) {
                     self.raw.disabled_elements.remove(&idx);
                 }
+                self.raw.disabled_controllers.remove(&idx);
                 if self.raw.line_history.contains_key(&idx) {
                     let source = self.raw.line_snapshot(src);
                     let edit_start = self.raw.objects[idx].edits.len();

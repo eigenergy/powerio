@@ -529,6 +529,8 @@ pub mod codes {
             category = Data;
         READ_DSS_SIMULATION_CONTROL_OVERRIDDEN = "READ.DSS.SIMULATION_CONTROL_OVERRIDDEN", Warning,
             "the simulation importer applied an explicit caller override forcing controls off";
+        READ_DSS_SIMULATION_CONTROL_MODE_UNUSED = "READ.DSS.SIMULATION_CONTROL_MODE_UNUSED", Remark,
+            "the simulation script leaves controlmode on, but its circuit has no active controller";
         READ_DSS_SIMULATION_COMMAND_IGNORED = "READ.DSS.SIMULATION_COMMAND_IGNORED", Warning,
             "a read-only OpenDSS reporting, plotting, or inspection command was ignored during sequential simulation import";
         TRANSFORM_DIST_FIXED_STATE_PROJECTED = "TRANSFORM.DIST.FIXED_STATE_PROJECTED", Remark,

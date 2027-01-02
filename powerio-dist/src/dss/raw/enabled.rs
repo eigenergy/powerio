@@ -33,7 +33,40 @@ impl crate::model::UntypedObject {
     }
 }
 
+/// OpenDSS classes that act on the circuit from the control queue.
+const CONTROLLER_CLASSES: [&str; 14] = [
+    "regcontrol",
+    "capcontrol",
+    "swtcontrol",
+    "invcontrol",
+    "expcontrol",
+    "storagecontroller",
+    "storagecontroller2",
+    "gendispatcher",
+    "espvlcontrol",
+    "upfccontrol",
+    "vvcontrol",
+    "relay",
+    "recloser",
+    "fuse",
+];
+
 impl RawDss {
+    /// Enabled controllers in script order, as `class.name`. With none, every
+    /// `controlmode` gives the same solution.
+    pub(in crate::dss) fn active_controllers(&self) -> Vec<String> {
+        self.objects
+            .iter()
+            .enumerate()
+            .filter(|(index, object)| {
+                CONTROLLER_CLASSES.contains(&object.class.as_str())
+                    && !self.disabled(*index)
+                    && !self.disabled_controllers.contains(index)
+            })
+            .map(|(_, object)| format!("{}.{}", object.class, object.name))
+            .collect()
+    }
+
     pub(in crate::dss) fn disabled(&self, index: usize) -> bool {
         if self.objects[index].class == "load" {
             self.load_sim.get(&index).is_some_and(|sim| !sim.enabled)
@@ -55,11 +88,20 @@ impl RawDss {
     pub(super) fn circuit_property(&mut self, index: usize, value: &str) {
         let class = self.objects[index].class.as_str();
         // Load already records the state in its simulation binding.
-        if class != "load"
-            && supported(class)
-            && let Some(first) = value.trim().as_bytes().first()
-        {
-            self.set_enabled(index, matches!(first.to_ascii_lowercase(), b'y' | b't'));
+        if class == "load" {
+            return;
+        }
+        let (supported, controller) = (supported(class), CONTROLLER_CLASSES.contains(&class));
+        let Some(first) = value.trim().as_bytes().first() else {
+            return;
+        };
+        let enabled = matches!(first.to_ascii_lowercase(), b'y' | b't');
+        if supported {
+            self.set_enabled(index, enabled);
+        } else if controller && enabled {
+            self.disabled_controllers.remove(&index);
+        } else if controller {
+            self.disabled_controllers.insert(index);
         }
     }
 

@@ -113,3 +113,19 @@ def test_daily_frequency_warning_survives_a_refused_include() -> None:
         powerio.import_dss_sequential_simulation(io.StringIO(refused), name="case.dss")
     assert "../shared/loads.dss" in str(exc.value)
     assert any(isinstance(d, powerio.Diagnostic) and d.code == code for d in exc.value.diagnostics)
+
+
+def test_import_keeps_a_monitor_and_needs_no_controls_off_without_controllers(
+    tmp_path: Path,
+) -> None:
+    dss_file = tmp_path / "monitored.dss"
+    dss_file.write_text(
+        DSS_SCRIPT.replace(" controlmode=off", "").replace(
+            "Set mode", "New Monitor.m1 element=Line.l1 terminal=1\nSet mode"
+        ),
+        encoding="utf-8",
+    )
+    mod = powerio.import_dss_sequential_simulation(dss_file)
+    assert mod.value.settings["controls_off"] is True
+    codes = {finding["code"] for finding in mod.value.capability_report["findings"]}
+    assert "SIM_READINESS.OBSERVATION.NATIVE_METER_RETAINED" in codes

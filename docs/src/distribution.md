@@ -114,7 +114,12 @@ device stays in `untyped_objects()` with its class, name and a final
 Read diagnostics identify the inactive records. Fresh BMOPF output
 reports each omission. Unchanged DSS replay preserves the original commands.
 Sequential simulation keeps its separate load bindings and restricted
-command set.
+command set. Its import retains Monitor, EnergyMeter and Sensor objects as
+source records with a warning and produces none of their output. An
+EnergyMeter `action=` that allocates loads or reduces the circuit is refused.
+Any `controlmode` imports when the circuit has no active controller.
+Otherwise set `controlmode=off` after the mode or pass the controls-off
+override.
 
 On fresh output the typed active and reactive load demands determine
 the dispatch. The writer reuses a source `pf` while it still gives the
