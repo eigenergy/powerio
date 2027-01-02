@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The MATPOWER reader names declarations kept only in the source, such as
+  `mpc.branch_currents` and `mpc.sssc`. Fresh exports report their omission.
+
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its
