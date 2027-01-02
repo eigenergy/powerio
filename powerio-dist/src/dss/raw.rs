@@ -1592,10 +1592,10 @@ impl<L: Loader> Executor<'_, L> {
     fn refuse_escape(&mut self, message: String) {
         let suggested_action = match self.boundary {
             IncludeBoundary::CaseDirectory => {
-                "place included files inside the case directory, or merge them into the case"
+                "place included files inside the case directory, or read the case file with a wider acquisition root (`Source::with_acquisition_root`, `acquisition_root=` in Python, `--acquisition-root` in the CLI)"
             }
             IncludeBoundary::IncludeRoot => {
-                "place included files inside the include root, or merge them into the case"
+                "place included files inside the include root, or select a wider acquisition root (`Source::with_acquisition_root`, `acquisition_root=` in Python, `--acquisition-root` in the CLI)"
             }
         };
         self.refuse(

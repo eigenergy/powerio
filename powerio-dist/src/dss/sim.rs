@@ -106,7 +106,8 @@ impl DssSimulationImportOptions {
     }
 
     /// Explicitly record a `controls_off` override when the script leaves
-    /// `controlmode` in a non-`Off` state.
+    /// `controlmode` in a non-`Off` state. A circuit without an active
+    /// controller imports without it.
     #[must_use]
     pub fn with_controls_off_override(mut self, override_controls_off: bool) -> Self {
         self.override_controls_off = override_controls_off;
@@ -500,8 +501,8 @@ impl OrderedOptionState {
 ///
 /// # Errors
 /// Returns an [`Error`] if the script fails to parse, declares an unsupported
-/// mode or executable command sequence, leaves `controlmode` active without an
-/// explicit caller override, references missing/malformed `LoadShape` or
+/// mode or executable command sequence, leaves `controlmode` active over a
+/// controller without an explicit caller override, references missing/malformed `LoadShape` or
 /// `GrowthShape` data, or fails electrical simulation capability qualification.
 #[allow(clippy::too_many_lines)]
 pub fn extract_dss_simulation(
@@ -522,10 +523,7 @@ pub fn extract_dss_simulation(
             .iter()
             .find(|d| d.severity() == powerio_core::DiagnosticSeverity::Error)
         {
-            Some(cause) => sim_err(format!(
-                "{missing} ({})",
-                powerio_core::render_diagnostic(cause)
-            )),
+            Some(cause) => sim_err(format!("{missing} ({})", render_cause(cause))),
             None => sim_err(missing),
         };
         return Err(error
@@ -700,6 +698,7 @@ pub fn extract_dss_simulation(
                 .with_source(source.clone())
         })?;
 
+    let controllers = active_controllers(&raw);
     let control_mode_override_recorded = if state.controlmode == "off" {
         false
     } else if options.override_controls_off {
@@ -711,9 +710,24 @@ pub fn extract_dss_simulation(
             ),
         ));
         true
+    } else if controllers.is_empty() {
+        diagnostics.push(Diagnostic::of(
+            &C::READ_DSS_SIMULATION_CONTROL_MODE_UNUSED,
+            format!(
+                "script effective controlmode is `{}`, but the circuit has no active controller; controls are recorded as off",
+                state.controlmode
+            ),
+        ));
+        false
     } else {
+        let (first, more) = (&controllers[0], controllers.len() - 1);
+        let named = if more == 0 {
+            format!("`{first}`")
+        } else {
+            format!("`{first}` and {more} more")
+        };
         return Err(sim_err(format!(
-            "effective controlmode is `{}`; sequential simulation requires `Set controlmode=off` after mode selection or an explicit controls-off override",
+            "effective controlmode is `{}` and the circuit has active controllers ({named}); sequential simulation requires `Set controlmode=off` after mode selection or an explicit controls-off override",
             state.controlmode
         ))
         .with_diagnostics(diagnostics)
@@ -733,7 +747,7 @@ pub fn extract_dss_simulation(
                 || d.code() == C::READ_DSS_VALUE_CLAMPED.code
                 || d.code() == C::READ_DSS_INCLUDE_BUDGET.code
         })
-        .map(powerio_core::render_diagnostic);
+        .map(render_cause);
     diagnostics.extend(lowered_diags);
     if let Some(cause) = cause {
         return Err(Error::new(
@@ -779,6 +793,49 @@ pub fn extract_dss_simulation(
         },
         diagnostics,
     ))
+}
+
+/// Renders the finding that refused an import. A refused include adds its
+/// suggested action, which names the option that widens the include root.
+fn render_cause(cause: &Diagnostic) -> String {
+    let rendered = powerio_core::render_diagnostic(cause);
+    match cause.suggested_action() {
+        Some(action) if cause.code() == C::READ_DSS_INCLUDE_REFUSED.code => {
+            format!("{rendered}; {action}")
+        }
+        _ => rendered,
+    }
+}
+
+/// OpenDSS classes that act on the circuit from the control queue.
+const CONTROLLER_CLASSES: [&str; 14] = [
+    "regcontrol",
+    "capcontrol",
+    "swtcontrol",
+    "invcontrol",
+    "expcontrol",
+    "storagecontroller",
+    "storagecontroller2",
+    "gendispatcher",
+    "espvlcontrol",
+    "upfccontrol",
+    "vvcontrol",
+    "relay",
+    "recloser",
+    "fuse",
+];
+
+/// Enabled controllers in script order, as `class.name`. With none, every
+/// `controlmode` gives the same solution.
+fn active_controllers(raw: &RawDss) -> Vec<String> {
+    raw.objects
+        .iter()
+        .enumerate()
+        .filter(|(index, object)| {
+            CONTROLLER_CLASSES.contains(&object.class.as_str()) && !raw.disabled(*index)
+        })
+        .map(|(_, object)| format!("{}.{}", object.class, object.name))
+        .collect()
 }
 
 type ExtractedProfiles = (

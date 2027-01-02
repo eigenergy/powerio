@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- OpenDSS time simulations now import with monitors, energy meters and
+  sensors in the deck, and with any control mode when no controller is
+  active. A refused include names the option that widens the include root.
+
 ## 0.12.10
 
 - Python now shows the direct path form `powerio.parse("case.m")` in its

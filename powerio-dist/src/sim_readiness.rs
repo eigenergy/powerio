@@ -543,6 +543,67 @@ fn find_prop<'a>(obj: &'a UntypedObject, names: &[&str]) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Classifies a Monitor, EnergyMeter, or Sensor. Each only records the
+/// solution, so it stays in the network as a source record. The exception is
+/// an EnergyMeter `action=` that rescales the loads of its zone (Allocate) or
+/// merges the zone's lines (Reduce) while the script is read.
+fn classify_recorder(
+    cls: &str,
+    obj: &UntypedObject,
+    comp: Option<ComponentId>,
+) -> SimulationCapabilityFinding {
+    if cls == "energymeter"
+        && let Some((_, value)) = obj
+            .props
+            .iter()
+            .find(|(key, value)| meter_value_may_change_circuit(key.as_deref(), value))
+    {
+        return SimulationCapabilityFinding::new(
+            ReadinessSeverity::Blocker,
+            "SIM_READINESS.OBSERVATION.METER_ACTION_UNSUPPORTED",
+            comp,
+            format!(
+                "EnergyMeter `{}` states `{value}`, which is not a known reporting action; the Allocate and Reduce actions change the circuit",
+                obj.name
+            ),
+            Some(
+                "remove the meter action and state the resulting loads and lines in the script"
+                    .into(),
+            ),
+        );
+    }
+    SimulationCapabilityFinding::new(
+        ReadinessSeverity::Warning,
+        "SIM_READINESS.OBSERVATION.NATIVE_METER_RETAINED",
+        comp,
+        format!(
+            "`{}.{}` is retained as a source record and produces no output; request observation channels on McSequentialSimulation instead",
+            obj.class, obj.name
+        ),
+        None,
+    )
+}
+
+/// Whether an EnergyMeter assignment can hold an action other than Clear,
+/// Save, TakeSample, or ZoneDump. OpenDSS reads an abbreviated property name
+/// and only the first letter of the action. An unnamed value has lost its
+/// position, so it passes only as a monitored element, a terminal number, or
+/// one of those actions.
+fn meter_value_may_change_circuit(key: Option<&str>, value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    let reports = value.starts_with(['c', 's', 't', 'z']);
+    if let Some(key) = key {
+        return !key.is_empty() && "action".starts_with(&key.to_ascii_lowercase()) && !reports;
+    }
+    let element = value.split_once('.').is_some_and(|(class, _)| {
+        matches!(
+            class,
+            "line" | "transformer" | "autotrans" | "reactor" | "capacitor"
+        )
+    });
+    !(reports || element || value.parse::<u32>().is_ok())
+}
+
 #[allow(clippy::too_many_lines)]
 fn classify_untyped_object(
     network: &MulticonductorNetwork,
@@ -560,16 +621,7 @@ fn classify_untyped_object(
     }
     let comp = ComponentId::new(&cls, &obj.name).ok();
     if matches!(cls.as_str(), "monitor" | "energymeter" | "sensor") {
-        findings.push(SimulationCapabilityFinding::new(
-            ReadinessSeverity::Blocker,
-            "SIM_READINESS.OBSERVATION.NATIVE_METER_UNSUPPORTED",
-            comp,
-            format!(
-                "native OpenDSS `{}.{}` output parity is unsupported; request observation channels on McSequentialSimulation instead",
-                obj.class, obj.name
-            ),
-            Some("remove native Monitor/EnergyMeter objects and use typed simulation observation requests".into()),
-        ));
+        findings.push(classify_recorder(&cls, obj, comp));
         return;
     }
     if cls == "regcontrol" && find_prop(obj, &["tapnum"]).is_some() {
